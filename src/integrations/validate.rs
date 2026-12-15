@@ -1,0 +1,555 @@
+//! Startup checks. A bad built-in manifest refuses to boot.
+
+use regex::Regex;
+use std::collections::BTreeSet;
+
+use super::manifest::*;
+use super::project::{template_pointers, validate_pointer};
+use crate::perms::parse_permission_name;
+
+pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let id_re = Regex::new(r"^[a-z0-9_]{1,32}$").expect("id regex");
+    let tool_re = Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("tool regex");
+
+    if !id_re.is_match(&manifest.id) {
+        errors.push(format!(
+            "id '{}' must match {}",
+            manifest.id, "^[a-z0-9_]{1,32}$"
+        ));
+    }
+    if manifest.display_name.trim().is_empty() {
+        errors.push("display_name is empty".into());
+    }
+    if manifest.response_max_bytes == 0 || manifest.response_max_bytes > 1_048_576 {
+        errors.push("response_max_bytes must be between 1 and 1048576".into());
+    }
+    if let Err(e) = validate_base_url(&manifest.base_url) {
+        errors.push(e);
+    }
+    if let Err(e) = validate_auth(manifest) {
+        errors.push(e);
+    }
+
+    if manifest.ops.is_empty() {
+        errors.push("manifest has no ops".into());
+    }
+    for (name, op) in &manifest.ops {
+        if !id_re.is_match(name) {
+            errors.push(format!("op '{name}' must match ^[a-z0-9_]{{1,32}}$"));
+        }
+        let tool = manifest.tool_name(name);
+        if !tool_re.is_match(&tool) {
+            errors.push(format!("tool name '{tool}' is not a valid function name"));
+        }
+        errors.extend(validate_op(manifest, name, op));
+    }
+    if let Some(inbound) = &manifest.inbound {
+        errors.extend(validate_inbound(manifest, inbound));
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("manifest '{}': {}", manifest.id, errors.join("; ")))
+    }
+}
+
+fn validate_base_url(raw: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("base_url: {e}"))?;
+    if url.scheme() != "https" {
+        return Err("base_url must be https".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("base_url must not contain userinfo".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("base_url must not contain a query or fragment".into());
+    }
+    if url.host_str().unwrap_or("").is_empty() {
+        return Err("base_url has no host".into());
+    }
+    if raw.contains('{') {
+        return Err("base_url must not contain placeholders".into());
+    }
+    Ok(())
+}
+
+fn validate_auth(manifest: &Manifest) -> Result<(), String> {
+    match manifest.auth.kind {
+        AuthKind::None => {
+            if manifest.auth.header.is_some() || manifest.auth.secret.is_some() {
+                return Err("auth kind none does not take header or secret".into());
+            }
+        }
+        AuthKind::Header => {
+            let header = manifest.auth.header.as_deref().unwrap_or("");
+            if !valid_header_name(header) {
+                return Err("auth header name is missing or unsafe".into());
+            }
+            require_secret(manifest, manifest.auth.secret.as_deref())?;
+        }
+        AuthKind::Bearer => {
+            if manifest.auth.header.is_some() {
+                return Err("auth kind bearer does not take a header name".into());
+            }
+            require_secret(manifest, manifest.auth.secret.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+fn require_secret(manifest: &Manifest, name: Option<&str>) -> Result<(), String> {
+    let Some(name) = name.filter(|s| !s.is_empty()) else {
+        return Err("auth secret name is missing".into());
+    };
+    if !manifest.secrets.contains_key(name) {
+        return Err(format!("secret '{name}' is not declared"));
+    }
+    Ok(())
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn validate_op(manifest: &Manifest, name: &str, op: &Op) -> Vec<String> {
+    let mut errors = Vec::new();
+    if op.access != Access::Read && !op.confirm {
+        errors.push(format!(
+            "op '{name}' is a write and must set confirm = true"
+        ));
+    }
+    if op.access == Access::Read && op.confirm {
+        errors.push(format!(
+            "op '{name}' is read-only and cannot require confirm"
+        ));
+    }
+    let placeholders = path_placeholders(&op.path);
+    let mut path_params = BTreeSet::new();
+    for (pname, param) in &op.params {
+        if !valid_param_name(pname) {
+            errors.push(format!("op '{name}' param '{pname}' has an invalid name"));
+        }
+        match param.source {
+            SourceKind::Config => match &param.key {
+                Some(key) if manifest.config.contains_key(key) => {}
+                Some(key) => errors.push(format!(
+                    "op '{name}' param '{pname}' references undeclared config '{key}'"
+                )),
+                None => errors.push(format!(
+                    "op '{name}' param '{pname}' source config needs key"
+                )),
+            },
+            SourceKind::Const => {
+                if param.value.is_none() {
+                    errors.push(format!(
+                        "op '{name}' param '{pname}' source const needs value"
+                    ));
+                }
+            }
+            SourceKind::Model | SourceKind::Invoker | SourceKind::Guild => {
+                if param.key.is_some() || param.value.is_some() {
+                    errors.push(format!(
+                        "op '{name}' param '{pname}' must not set key or value"
+                    ));
+                }
+            }
+        }
+        if param.location == ParamIn::Path {
+            path_params.insert(pname.clone());
+            if param.pattern.is_none() {
+                errors.push(format!("op '{name}' path param '{pname}' needs a pattern"));
+            }
+            if param.ty != ParamType::String {
+                errors.push(format!("op '{name}' path param '{pname}' must be a string"));
+            }
+        }
+        if let Some(pattern) = &param.pattern {
+            if Regex::new(pattern).is_err() {
+                errors.push(format!(
+                    "op '{name}' param '{pname}' has an invalid pattern"
+                ));
+            }
+        }
+        if param.max_length.is_some() && param.ty != ParamType::String {
+            errors.push(format!(
+                "op '{name}' param '{pname}' max_length is only for strings"
+            ));
+        }
+        if param.enum_values.is_some() && param.ty != ParamType::String {
+            errors.push(format!(
+                "op '{name}' param '{pname}' enum is only for strings"
+            ));
+        }
+        if !param.is_model() && param.description.is_some() {
+            // Descriptions on hidden params would be unused. Allow them; they are docs.
+        }
+    }
+    for placeholder in &placeholders {
+        if !path_params.contains(placeholder) {
+            errors.push(format!(
+                "op '{name}' path placeholder '{{{placeholder}}}' has no path param"
+            ));
+        }
+    }
+    for pname in &path_params {
+        if !placeholders.contains(pname) {
+            errors.push(format!(
+                "op '{name}' path param '{pname}' is not in the path"
+            ));
+        }
+    }
+    if op.path.contains('?') || op.path.contains('#') || op.path.contains("..") {
+        errors.push(format!("op '{name}' path is not a fixed template"));
+    }
+    if !op.path.starts_with('/') {
+        errors.push(format!("op '{name}' path must start with /"));
+    }
+
+    if let Some(requires) = &op.requires {
+        for perm in requires {
+            if parse_permission_name(perm).is_none() {
+                errors.push(format!("op '{name}' has unknown permission '{perm}'"));
+            }
+        }
+    }
+
+    for guard in &op.guards {
+        errors.extend(validate_guard(manifest, name, op, guard));
+    }
+    for pointer in &op.response.include {
+        if validate_pointer(pointer).is_err() {
+            errors.push(format!(
+                "op '{name}' response pointer '{pointer}' is invalid"
+            ));
+        }
+    }
+    if let Some(pre) = &op.preflight {
+        match manifest.ops.get(pre) {
+            None => errors.push(format!("op '{name}' preflight '{pre}' does not exist")),
+            Some(pre_op) => {
+                if pre_op.access != Access::Read || pre_op.confirm {
+                    errors.push(format!("op '{name}' preflight '{pre}' must be a read op"));
+                }
+                if pre_op.preflight.is_some() {
+                    errors.push(format!("op '{name}' preflight '{pre}' must not chain"));
+                }
+                for (pname, param) in &pre_op.params {
+                    if param.source == SourceKind::Model && !op.params.contains_key(pname) {
+                        errors.push(format!(
+                            "op '{name}' preflight '{pre}' needs model param '{pname}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if op.auth == Some(true) && manifest.auth.kind == AuthKind::None {
+        errors.push(format!(
+            "op '{name}' requires auth but the manifest has none"
+        ));
+    }
+    errors
+}
+
+fn validate_guard(manifest: &Manifest, op_name: &str, op: &Op, guard: &Guard) -> Vec<String> {
+    let mut errors = Vec::new();
+    let pointers: Vec<&str> = match guard {
+        Guard::ResponseFieldEquals { pointer, equals } => {
+            errors.extend(validate_value_ref(manifest, op_name, equals));
+            vec![pointer.as_str()]
+        }
+        Guard::InvokerCanView { pointer } => vec![pointer.as_str()],
+        Guard::ArrayItemFieldEquals {
+            array_pointer,
+            match_pointer,
+            match_param,
+            field_pointer,
+            equals,
+        } => {
+            errors.extend(validate_value_ref(manifest, op_name, equals));
+            if !op.params.contains_key(match_param) {
+                errors.push(format!(
+                    "op '{op_name}' array guard match_param '{match_param}' is not a param"
+                ));
+            }
+            vec![
+                array_pointer.as_str(),
+                match_pointer.as_str(),
+                field_pointer.as_str(),
+            ]
+        }
+    };
+    for pointer in pointers {
+        if validate_pointer(pointer).is_err() || pointer.contains('*') {
+            errors.push(format!(
+                "op '{op_name}' guard pointer '{pointer}' is invalid"
+            ));
+        }
+    }
+    errors
+}
+
+fn validate_value_ref(manifest: &Manifest, op_name: &str, value: &ValueRef) -> Vec<String> {
+    let mut set = 0;
+    if value.config.is_some() {
+        set += 1;
+    }
+    if value.guild {
+        set += 1;
+    }
+    if value.invoker {
+        set += 1;
+    }
+    let mut errors = Vec::new();
+    if set != 1 {
+        errors.push(format!(
+            "op '{op_name}' guard equals must set exactly one of config, guild, invoker"
+        ));
+    }
+    if let Some(key) = &value.config {
+        if !manifest.config.contains_key(key) {
+            errors.push(format!(
+                "op '{op_name}' guard references undeclared config '{key}'"
+            ));
+        }
+    }
+    errors
+}
+
+fn validate_inbound(manifest: &Manifest, inbound: &Inbound) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !valid_header_name(&inbound.header) {
+        errors.push("inbound header name is missing or unsafe".into());
+    }
+    if !manifest.secrets.contains_key(&inbound.secret) {
+        errors.push(format!(
+            "inbound secret '{}' is not declared",
+            inbound.secret
+        ));
+    }
+    if inbound.max_body_bytes == 0 || inbound.max_body_bytes > 1_048_576 {
+        errors.push("inbound max_body_bytes must be between 1 and 1048576".into());
+    }
+    if !inbound.event_pointer.is_empty() && validate_pointer(&inbound.event_pointer).is_err() {
+        errors.push("inbound event_pointer is invalid".into());
+    }
+    if inbound.events.is_empty() {
+        errors.push("inbound has no events".into());
+    }
+    for (name, event) in &inbound.events {
+        if name.is_empty() || name.len() > 64 || name.chars().any(|c| c.is_whitespace()) {
+            errors.push(format!("inbound event '{name}' has an invalid name"));
+        }
+        if event.template.trim().is_empty() {
+            errors.push(format!("inbound event '{name}' has an empty template"));
+        }
+        for pointer in &event.include {
+            if validate_pointer(pointer).is_err() {
+                errors.push(format!(
+                    "inbound event '{name}' include pointer '{pointer}' is invalid"
+                ));
+            }
+        }
+        for pointer in template_pointers(&event.template) {
+            if !event.include.iter().any(|p| p == &pointer) {
+                errors.push(format!(
+                    "inbound event '{name}' template uses '{pointer}' which is not allowlisted"
+                ));
+            }
+        }
+        if let Some(check) = &event.guild_check {
+            if validate_pointer(&check.pointer).is_err() || check.pointer.contains('*') {
+                errors.push(format!(
+                    "inbound event '{name}' guild_check pointer is invalid"
+                ));
+            }
+            errors.extend(validate_value_ref_inbound(manifest, name, &check.equals));
+        }
+    }
+    errors
+}
+
+fn validate_value_ref_inbound(manifest: &Manifest, event: &str, value: &ValueRef) -> Vec<String> {
+    let mut errors = validate_value_ref_count(value);
+    if let Some(key) = &value.config {
+        if !manifest.config.contains_key(key) {
+            errors.push(format!(
+                "inbound event '{event}' references undeclared config '{key}'"
+            ));
+        }
+    }
+    errors
+}
+
+fn validate_value_ref_count(value: &ValueRef) -> Vec<String> {
+    let set = u8::from(value.config.is_some()) + u8::from(value.guild) + u8::from(value.invoker);
+    if set == 1 {
+        Vec::new()
+    } else {
+        vec!["a value ref must set exactly one of config, guild, invoker".into()]
+    }
+}
+
+fn path_placeholders(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('}') else {
+            out.push(rest.to_string());
+            break;
+        };
+        out.push(rest[..end].to_string());
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+fn valid_param_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_') && name.len() <= 64
+}
+
+pub fn load_toml(source: &str) -> Result<Manifest, String> {
+    let manifest: Manifest = toml::from_str(source).map_err(|e| e.to_string())?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+pub fn load_builtin() -> Result<Vec<Manifest>, String> {
+    let sources = [(
+        "raidhelper.toml",
+        include_str!("../../manifests/raidhelper.toml"),
+    )];
+    let mut out = Vec::new();
+    for (name, source) in sources {
+        out.push(load_toml(source).map_err(|e| format!("{name}: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// Permissions an op requires. Missing `requires` uses a fail-closed default.
+pub fn required_names(op: &Op) -> Vec<String> {
+    if let Some(names) = &op.requires {
+        return names.clone();
+    }
+    match op.access {
+        Access::Read => vec!["VIEW_CHANNEL".into()],
+        Access::WriteSelf => vec!["VIEW_CHANNEL".into(), "SEND_MESSAGES".into()],
+        Access::WriteOthers => vec!["MANAGE_EVENTS".into()],
+        Access::Admin => vec!["MANAGE_GUILD".into()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_raidhelper_loads() {
+        let manifests = load_builtin().expect("raidhelper manifest");
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].id, "raidhelper");
+        assert!(manifests[0].ops.contains_key("get_event"));
+        assert!(manifests[0].ops.contains_key("list_events"));
+        assert!(manifests[0].ops.contains_key("add_signup"));
+    }
+
+    #[test]
+    fn unknown_field_fails() {
+        let mut src = include_str!("../../manifests/raidhelper.toml").to_string();
+        src.push_str("\nextra = true\n");
+        let err = load_toml(&src).unwrap_err();
+        assert!(err.to_lowercase().contains("unknown") || err.contains("extra"));
+    }
+
+    #[test]
+    fn undeclared_placeholder_fails() {
+        let src = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+[ops.get]
+method = "GET"
+path = "/things/{thing_id}"
+access = "read"
+requires = ["VIEW_CHANNEL"]
+[ops.get.response]
+include = ["/id"]
+"#;
+        let err = load_toml(src).unwrap_err();
+        assert!(err.contains("thing_id"), "{err}");
+    }
+
+    #[test]
+    fn bad_pointer_fails() {
+        let src = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+[ops.get]
+method = "GET"
+path = "/things"
+access = "read"
+requires = ["VIEW_CHANNEL"]
+[ops.get.response]
+include = ["title"]
+"#;
+        let err = load_toml(src).unwrap_err();
+        assert!(err.contains("pointer") || err.contains("title"), "{err}");
+    }
+
+    #[test]
+    fn http_base_url_fails() {
+        let src = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "http://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+[ops.get]
+method = "GET"
+path = "/things"
+access = "read"
+requires = ["VIEW_CHANNEL"]
+[ops.get.response]
+include = ["/id"]
+"#;
+        let err = load_toml(src).unwrap_err();
+        assert!(err.contains("https"), "{err}");
+    }
+
+    #[test]
+    fn unknown_permission_fails() {
+        let src = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+[ops.get]
+method = "GET"
+path = "/things"
+access = "read"
+requires = ["SUPER_USER"]
+[ops.get.response]
+include = ["/id"]
+"#;
+        let err = load_toml(src).unwrap_err();
+        assert!(err.contains("SUPER_USER"), "{err}");
+    }
+}

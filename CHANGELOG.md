@@ -6,7 +6,38 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ## [Unreleased]
 
+### Security
+- `/lexicon` now defaults to Manage Server, is disabled in DMs, and the handler
+  only accepts `HUSK_OWNER_ID`. The lexicon file is global, and Discord lets
+  server admins override a command's default permission, so the owner check is
+  required. Unset `HUSK_OWNER_ID` disables the command. `/remember` and
+  `/integrate` are guild-only.
+- Integrations are a non-escalating proxy: the invoker is the @mention author,
+  Discord permission bits are intersected with the bot's own bits, and writes
+  wait for that same person's Confirm click. A one-time Redis token (5 minute
+  TTL, deleted atomically) stops a double click or someone else's click.
+- Outbound integration HTTP uses its own client: https only, the manifest host,
+  no redirects, timeouts, and a response size cap. It is not the SearXNG client.
+- Secrets are entered in a modal and stored AES-256-GCM. They are not logged,
+  repeated, or sent to the model.
+- Inbound webhooks authenticate with HMAC-SHA256 or, for Raid-Helper, the
+  Authorization header plus a hashed per-guild route token. Routing uses that
+  token, not the payload. Posts use a fixed template with mentions disabled.
+  A webhook cannot run a write and is not sent to the LLM.
+
 ### Added
+- Manifest-driven integrations. Built-in TOML is compiled in and validated at
+  startup (unknown fields, bad URLs, undeclared placeholders, and bad pointers
+  refuse to boot). Params come from the model, the invoker, the guild, guild
+  config, or a constant. Guards are a closed set written in Rust.
+- Raid-Helper API v4: `get_event`, `list_events`, and self-only `add_signup`.
+  Enable it per server with `/integrate` (Manage Server). Individual ops can
+  be turned off. There is no per-role override of LLM tools yet; disabling an
+  op is guild-wide.
+- Inbound webhook listener (`HUSK_WEBHOOK_ADDR`) for `POST /hooks/{integration}/{route_token}`,
+  meant to sit behind Cloudflare Tunnel. Raid-Helper webhooks require Premium.
+- Tool registry. `web_search` is a tool. An unknown tool or a tool error is
+  returned to the model as a tool result, and the reply still completes.
 - Runner-agnostic chat: the live chat/tool-call loop now speaks the OpenAI
   Chat Completions API (`/v1/chat/completions`), so Husk works against any
   OpenAI-compatible backend — Ollama, llama.cpp (`llama-server`), LM Studio, etc.
@@ -14,14 +45,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 - `LLM_BASE_URL` / `LLM_MODEL` config (runner-neutral). The legacy
   `OLLAMA_HOST` / `OLLAMA_MODEL` names still work as aliases (`LLM_*` wins if
   both are set). Base URL is accepted with or without a trailing `/v1`.
-- `LLM_API_KEY` (optional): bearer token for the chat endpoint (LM Studio /
-  hosted gateways). Local runners ignore it. Chat only — the distiller path has
-  no auth.
+- `LLM_API_KEY` (optional): bearer token for hosted gateways (LM Studio,
+  OpenAI, …). Local runners ignore it. Sent on both chat and distillation.
 
 ### Fixed
 - Tool calls: all tool calls in an assistant turn are now answered (each linked
-  by its `tool_call_id`), instead of only the first. An unrecognized tool name
-  now surfaces an explicit error instead of returning an empty reply.
+  by its `tool_call_id`), instead of only the first. An unknown tool name or a
+  tool failure is a tool-role error the model can recover from, instead of
+  aborting the reply.
 
 ### Changed
 - Renamed the `ollama` module to `llm` and the `OllamaMessage` type to

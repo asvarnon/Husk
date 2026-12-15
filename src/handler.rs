@@ -1,4 +1,6 @@
-use crate::llm;
+use crate::integrations::{self, Manifest};
+use crate::llm::{self, ChatOutput};
+use crate::perms;
 use crate::redis::{RedisState, StoredMessage};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,7 +13,7 @@ use serenity::all::{
     AutoArchiveDuration, Channel, ChannelType, Command, CommandDataOptionValue, CommandInteraction,
     CommandOptionType, Context, CreateCommand, CreateCommandOption, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, CreateThread, EditInteractionResponse,
-    EditThread, EventHandler, GuildChannel, GuildId, Interaction, Message, Ready,
+    EditThread, EventHandler, GuildChannel, GuildId, Interaction, Message, Permissions, Ready,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -34,15 +36,18 @@ impl LexiconScorer for HotSwapScorer {
 }
 
 pub struct BotData {
-    pub redis: Mutex<RedisState>,
+    pub redis: Arc<Mutex<RedisState>>,
     /// OpenAI-compatible backend base URL, version path included (`.../v1`, or `.../api/paas/v4`
     /// for Z.ai). Husk appends only `/chat/completions`. Runner-neutral — Ollama, llama.cpp,
     /// LM Studio, OpenAI, Z.ai, etc.
     pub llm_base_url: String,
     pub llm_model: String,
-    /// Optional bearer token for the chat endpoint. Local runners ignore it; the distiller
-    /// path has no auth support.
+    /// Optional bearer token for the chat endpoint and for distillation. Local runners ignore it.
     pub llm_api_key: Option<String>,
+    /// Discord user id allowed to edit the global persona lexicon. `None` disables `/lexicon`.
+    /// Default member permissions can be overridden by server admins, so the handler checks this
+    /// itself. The lexicon file is global, not per guild.
+    pub owner_id: Option<u64>,
     /// SearXNG JSON endpoint, or `None` when web search is disabled.
     pub searxng_url: Option<String>,
     pub system_prompt: String,
@@ -53,6 +58,9 @@ pub struct BotData {
     pub lexicon_path: Option<PathBuf>,
     /// Live scorer — swapped in-place after every `/lexicon` write; no restart needed.
     pub live_scorer: Arc<RwLock<Option<ConfigLexiconScorer>>>,
+    pub manifests: Vec<Arc<Manifest>>,
+    pub executor: Arc<crate::integrations::Executor>,
+    pub store: Arc<crate::integrations::IntegrationStore>,
 }
 
 pub struct Handler {
@@ -139,13 +147,40 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(cmd) = interaction else {
-            return;
-        };
-        match cmd.data.name.as_str() {
-            "remember" => self.handle_slash_remember(&ctx, &cmd).await,
-            "lexicon" => self.handle_slash_lexicon(&ctx, &cmd).await,
+        match interaction {
+            Interaction::Command(cmd) => match cmd.data.name.as_str() {
+                "remember" => self.handle_slash_remember(&ctx, &cmd).await,
+                "lexicon" => self.handle_slash_lexicon(&ctx, &cmd).await,
+                "integrate" => {
+                    integrations::command::handle_integrate(&ctx, &self.data, &cmd).await
+                }
+                _ => {}
+            },
+            Interaction::Component(component) => {
+                integrations::command::handle_component(&ctx, &self.data, &component).await
+            }
+            Interaction::Modal(modal) if modal.data.custom_id.starts_with("husk:secret:") => {
+                integrations::command::handle_secret_modal(&ctx, &self.data, &modal).await
+            }
             _ => {}
+        }
+    }
+
+    async fn guild_delete(
+        &self,
+        _ctx: Context,
+        incomplete: serenity::all::UnavailableGuild,
+        _full: Option<serenity::all::Guild>,
+    ) {
+        // `unavailable` means an outage, not that the bot left.
+        if incomplete.unavailable {
+            return;
+        }
+        if let Err(err) = self.data.store.remove_guild(incomplete.id.get()).await {
+            warn!(
+                "failed to drop integration state for {}: {err}",
+                incomplete.id
+            );
         }
     }
 }
@@ -179,25 +214,70 @@ impl Handler {
 
         let _ = thread_channel_id.broadcast_typing(&ctx.http).await;
 
-        let response = llm::run_chat(
+        // The invoker is the author of this mention. Tool checks use these bits,
+        // not anything the message text or the history claims.
+        let tool_cx = match perms::resolve_message(ctx, msg).await {
+            Some(resolved) => {
+                integrations::command::context_from_resolved(self.data.http.clone(), resolved)
+            }
+            None => crate::tools::ToolContext::bare(self.data.http.clone()),
+        };
+        let tools = integrations::tools_for(
+            &tool_cx,
+            self.data.searxng_url.as_deref(),
+            &self.data.manifests,
+            &self.data.executor,
+            &self.data.store,
+        )
+        .await;
+        let output = llm::run_chat(
             &self.data.http,
             &self.data.llm_base_url,
             &self.data.llm_model,
             &history,
             &self.data.system_prompt,
-            self.data.searxng_url.as_deref(),
+            &tools,
+            &tool_cx,
             memory_block.as_deref(),
             self.data.llm_api_key.as_deref(),
         )
         .await?;
 
-        thread_channel_id
-            .send_message(&ctx.http, CreateMessage::new().content(&response))
-            .await?;
+        let assistant_text = match output {
+            ChatOutput::Reply(response) => {
+                thread_channel_id
+                    .send_message(&ctx.http, CreateMessage::new().content(&response))
+                    .await?;
+                response
+            }
+            ChatOutput::Confirm(action) => {
+                let token = integrations::new_token();
+                let summary = action.summary.clone();
+                let record = integrations::PendingRecord {
+                    invoker_id: action.invoker_id,
+                    action,
+                };
+                {
+                    let mut redis = self.data.redis.lock().await;
+                    integrations::RedisPending {
+                        conn: &mut redis.conn,
+                    }
+                    .insert(&token, &record)
+                    .await?;
+                }
+                thread_channel_id
+                    .send_message(
+                        &ctx.http,
+                        integrations::command::confirm_message(&summary, &token),
+                    )
+                    .await?;
+                format!("Waiting for confirmation: {summary}")
+            }
+        };
 
         history.push(StoredMessage {
             role: "assistant".to_string(),
-            content: response,
+            content: assistant_text,
             name: None,
         });
 
@@ -269,7 +349,16 @@ impl Handler {
 
         let guild_id = match cmd.guild_id {
             Some(g) => g.get(),
-            None => return,
+            None => {
+                let _ = cmd
+                    .edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new()
+                            .content("`/remember` only works in a server thread."),
+                    )
+                    .await;
+                return;
+            }
         };
         let thread_id = cmd.channel_id.get();
 
@@ -304,6 +393,24 @@ impl Handler {
     }
 
     async fn handle_slash_lexicon(&self, ctx: &Context, cmd: &CommandInteraction) {
+        if let Err(reason) = lexicon_gate(
+            self.data.owner_id,
+            cmd.user.id.get(),
+            cmd.guild_id.map(|g| g.get()),
+        ) {
+            let _ = cmd
+                .create_response(
+                    &ctx.http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(reason)
+                            .ephemeral(true),
+                    ),
+                )
+                .await;
+            return;
+        }
+
         let Some(ref path) = self.data.lexicon_path else {
             let _ = cmd
                 .create_response(
@@ -503,9 +610,15 @@ impl Handler {
 fn slash_commands() -> Vec<CreateCommand> {
     vec![
         CreateCommand::new("remember")
-            .description("Distill this thread into long-term memory and archive it."),
+            .description("Distill this thread into long-term memory and archive it.")
+            .dm_permission(false),
+        integrations::command::integrate_command(),
+        // Manage Server is the default. Guild admins can override that in Discord, and the
+        // lexicon is one global file, so `lexicon_gate` also requires `HUSK_OWNER_ID`.
         CreateCommand::new("lexicon")
             .description("Manage the persona lexicon.")
+            .dm_permission(false)
+            .default_member_permissions(Permissions::MANAGE_GUILD)
             .add_option(
                 CreateCommandOption::new(
                     CommandOptionType::SubCommandGroup,
@@ -621,6 +734,25 @@ fn slash_commands() -> Vec<CreateCommand> {
     ]
 }
 
+/// Whether this user may edit the global lexicon. Fail closed: DMs are refused, and so is
+/// every caller when `HUSK_OWNER_ID` is unset.
+pub fn lexicon_gate(
+    owner_id: Option<u64>,
+    user_id: u64,
+    guild_id: Option<u64>,
+) -> Result<(), &'static str> {
+    if guild_id.is_none() {
+        return Err("The lexicon command only works in a server, not in DMs.");
+    }
+    let Some(owner_id) = owner_id else {
+        return Err("Lexicon edits are disabled until HUSK_OWNER_ID is set.");
+    };
+    if user_id != owner_id {
+        return Err("Only the bot owner can edit the lexicon.");
+    }
+    Ok(())
+}
+
 fn string_opt(opts: &[serenity::all::CommandDataOption], name: &str) -> Option<String> {
     opts.iter().find(|o| o.name == name).and_then(|o| {
         if let CommandDataOptionValue::String(s) = &o.value {
@@ -717,7 +849,7 @@ fn truncate(s: &str, max: usize) -> String {
     if trimmed.chars().count() <= max {
         trimmed.to_string()
     } else {
-        format!("{}...", &trimmed.chars().take(max).collect::<String>())
+        format!("{}...", trimmed.chars().take(max).collect::<String>())
     }
 }
 
@@ -734,6 +866,31 @@ fn strip_bot_mention(content: &str, bot_id: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- lexicon_gate ---
+
+    #[test]
+    fn lexicon_refuses_dms() {
+        let err = lexicon_gate(Some(7), 7, None).unwrap_err();
+        assert!(err.contains("DMs") || err.contains("server"));
+    }
+
+    #[test]
+    fn lexicon_refuses_when_owner_unset() {
+        let err = lexicon_gate(None, 7, Some(1)).unwrap_err();
+        assert!(err.contains("HUSK_OWNER_ID"));
+    }
+
+    #[test]
+    fn lexicon_refuses_non_owner() {
+        let err = lexicon_gate(Some(7), 8, Some(1)).unwrap_err();
+        assert!(err.contains("owner"));
+    }
+
+    #[test]
+    fn lexicon_allows_owner_in_guild() {
+        assert!(lexicon_gate(Some(7), 7, Some(1)).is_ok());
+    }
 
     // --- strip_bot_mention ---
 
