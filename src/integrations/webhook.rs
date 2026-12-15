@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use hmac::Mac;
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -234,9 +235,9 @@ async fn receive(
             return StatusCode::UNAUTHORIZED;
         }
     }
-    let value: Value = match serde_json::from_slice(&body) {
+    let value = match parse_webhook_json(&body) {
         Ok(value) => value,
-        Err(_) => return StatusCode::BAD_REQUEST,
+        Err(()) => return StatusCode::BAD_REQUEST,
     };
     let event_name = if inbound.event_pointer.is_empty() {
         route.event.clone()
@@ -297,6 +298,58 @@ async fn receive(
         tracing::warn!(integration, "webhook notice failed: {err}");
     }
     StatusCode::OK
+}
+
+/// Accept only a JSON object, and only if it stays within a small nesting depth.
+/// The byte cap is applied before this runs. The model never sees this value.
+fn parse_webhook_json(body: &[u8]) -> Result<Value, ()> {
+    if body.is_empty() || !json_within_depth(body, 16) {
+        return Err(());
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let value = Value::deserialize(&mut de).map_err(|_| ())?;
+    de.end().map_err(|_| ())?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(())
+    }
+}
+
+/// Scan the raw JSON and reject anything nested deeper than `max_depth`.
+fn json_within_depth(body: &[u8], max_depth: u32) -> bool {
+    let mut depth = 0u32;
+    let mut in_string = false;
+    let mut escape = false;
+    for &byte in body {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    !in_string && depth == 0
 }
 
 fn dedupe_key(

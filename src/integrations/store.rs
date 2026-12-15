@@ -8,7 +8,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -325,8 +325,8 @@ pub fn parse_secrets_key(raw: &str) -> Result<[u8; 32], String> {
 fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<EncryptedSecret, StoreError> {
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|_| StoreError::Crypto("key length".into()))?;
-    let mut nonce_bytes = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    // Drawn from the OS RNG. There is no fixed nonce literal.
+    let nonce_bytes: [u8; 12] = rand::rngs::OsRng.gen();
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
         .map_err(|_| StoreError::Crypto("encrypt failed".into()))?;
