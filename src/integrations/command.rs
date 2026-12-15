@@ -1,0 +1,756 @@
+//! `/integrate` and the Confirm button. Manage Server, guild only.
+//! Secrets arrive through a modal and are stored encrypted. Replies never echo them.
+
+use serenity::all::{
+    ButtonStyle, Channel, ChannelType, CommandDataOptionValue, CommandInteraction,
+    CommandOptionType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
+    CreateButton, CreateCommand, CreateCommandOption, CreateInputText, CreateInteractionResponse,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditInteractionResponse,
+    InputTextStyle, ModalInteraction, Permissions,
+};
+use std::sync::Arc;
+
+use super::confirm::{
+    confirm_id, new_token, token_from_custom_id, PendingRecord, RedisPending, TakeResult,
+};
+use super::manifest::Manifest;
+use super::store::WebhookRoute;
+use crate::handler::BotData;
+use crate::perms::{self, InteractionPerms};
+use crate::tools::ToolContext;
+
+pub fn integrate_command() -> CreateCommand {
+    CreateCommand::new("integrate")
+        .description("Enable a built-in service for this server.")
+        .dm_permission(false)
+        .default_member_permissions(Permissions::MANAGE_GUILD)
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::SubCommand,
+            "list",
+            "List built-in integrations and whether this server has them on",
+        ))
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "enable",
+                "Enable an integration and save its keys",
+            )
+            .add_sub_option(integration_option(true)),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "disable",
+                "Disable an integration",
+            )
+            .add_sub_option(integration_option(true)),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "op",
+                "Enable or disable one operation",
+            )
+            .add_sub_option(integration_option(true))
+            .add_sub_option(
+                CreateCommandOption::new(CommandOptionType::String, "op", "Operation name")
+                    .required(true),
+            )
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Boolean,
+                    "enabled",
+                    "Whether the operation is available to the model",
+                )
+                .required(true),
+            ),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "webhook",
+                "Create a one-time webhook URL for one event",
+            )
+            .add_sub_option(integration_option(true))
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "event",
+                    "Event name, such as event.create",
+                )
+                .required(true),
+            )
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Channel,
+                    "channel",
+                    "Channel that receives the notice",
+                )
+                .required(true),
+            ),
+        )
+}
+
+fn integration_option(required: bool) -> CreateCommandOption {
+    CreateCommandOption::new(
+        CommandOptionType::String,
+        "integration",
+        "Built-in integration id",
+    )
+    .required(required)
+}
+
+fn no_mentions() -> CreateAllowedMentions {
+    CreateAllowedMentions::new()
+        .everyone(false)
+        .all_users(false)
+        .all_roles(false)
+}
+
+fn ephemeral(content: impl Into<String>) -> CreateInteractionResponse {
+    CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new()
+            .content(content)
+            .ephemeral(true)
+            .allowed_mentions(no_mentions()),
+    )
+}
+
+pub async fn handle_integrate(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
+    if cmd.guild_id.is_none() {
+        let _ = cmd
+            .create_response(ctx, ephemeral("`/integrate` only works in a server."))
+            .await;
+        return;
+    }
+    if !manage_guild(cmd) {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("You need Manage Server to change integrations."),
+            )
+            .await;
+        return;
+    }
+    let Some((name, opts)) = subcommand(cmd) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integrate command."))
+            .await;
+        return;
+    };
+    match name {
+        "list" => list(ctx, data, cmd).await,
+        "enable" => enable(ctx, data, cmd, opts).await,
+        "disable" => disable(ctx, data, cmd, opts).await,
+        "op" => set_op(ctx, data, cmd, opts).await,
+        "webhook" => webhook(ctx, data, cmd, opts).await,
+        _ => {
+            let _ = cmd
+                .create_response(ctx, ephemeral("Unknown integrate command."))
+                .await;
+        }
+    }
+}
+
+fn manage_guild(cmd: &CommandInteraction) -> bool {
+    let Some(perms) = cmd.member.as_ref().and_then(|m| m.permissions) else {
+        return false;
+    };
+    perms.contains(Permissions::MANAGE_GUILD) || perms.contains(Permissions::ADMINISTRATOR)
+}
+
+fn subcommand(cmd: &CommandInteraction) -> Option<(&str, &[serenity::all::CommandDataOption])> {
+    let opt = cmd.data.options.first()?;
+    match &opt.value {
+        CommandDataOptionValue::SubCommand(opts) => Some((opt.name.as_str(), opts)),
+        _ => None,
+    }
+}
+
+fn string_opt(opts: &[serenity::all::CommandDataOption], name: &str) -> Option<String> {
+    opts.iter()
+        .find(|o| o.name == name)
+        .and_then(|o| match &o.value {
+            CommandDataOptionValue::String(s) => Some(s.clone()),
+            _ => None,
+        })
+}
+
+fn bool_opt(opts: &[serenity::all::CommandDataOption], name: &str) -> Option<bool> {
+    opts.iter()
+        .find(|o| o.name == name)
+        .and_then(|o| match &o.value {
+            CommandDataOptionValue::Boolean(v) => Some(*v),
+            _ => None,
+        })
+}
+
+fn find_manifest<'a>(data: &'a BotData, id: &str) -> Option<&'a Arc<Manifest>> {
+    data.manifests.iter().find(|m| m.id == id)
+}
+
+async fn list(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
+    let guild = cmd.guild_id.unwrap().get();
+    let mut lines = Vec::new();
+    for manifest in &data.manifests {
+        let on = data.store.is_enabled(guild, &manifest.id).await;
+        let mut disabled = Vec::new();
+        for op in manifest.ops.keys() {
+            if on && !data.store.op_enabled(guild, &manifest.id, op).await {
+                disabled.push(op.clone());
+            }
+        }
+        let state = if on { "enabled" } else { "disabled" };
+        let extra = if disabled.is_empty() {
+            String::new()
+        } else {
+            format!(" (off: {})", disabled.join(", "))
+        };
+        lines.push(format!("`{}` — {state}{extra}", manifest.id));
+    }
+    let content = if lines.is_empty() {
+        "No integrations are built in.".to_string()
+    } else {
+        lines.join("\n")
+    };
+    let _ = cmd.create_response(ctx, ephemeral(content)).await;
+}
+
+async fn enable(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+) {
+    let Some(id) = string_opt(opts, "integration") else {
+        return;
+    };
+    let Some(manifest) = find_manifest(data, &id) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    };
+    if !data.store.has_key() && !manifest.secrets.is_empty() {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("Set HUSK_SECRETS_KEY before saving an integration key."),
+            )
+            .await;
+        return;
+    }
+    if manifest.secrets.is_empty() {
+        if let Err(err) = data
+            .store
+            .set_enabled(cmd.guild_id.unwrap().get(), &id, true)
+            .await
+        {
+            let _ = cmd
+                .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+                .await;
+            return;
+        }
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Enabled `{id}`.")))
+            .await;
+        return;
+    }
+    let mut rows = Vec::new();
+    for (name, decl) in &manifest.secrets {
+        let label = decl.description.clone().unwrap_or_else(|| name.clone());
+        let label: String = label.chars().take(45).collect();
+        let input = CreateInputText::new(InputTextStyle::Short, label, name)
+            .required(name == "api_key")
+            .max_length(200);
+        rows.push(CreateActionRow::InputText(input));
+    }
+    let modal =
+        CreateModal::new(format!("husk:secret:{id}"), format!("Keys for {id}")).components(rows);
+    let _ = cmd
+        .create_response(ctx, CreateInteractionResponse::Modal(modal))
+        .await;
+}
+
+async fn disable(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+) {
+    let Some(id) = string_opt(opts, "integration") else {
+        return;
+    };
+    if find_manifest(data, &id).is_none() {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    }
+    let guild = cmd.guild_id.unwrap().get();
+    if let Err(err) = data.store.set_enabled(guild, &id, false).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+            .await;
+        return;
+    }
+    let _ = cmd
+        .create_response(ctx, ephemeral(format!("Disabled `{id}`.")))
+        .await;
+}
+
+async fn set_op(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+) {
+    let Some(id) = string_opt(opts, "integration") else {
+        return;
+    };
+    let Some(op) = string_opt(opts, "op") else {
+        return;
+    };
+    let Some(enabled) = bool_opt(opts, "enabled") else {
+        return;
+    };
+    let Some(manifest) = find_manifest(data, &id) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    };
+    if !manifest.ops.contains_key(&op) {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown operation."))
+            .await;
+        return;
+    }
+    let guild = cmd.guild_id.unwrap().get();
+    if let Err(err) = data.store.set_op(guild, &id, &op, enabled).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+            .await;
+        return;
+    }
+    let word = if enabled { "enabled" } else { "disabled" };
+    let _ = cmd
+        .create_response(ctx, ephemeral(format!("`{id}__{op}` is {word}.")))
+        .await;
+}
+
+async fn webhook(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+) {
+    let Some(id) = string_opt(opts, "integration") else {
+        return;
+    };
+    let Some(event) = string_opt(opts, "event") else {
+        return;
+    };
+    let Some(channel) = opts
+        .iter()
+        .find(|o| o.name == "channel")
+        .and_then(|o| match &o.value {
+            CommandDataOptionValue::Channel(id) => Some(*id),
+            _ => None,
+        })
+    else {
+        let _ = cmd.create_response(ctx, ephemeral("Pick a channel.")).await;
+        return;
+    };
+    let Some(manifest) = find_manifest(data, &id) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    };
+    let known = manifest
+        .inbound
+        .as_ref()
+        .is_some_and(|inbound| inbound.events.contains_key(&event));
+    if !known {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("That integration has no such webhook event."),
+            )
+            .await;
+        return;
+    }
+    if !data
+        .store
+        .is_enabled(cmd.guild_id.unwrap().get(), &id)
+        .await
+    {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("Enable the integration before adding a webhook."),
+            )
+            .await;
+        return;
+    }
+    let token = new_token();
+    let route = WebhookRoute {
+        token_hash: super::webhook::hash_token(&token),
+        channel_id: channel.get(),
+        event,
+    };
+    if let Err(err) = data
+        .store
+        .set_webhook(cmd.guild_id.unwrap().get(), &id, route)
+        .await
+    {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+            .await;
+        return;
+    }
+    let content = format!(
+        "Webhook path (shown once; only the hash is stored):\n`/hooks/{id}/{token}`\n\
+         Point a Cloudflare Tunnel hostname at `HUSK_WEBHOOK_ADDR` and give Raid-Helper that public URL. \
+         Raid-Helper webhooks require Premium. A new URL replaces the previous one for this event."
+    );
+    let _ = cmd.create_response(ctx, ephemeral(content)).await;
+}
+
+pub async fn handle_secret_modal(ctx: &Context, data: &BotData, modal: &ModalInteraction) {
+    let Some(id) = modal.data.custom_id.strip_prefix("husk:secret:") else {
+        return;
+    };
+    let Some(guild) = modal.guild_id else {
+        let _ = modal
+            .create_response(ctx, ephemeral("`/integrate` only works in a server."))
+            .await;
+        return;
+    };
+    let perms = modal.member.as_ref().and_then(|m| m.permissions);
+    let allowed = perms
+        .map(|p| p.contains(Permissions::MANAGE_GUILD) || p.contains(Permissions::ADMINISTRATOR))
+        .unwrap_or(false);
+    if !allowed {
+        let _ = modal
+            .create_response(ctx, ephemeral("You need Manage Server to save a key."))
+            .await;
+        return;
+    }
+    if find_manifest(data, id).is_none() {
+        let _ = modal
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    }
+    let mut saved = Vec::new();
+    for row in &modal.data.components {
+        for comp in &row.components {
+            let serenity::all::ActionRowComponent::InputText(input) = comp else {
+                continue;
+            };
+            let Some(value) = input.value.as_deref() else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if let Err(err) = data
+                .store
+                .set_secret(guild.get(), id, &input.custom_id, value)
+                .await
+            {
+                let _ = modal
+                    .create_response(ctx, ephemeral(format!("Could not store the key: {err}")))
+                    .await;
+                return;
+            }
+            saved.push(input.custom_id.clone());
+        }
+    }
+    if let Err(err) = data.store.set_enabled(guild.get(), id, true).await {
+        let _ = modal
+            .create_response(ctx, ephemeral(format!("Could not enable it: {err}")))
+            .await;
+        return;
+    }
+    let names = if saved.is_empty() {
+        "no new keys".to_string()
+    } else {
+        saved.join(", ")
+    };
+    // Names only. The values are not included.
+    let _ = modal
+        .create_response(
+            ctx,
+            ephemeral(format!(
+                "Enabled `{id}`. Stored {names}. The values are not shown again."
+            )),
+        )
+        .await;
+}
+
+pub async fn handle_component(ctx: &Context, data: &BotData, component: &ComponentInteraction) {
+    let Some((kind, token)) = token_from_custom_id(&component.data.custom_id) else {
+        return;
+    };
+    let user_id = component.user.id.get();
+    let peeked = {
+        let mut redis = data.redis.lock().await;
+        let mut pending = RedisPending {
+            conn: &mut redis.conn,
+        };
+        match pending.peek(token).await {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!("pending lookup failed: {err}");
+                None
+            }
+        }
+    };
+    let Some(record) = peeked else {
+        let _ = component
+            .create_response(
+                ctx,
+                CreateInteractionResponse::UpdateMessage(
+                    CreateInteractionResponseMessage::new()
+                        .content("That confirmation expired or was already used.")
+                        .components(Vec::new())
+                        .allowed_mentions(no_mentions()),
+                ),
+            )
+            .await;
+        return;
+    };
+    if record.invoker_id != user_id {
+        let _ = component
+            .create_response(
+                ctx,
+                ephemeral("Only the person who asked can confirm this."),
+            )
+            .await;
+        return;
+    }
+    if kind == "cancel" {
+        let _ = take(data, token, user_id).await;
+        let _ = component
+            .create_response(
+                ctx,
+                CreateInteractionResponse::UpdateMessage(
+                    CreateInteractionResponseMessage::new()
+                        .content("Cancelled.")
+                        .components(Vec::new())
+                        .allowed_mentions(no_mentions()),
+                ),
+            )
+            .await;
+        return;
+    }
+
+    let Some(guild_id) = component.guild_id else {
+        let _ = component
+            .create_response(ctx, ephemeral("Confirmations only work in a server."))
+            .await;
+        return;
+    };
+    let tool_cx = match confirm_context(ctx, data, component, &record).await {
+        Some(cx) => cx,
+        None => {
+            let _ = component
+                .create_response(
+                    ctx,
+                    ephemeral("Permissions changed, so this was not applied."),
+                )
+                .await;
+            return;
+        }
+    };
+    let manifest = data
+        .manifests
+        .iter()
+        .find(|m| m.id == record.action.integration_id);
+    let Some(manifest) = manifest else {
+        let _ = component
+            .create_response(ctx, ephemeral("That integration is no longer available."))
+            .await;
+        return;
+    };
+    let Some(op) = manifest.ops.get(&record.action.op_name) else {
+        return;
+    };
+    if !crate::integrations::executor::permissions_allow(op, &tool_cx) {
+        let _ = component
+            .create_response(
+                ctx,
+                ephemeral("Permissions changed, so this was not applied."),
+            )
+            .await;
+        return;
+    }
+    if let Err(err) = component.defer(ctx).await {
+        tracing::warn!("confirm defer failed: {err}");
+        return;
+    }
+    let taken = take(data, token, user_id).await;
+    let TakeResult::Taken(record) = taken else {
+        let _ = component
+            .edit_response(
+                ctx,
+                EditInteractionResponse::new()
+                    .content("That confirmation expired or was already used.")
+                    .components(Vec::new()),
+            )
+            .await;
+        return;
+    };
+    let overrides = data
+        .store
+        .config_overrides(guild_id.get(), &manifest.id)
+        .await;
+    let secret_name = manifest.auth.secret.clone();
+    let mut secret = None;
+    if op.auth.unwrap_or(true) {
+        if let Some(name) = &secret_name {
+            secret = data
+                .store
+                .reveal_secret(guild_id.get(), &manifest.id, name)
+                .await
+                .ok()
+                .flatten();
+        }
+    }
+    let result = data
+        .executor
+        .execute_confirmed_with_config(
+            manifest,
+            &record.action,
+            &tool_cx,
+            secret.as_deref(),
+            &overrides,
+        )
+        .await;
+    if let Some(value) = secret.as_mut() {
+        use zeroize::Zeroize;
+        value.zeroize();
+    }
+    let content = match result {
+        Ok(text) => clip_discord(&text),
+        Err(err) => clip_discord(&err.into_tool_text()),
+    };
+    let _ = component
+        .edit_response(
+            ctx,
+            EditInteractionResponse::new()
+                .content(content)
+                .components(Vec::new()),
+        )
+        .await;
+}
+
+async fn take(data: &BotData, token: &str, invoker: u64) -> TakeResult {
+    let mut redis = data.redis.lock().await;
+    RedisPending {
+        conn: &mut redis.conn,
+    }
+    .take_if_invoker(token, invoker)
+    .await
+    .unwrap_or(TakeResult::Missing)
+}
+
+async fn confirm_context(
+    ctx: &Context,
+    data: &BotData,
+    component: &ComponentInteraction,
+    record: &PendingRecord,
+) -> Option<ToolContext> {
+    let guild_id = component.guild_id?;
+    let member = component.member.as_ref()?;
+    let private_thread = match component.channel_id.to_channel(&ctx.http).await {
+        Ok(Channel::Guild(gc)) => gc.kind == ChannelType::PrivateThread,
+        _ => false,
+    };
+    let bot_id = ctx.cache.current_user().id;
+    let cached_roles = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&bot_id).map(|m| m.roles.clone()));
+    let bot_roles = match cached_roles {
+        Some(roles) if !roles.is_empty() => roles,
+        _ => guild_id
+            .member(&ctx.http, bot_id)
+            .await
+            .map(|m| m.roles)
+            .unwrap_or_default(),
+    };
+    let resolved = perms::resolve_interaction(
+        InteractionPerms {
+            guild_id,
+            channel_id: component.channel_id,
+            invoker_id: component.user.id,
+            member_perms: member.permissions,
+            app_perms: component.app_permissions,
+            invoker_roles: member.roles.clone(),
+            timed_out: perms::is_timed_out(member.communication_disabled_until),
+            private_thread,
+            bot_id,
+            bot_member: None,
+        },
+        ctx.cache.clone(),
+        ctx.http.clone(),
+    )?;
+    // `bot_member` was not passed; copy the roles we resolved onto the context.
+    let mut cx = context_from_resolved(data.http.clone(), resolved);
+    cx.bot_roles = bot_roles;
+    cx.channels = Arc::new(perms::DiscordChannelView {
+        cache: ctx.cache.clone(),
+        http: ctx.http.clone(),
+        invoker_id: component.user.id,
+        bot_id,
+    });
+    if cx.invoker_id.get() != record.invoker_id {
+        return None;
+    }
+    Some(cx)
+}
+
+pub fn context_from_resolved(http: reqwest::Client, resolved: perms::ResolvedPerms) -> ToolContext {
+    let channels = resolved.channel_view();
+    ToolContext {
+        http,
+        guild_id: Some(resolved.guild_id),
+        channel_id: resolved.channel_id,
+        perm_channel_id: resolved.perm_channel_id,
+        invoker_id: resolved.invoker_id,
+        invoker_perms: resolved.invoker_perms,
+        bot_perms: resolved.bot_perms,
+        invoker_roles: resolved.invoker_roles.clone(),
+        bot_id: resolved.bot_id,
+        bot_roles: resolved.bot_roles.clone(),
+        timed_out: resolved.timed_out,
+        private_thread: resolved.private_thread,
+        channels,
+    }
+}
+
+pub fn confirm_message(summary: &str, token: &str) -> CreateMessage {
+    let confirm = CreateButton::new(confirm_id(token))
+        .label("Confirm")
+        .style(ButtonStyle::Success);
+    let cancel = CreateButton::new(crate::integrations::cancel_id(token))
+        .label("Cancel")
+        .style(ButtonStyle::Secondary);
+    CreateMessage::new()
+        .content(clip_discord(summary))
+        .components(vec![CreateActionRow::Buttons(vec![confirm, cancel])])
+        .allowed_mentions(no_mentions())
+}
+
+fn clip_discord(text: &str) -> String {
+    if text.chars().count() <= 1900 {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(1900).collect::<String>())
+    }
+}

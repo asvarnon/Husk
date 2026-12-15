@@ -1,0 +1,204 @@
+# Raid-Helper API v4. Checked against the official docs (JS bundle of
+# https://raid-helper.dev/documentation/api) on 2026-12-15.
+#
+# Verified there:
+# - Base URL https://raid-helper.xyz/api/v4
+# - Authorization is the raw server API key from /apikey (no "Bearer").
+# - GET /events/{id} is public. GET /servers/{id}/events requires the key and
+#   returns postedEvents.
+# - POST /events/{id}/signups takes userId, className, and specName. The docs say
+#   not to send specName when the template has no specs, and to read the event's
+#   classes array for valid class names. This manifest does not check the array
+#   (no expression language); the API rejects a mismatch.
+# - Signup id in an event payload is a number. Edit/delete signup are not shipped.
+# - Webhooks are Premium. The key from /webhooks show is sent in Authorization.
+#   Verification is optional on their side. Events: event.create, event.edit,
+#   event.delete, comp.update.
+#
+# Unverified (do not treat as fact):
+# - Rate-limit numbers. None are published in those docs.
+# - Whether /webhooks set takes one URL for every event type or one URL per type.
+#   Each Husk route token is bound to one event name.
+# - Whether deliveries are retried, and whether any undocumented timestamp or
+#   delivery-id header exists. Documented requests have neither, so replay cannot
+#   be rejected by a signature window. Husk dedupes an identical body for a short TTL.
+# - comp.update's documented payload has no serverId. Guild routing stays on the
+#   route token; there is no payload guild check for that event.
+# - List-events query names (Page, IncludeSignUps, ChannelFilter, StartTimeFilter,
+#   EndTimeFilter) are documented and intentionally unused here.
+
+id = "raidhelper"
+display_name = "Raid-Helper"
+base_url = "https://raid-helper.xyz/api/v4"
+response_max_bytes = 65536
+
+[auth]
+kind = "header"
+header = "Authorization"
+secret = "api_key"
+
+[secrets.api_key]
+description = "Server API key from /apikey. Sent raw in Authorization."
+
+[secrets.webhook_key]
+description = "Premium webhook key from /webhooks show. Sent raw in Authorization."
+
+[config]
+server_id = { default_from = "guild_id", description = "Raid-Helper server id. Defaults to this Discord guild." }
+
+[ops.get_event]
+method = "GET"
+path = "/events/{event_id}"
+auth = false
+access = "read"
+requires = ["VIEW_CHANNEL"]
+confirm = false
+description = "Fetch one Raid-Helper event by its message id. Only events for this Discord server are returned."
+response_max_bytes = 65536
+
+[ops.get_event.params.event_id]
+in = "path"
+type = "string"
+source = "model"
+pattern = "^[0-9]{5,25}$"
+description = "Raid-Helper event id (the Discord message id of the event)."
+
+[[ops.get_event.guards]]
+kind = "response_field_equals"
+pointer = "/serverId"
+equals = { config = "server_id" }
+
+[[ops.get_event.guards]]
+kind = "invoker_can_view"
+pointer = "/channelId"
+
+[ops.get_event.response]
+include = [
+  "/id",
+  "/title",
+  "/description",
+  "/startTime",
+  "/channelId",
+  "/signUps/*/name",
+  "/signUps/*/className",
+  "/signUps/*/specName",
+]
+
+[ops.list_events]
+method = "GET"
+path = "/servers/{guild_id}/events"
+auth = true
+access = "read"
+requires = ["VIEW_CHANNEL"]
+confirm = false
+description = "List Raid-Helper events posted in this Discord server."
+response_max_bytes = 65536
+
+[ops.list_events.params.guild_id]
+in = "path"
+type = "string"
+source = "guild"
+pattern = "^[0-9]{5,25}$"
+
+[ops.list_events.response]
+include = [
+  "/postedEvents/*/id",
+  "/postedEvents/*/title",
+  "/postedEvents/*/startTime",
+  "/postedEvents/*/channelId",
+  "/postedEvents/*/serverId",
+  "/currentPage",
+  "/eventsOverall",
+]
+
+[ops.add_signup]
+method = "POST"
+path = "/events/{event_id}/signups"
+auth = true
+access = "write_self"
+requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
+confirm = true
+preflight = "get_event"
+description = "Sign the person who asked up for a Raid-Helper event, as themselves. className must be one of that event's classes. Omit specName when the template has no specs."
+response_max_bytes = 65536
+
+[ops.add_signup.params.event_id]
+in = "path"
+type = "string"
+source = "model"
+pattern = "^[0-9]{5,25}$"
+description = "Raid-Helper event id."
+
+[ops.add_signup.params.className]
+in = "body"
+type = "string"
+source = "model"
+max_length = 40
+description = "Class name from the event's classes array."
+
+[ops.add_signup.params.specName]
+in = "body"
+type = "string"
+source = "model"
+required = false
+max_length = 40
+description = "Spec name. Omit when the event template has no specs."
+
+[ops.add_signup.params.userId]
+in = "body"
+type = "string"
+source = "invoker"
+
+[[ops.add_signup.guards]]
+kind = "response_field_equals"
+pointer = "/serverId"
+equals = { config = "server_id" }
+
+[[ops.add_signup.guards]]
+kind = "invoker_can_view"
+pointer = "/channelId"
+
+[ops.add_signup.response]
+include = ["/status", "/event/title"]
+
+[inbound]
+auth = "shared_header"
+header = "Authorization"
+secret = "webhook_key"
+max_body_bytes = 65536
+# Empty: the docs do not show an event-type field in the body. The route token
+# selects the event. [unverified] whether /webhooks set is per event type.
+event_pointer = ""
+
+[inbound.events."event.create"]
+post = "template"
+template = "New Raid-Helper event: {/title} ({/date} {/time})"
+include = ["/title", "/date", "/time", "/serverId"]
+
+[inbound.events."event.create".guild_check]
+pointer = "/serverId"
+equals = { config = "server_id" }
+
+[inbound.events."event.edit"]
+post = "template"
+template = "Raid-Helper event updated: {/title} ({/date} {/time})"
+include = ["/title", "/date", "/time", "/serverId"]
+
+[inbound.events."event.edit".guild_check]
+pointer = "/serverId"
+equals = { config = "server_id" }
+
+[inbound.events."event.delete"]
+post = "template"
+template = "Raid-Helper event deleted: {/title}"
+include = ["/title", "/serverId"]
+
+[inbound.events."event.delete".guild_check]
+pointer = "/serverId"
+equals = { config = "server_id" }
+
+# No serverId in the documented comp.update payload. The route token is the guild binding.
+[inbound.events."comp.update"]
+post = "template"
+template = "Raid-Helper comp updated: {/title}"
+include = ["/title"]

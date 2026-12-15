@@ -1,7 +1,10 @@
 mod handler;
+mod integrations;
 mod llm;
+mod perms;
 mod redis;
 mod search;
+mod tools;
 
 use context_forge::distill::openai_compat::OpenAiCompatDistiller;
 use context_forge::{
@@ -87,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     let llm_model =
         env_alias("LLM_MODEL", "OLLAMA_MODEL").expect("Set LLM_MODEL (or legacy OLLAMA_MODEL)");
     // Optional bearer token for the chat endpoint (LM Studio / hosted gateways). Local runners
-    // ignore it. The distiller path has no auth (see distiller construction below).
+    // ignore it. The same key is passed to the distiller below.
     let llm_api_key = std::env::var("LLM_API_KEY")
         .ok()
         .map(|s| s.trim().to_string())
@@ -102,6 +105,19 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("SEARXNG_URL not set — web search disabled");
     }
     let system_prompt: String = std::env::var("PERSONA").expect("No Persona set.");
+    // The persona lexicon is one global file. Discord default permissions can be overridden
+    // per server, so `/lexicon` also requires this user id. Unset disables the command.
+    let owner_id = std::env::var("HUSK_OWNER_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u64>()
+                .expect("HUSK_OWNER_ID must be a Discord user id")
+        });
+    if owner_id.is_none() {
+        tracing::warn!("HUSK_OWNER_ID is unset — /lexicon is disabled");
+    }
 
     let lexicon_path: Option<PathBuf> = std::env::var("LEXICON_CONFIG")
         .ok()
@@ -246,10 +262,43 @@ async fn main() -> anyhow::Result<()> {
     }
     let distiller = Arc::new(ChunkingDistiller::new(inner, DISTILL_CHUNK_CHARS));
 
-    let redis_state = RedisState::connect(&redis_url).await?;
+    let redis_state = Arc::new(Mutex::new(RedisState::connect(&redis_url).await?));
+
+    let manifests = integrations::load_builtin()
+        .map_err(|e| anyhow::anyhow!(e))?
+        .into_iter()
+        .map(Arc::new)
+        .collect::<Vec<_>>();
+    let secrets_key = match std::env::var("HUSK_SECRETS_KEY") {
+        Ok(raw) if !raw.trim().is_empty() => Some(
+            integrations::parse_secrets_key(&raw)
+                .unwrap_or_else(|e| panic!("HUSK_SECRETS_KEY: {e}")),
+        ),
+        _ => {
+            tracing::warn!("HUSK_SECRETS_KEY is unset — integration secrets cannot be saved");
+            None
+        }
+    };
+    let state_path = std::env::var("HUSK_STATE_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let parent = PathBuf::from(&db_path)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            parent.join("husk-integrations.json")
+        });
+    let store = integrations::IntegrationStore::open(state_path, secrets_key).await?;
+    let executor = Arc::new(integrations::Executor::new());
+    let webhook_addr = std::env::var("HUSK_WEBHOOK_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let data = Arc::new(BotData {
-        redis: Mutex::new(redis_state),
+        redis: redis_state.clone(),
         llm_base_url,
         llm_model,
         llm_api_key,
@@ -260,6 +309,10 @@ async fn main() -> anyhow::Result<()> {
         distiller,
         lexicon_path,
         live_scorer,
+        owner_id,
+        manifests,
+        executor,
+        store,
     });
 
     // Idle sweep: the PRIMARY distill trigger. Distills threads that went quiet ~30 min ago while
@@ -292,8 +345,39 @@ async fn main() -> anyhow::Result<()> {
         GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT | GatewayIntents::GUILDS;
 
     let mut client = Client::builder(&token, intents)
-        .event_handler(Handler { data })
+        .event_handler(Handler { data: data.clone() })
         .await?;
+
+    if let Some(addr) = webhook_addr {
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        tracing::info!(%addr, "webhook listener");
+        let hook_state = Arc::new(integrations::webhook::HookState {
+            manifests: Arc::new(
+                data.manifests
+                    .iter()
+                    .map(|m| (**m).clone())
+                    .collect::<Vec<_>>(),
+            ),
+            store: data.store.clone(),
+            dedupe: Arc::new(integrations::webhook::RedisDedupe { redis: redis_state }),
+            per_token: Arc::new(integrations::webhook::WindowLimiter::new(
+                30,
+                Duration::from_secs(60),
+            )),
+            per_ip: Arc::new(integrations::webhook::WindowLimiter::new(
+                60,
+                Duration::from_secs(60),
+            )),
+            poster: Arc::new(integrations::webhook::DiscordPoster {
+                http: client.http.clone(),
+            }),
+        });
+        tokio::spawn(async move {
+            if let Err(err) = integrations::webhook::serve(listener, hook_state, 65_536).await {
+                tracing::error!("webhook listener stopped: {err}");
+            }
+        });
+    }
 
     tracing::info!("Cawl Inferior awakens");
     client.start().await?;

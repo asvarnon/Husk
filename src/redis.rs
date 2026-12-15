@@ -18,7 +18,7 @@ pub fn now_unix() -> i64 {
 }
 
 pub struct RedisState {
-    conn: redis::aio::ConnectionManager,
+    pub(crate) conn: redis::aio::ConnectionManager,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
