@@ -1,3 +1,4 @@
+mod fetch;
 mod handler;
 mod integrations;
 mod llm;
@@ -53,6 +54,43 @@ fn env_alias(primary: &str, alias: &str) -> Option<String> {
 /// expects. Husk appends only `/chat/completions`; it does not assume `/v1`.
 fn normalize_base_url(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
+}
+
+/// Integer env var, clamped to `min..=max`. Blank, missing, unparsable, and
+/// out-of-range values use `default` and log a warning when the value was set.
+fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    match std::env::var(name) {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return default;
+            }
+            match trimmed.parse::<usize>() {
+                Ok(n) if (min..=max).contains(&n) => n,
+                Ok(n) => {
+                    tracing::warn!(
+                        name,
+                        value = n,
+                        default,
+                        min,
+                        max,
+                        "env var out of range; using default"
+                    );
+                    default
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        name,
+                        value = trimmed,
+                        default,
+                        "invalid integer env var; using default"
+                    );
+                    default
+                }
+            }
+        }
+        Err(_) => default,
+    }
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -127,6 +165,15 @@ async fn main() -> anyhow::Result<()> {
     let cf_persona_lexicon = env_bool("CONTEXT_FORGE_PERSONA_LEXICON", true);
 
     let http = reqwest::Client::new();
+    // Separate from `http`: that client may reach SearXNG on the LAN. Page
+    // fetches use a resolver that only returns public addresses.
+    let fetch_client = fetch::public_client()?;
+    let fetch_max_chars = env_usize(
+        "HUSK_FETCH_MAX_CHARS",
+        fetch::DEFAULT_MAX_CHARS,
+        1_000,
+        100_000,
+    );
 
     // Long-term memory store (context-forge). Durable path on the host running the bot.
     let db_path = std::env::var("CONTEXT_FORGE_DB").unwrap_or_else(|_| {
@@ -305,6 +352,8 @@ async fn main() -> anyhow::Result<()> {
         searxng_url,
         system_prompt,
         http,
+        fetch_client,
+        fetch_max_chars,
         cf,
         distiller,
         lexicon_path,

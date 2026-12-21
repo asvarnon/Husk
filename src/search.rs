@@ -49,6 +49,6 @@ pub async fn web_search(client: &Client, base_url: &str, query: &str) -> Result<
         .join("\n\n");
 
     Ok(format!(
-        "Search performed at {searched_at} UTC. Results are search snippets and may contain stale page dates; do not present stale dates as current.\n\n{formatted}"
+        "Search performed at {searched_at} UTC. Results are search snippets and may contain stale page dates; do not present stale dates as current. Use fetch_url to read a result URL.\n\n{formatted}"
     ))
 }

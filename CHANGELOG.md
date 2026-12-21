@@ -18,6 +18,9 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   TTL, deleted atomically) stops a double click or someone else's click.
 - Outbound integration HTTP uses its own client: https only, the manifest host,
   no redirects, timeouts, and a response size cap. It is not the SearXNG client.
+- `fetch_url` uses its own client. It allows only public http and https targets,
+  checks every redirect hop, and connects only to addresses that passed the
+  check, so a URL cannot reach loopback or the LAN.
 - Secrets are entered in a modal and stored AES-256-GCM. They are not logged,
   repeated, or sent to the model.
 - Inbound webhooks authenticate with HMAC-SHA256 or, for Raid-Helper, the
@@ -26,6 +29,13 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   A webhook cannot run a write and is not sent to the LLM.
 
 ### Added
+- `fetch_url` tool. The model can read a public http or https page as Markdown
+  instead of relying on search snippets. HTML goes through readability
+  extraction; plain text, Markdown, and JSON are returned directly. Private,
+  loopback, link-local, CGNAT, multicast, broadcast, documentation, and other
+  non-public addresses are blocked, including after redirects and DNS lookup.
+  Responses are size-capped and the returned text is truncated (default 28,000
+  characters, `HUSK_FETCH_MAX_CHARS`).
 - Manifest-driven integrations. Built-in TOML is compiled in and validated at
   startup (unknown fields, bad URLs, undeclared placeholders, and bad pointers
   refuse to boot). Params come from the model, the invoker, the guild, guild
@@ -55,6 +65,7 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   aborting the reply.
 
 ### Changed
+- Package version is `0.4.0`.
 - Renamed the `ollama` module to `llm` and the `OllamaMessage` type to
   `ChatMessage` to match the backend-agnostic behavior. (No config or wire
   impact.)

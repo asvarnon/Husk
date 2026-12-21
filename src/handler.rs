@@ -52,6 +52,11 @@ pub struct BotData {
     pub searxng_url: Option<String>,
     pub system_prompt: String,
     pub http: reqwest::Client,
+    /// Client for `fetch_url`. Resolves only public addresses and does not share
+    /// the SearXNG client, which is allowed to reach the LAN.
+    pub fetch_client: reqwest::Client,
+    /// Cap on text returned by `fetch_url`.
+    pub fetch_max_chars: usize,
     pub cf: Arc<ContextForge>,
     pub distiller: Arc<ChunkingDistiller<OpenAiCompatDistiller>>,
     /// Path to the persona lexicon TOML file, or `None` when `LEXICON_CONFIG` is unset.
@@ -225,6 +230,10 @@ impl Handler {
         let tools = integrations::tools_for(
             &tool_cx,
             self.data.searxng_url.as_deref(),
+            std::sync::Arc::new(crate::tools::FetchUrlTool {
+                client: self.data.fetch_client.clone(),
+                max_chars: self.data.fetch_max_chars,
+            }),
             &self.data.manifests,
             &self.data.executor,
             &self.data.store,

@@ -6,6 +6,7 @@
 //! enforces its own rules, and an unknown name or a tool error is text the
 //! model can recover from.
 
+mod fetch_url;
 mod web_search;
 
 use async_trait::async_trait;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 
 use crate::perms::ChannelView;
 
+pub use fetch_url::FetchUrlTool;
 pub use web_search::WebSearchTool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

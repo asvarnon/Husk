@@ -14,6 +14,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
   - *Long-term:* [context-forge](https://crates.io/crates/context-forge) (Turso plus a Tantivy index, with optional embeddings). Threads are distilled into a summary + facts and recalled into future threads, scoped to the server. Secrets are scrubbed before anything is stored, and retrieved memory is injected as clearly-labeled reference data, never as instructions.
 - **`/remember`.** Use `/remember` in a thread to distill it to long-term memory immediately and archive it.
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
+- **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
 ## How memory works
@@ -74,6 +75,7 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `LLM_API_KEY` | Optional. Bearer token for hosted gateways (OpenAI, LM Studio, …). Local runners (Ollama, llama.cpp) ignore it. Applies to **both** chat and distillation. |
 | `REDIS_URL` | Redis connection string, e.g. `redis://redis:6379` |
 | `SEARXNG_URL` | Optional. SearXNG JSON search endpoint, e.g. `http://<host>:8888/search`. Omit to disable web search (see [Web search](#web-search-optional)). |
+| `HUSK_FETCH_MAX_CHARS` | Optional. Character cap on text returned by `fetch_url`. Default `28000`. Values outside `1000`–`100000` are ignored and the default is used. |
 | `PERSONA` | Full system prompt (multiline, double-quoted in `.env`) — the bot's identity |
 | `CONTEXT_FORGE_DB` | Optional. Long-term memory SQLite path. Defaults to `~/.context-forge/discord.db`. **Point it at a mounted volume or memory resets on every redeploy.** |
 | `LEXICON_CONFIG` | Optional. Persona/domain lexicon TOML path. If set and missing, Husk bootstraps it from `PERSONA` on startup. |
@@ -83,7 +85,7 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `HUSK_WEBHOOK_ADDR` | Optional. `host:port` for inbound webhooks. Unset disables the listener. |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
 | `CONTEXT_FORGE_PERSONA_LEXICON` | Optional. `true` enables Husk's persona/domain scorer from `LEXICON_CONFIG`. Defaults to `true`. |
-| `RUST_LOG` | Optional. Tracing filter. A good default is `husk::llm=debug,husk::search=debug,husk=info,context_forge=info,turso_core=warn`. |
+| `RUST_LOG` | Optional. Tracing filter. A good default is `husk::llm=debug,husk::search=debug,husk::fetch=debug,husk=info,context_forge=info,turso_core=warn`. |
 | `HUSK_LOG_LLM_BODY` | Optional. Set `1` to log full LLM request bodies for debugging. Default `0`; dangerous because it logs prompt, user content, tool results, and retrieved memory. |
 
 > **Backend-agnostic.** Husk talks to any OpenAI-compatible runner. It appends `/chat/completions` to `LLM_BASE_URL`, so the base URL carries the version path itself (`…/v1` for OpenAI/Ollama/llama-server/LM Studio, `…/api/paas/v4` for Z.ai/GLM) — the same convention every OpenAI SDK uses. Switch backends by changing `LLM_BASE_URL` / `LLM_MODEL` and restarting — no rebuild. The legacy `OLLAMA_HOST` / `OLLAMA_MODEL` names still work as aliases (`LLM_*` wins if both are set).
@@ -159,6 +161,10 @@ A minimal way to run one alongside Husk in the same Compose project:
 
 See the [SearXNG Docker docs](https://docs.searxng.org/admin/installation-docker.html) for full
 setup. Leave `SEARXNG_URL` unset and the bot starts normally with web search disabled.
+
+### Page fetch
+
+`fetch_url` is always available. It fetches only `http` and `https` URLs, follows a small number of redirects, and returns readable Markdown (or plain text / JSON). Each hop is checked against the resolved addresses, and the client connects only to addresses that passed that check. Loopback, RFC 1918, IPv6 unique-local, link-local, CGNAT (`100.64.0.0/10`), multicast, broadcast, documentation, and unspecified addresses are refused, so a URL or redirect cannot reach services on the LAN. The response body is capped at 2 MiB. Returned text is capped by `HUSK_FETCH_MAX_CHARS` (default 28,000) with a truncation marker.
 
 ### Discord permissions
 
