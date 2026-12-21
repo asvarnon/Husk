@@ -93,7 +93,7 @@ struct Choice {
 
 /// Appended after PERSONA and runtime context when any tools are advertised.
 /// Kept out of PERSONA so the configured voice stays intact.
-const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Never ask for confirmation in plain text instead of calling the tool. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
+const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, thread archives, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Never ask for confirmation in plain text instead of calling the tool. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. At most 10 Discord server changes can share one Confirm button. If a request needs more writes than that, emit 10 write tool calls in this turn and offer to continue with the rest after the user confirms. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
 
 /// Injected on the last tool round so a model that ignores `tool_choice: none`
 /// still answers in plain language instead of emitting another tool call.
@@ -347,6 +347,21 @@ pub async fn run_chat(
                     continue;
                 }
             };
+            if held_admin.len() >= MAX_ADMIN_BATCH
+                && tools
+                    .get(&call.function.name)
+                    .is_some_and(|tool| tool.access() == crate::tools::Access::Admin)
+            {
+                saw_error = true;
+                log_tool_rejection(&call.function.name, "batch_cap");
+                slots.push(tool_message(
+                    &call.id,
+                    &format!(
+                        "error: at most {MAX_ADMIN_BATCH} server changes can be confirmed at once. Queue up to {MAX_ADMIN_BATCH} in this turn and continue with the rest after Confirm."
+                    ),
+                ));
+                continue;
+            }
             match tools.dispatch(tool_cx, &call.function.name, args).await {
                 ToolOutcome::Result(text) => {
                     if unresolved_tool_error(&text) {
@@ -478,7 +493,7 @@ fn safe_tool_name(name: &str) -> &'static str {
         "discord_create_role" => "discord_create_role",
         "discord_edit_role" => "discord_edit_role",
         "discord_set_channel_overwrite" => "discord_set_channel_overwrite",
-        "discord_delete_thread" => "discord_delete_thread",
+        "discord_archive_thread" => "discord_archive_thread",
         "discord_delete_channel" => "discord_delete_channel",
         "discord_delete_role" => "discord_delete_role",
         "discord_list_members" => "discord_list_members",
@@ -691,12 +706,17 @@ mod tests {
         .to_string()
     }
 
-    struct ConfirmWrite;
+    struct ConfirmWrite {
+        hits: Arc<AtomicUsize>,
+    }
 
     #[async_trait]
     impl crate::tools::Tool for ConfirmWrite {
         fn name(&self) -> &str {
             "confirm_write"
+        }
+        fn access(&self) -> crate::tools::Access {
+            crate::tools::Access::Admin
         }
         fn definition(&self) -> serde_json::Value {
             serde_json::json!({
@@ -712,6 +732,7 @@ mod tests {
             if args.get("fail").and_then(|v| v.as_bool()) == Some(true) {
                 return ToolOutcome::Result("error: name is required".into());
             }
+            self.hits.fetch_add(1, Ordering::SeqCst);
             let label = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -809,6 +830,15 @@ mod tests {
         assert!(FORCE_ANSWER_GUIDANCE.contains("<tool_call>"));
         assert!(TOOL_USE_GUIDANCE.contains("pass \"me\""));
         assert!(TOOL_USE_GUIDANCE.contains("\"myself\""));
+        assert!(
+            TOOL_USE_GUIDANCE.contains(&MAX_ADMIN_BATCH.to_string()),
+            "guidance names the admin batch cap"
+        );
+        assert!(
+            TOOL_USE_GUIDANCE.contains("offer to continue with the rest"),
+            "guidance tells the model to continue remaining writes"
+        );
+        assert!(with_text.contains(&MAX_ADMIN_BATCH.to_string()));
     }
 
     #[tokio::test]
@@ -874,7 +904,9 @@ mod tests {
     #[tokio::test]
     async fn single_admin_write_still_asks_for_one_confirm() {
         let mut tools = ToolSet::new();
-        tools.push(Arc::new(ConfirmWrite));
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
         let out = chat_once(
             &tools,
             vec![tool_reply(
@@ -898,7 +930,9 @@ mod tests {
     #[tokio::test]
     async fn multiple_admin_writes_in_one_turn_are_batched() {
         let mut tools = ToolSet::new();
-        tools.push(Arc::new(ConfirmWrite));
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
         let out = chat_once(
             &tools,
             vec![tool_reply_calls(&[
@@ -925,7 +959,9 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let mut tools = ToolSet::new();
         tools.push(Arc::new(EchoTool { hits: hits.clone() }));
-        tools.push(Arc::new(ConfirmWrite));
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
         let out = chat_once(
             &tools,
             vec![tool_reply_calls(&[
@@ -948,7 +984,9 @@ mod tests {
     #[tokio::test]
     async fn validation_error_returns_to_the_model_before_confirm() {
         let mut tools = ToolSet::new();
-        tools.push(Arc::new(ConfirmWrite));
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
         let out = chat_once(
             &tools,
             vec![
@@ -969,8 +1007,9 @@ mod tests {
 
     #[tokio::test]
     async fn admin_batch_is_capped_and_does_not_confirm_overflow() {
+        let hits = Arc::new(AtomicUsize::new(0));
         let mut tools = ToolSet::new();
-        tools.push(Arc::new(ConfirmWrite));
+        tools.push(Arc::new(ConfirmWrite { hits: hits.clone() }));
         let calls: Vec<(String, serde_json::Value)> = (0..11)
             .map(|i| {
                 (
@@ -996,6 +1035,11 @@ mod tests {
             ChatOutput::Reply(text) => assert_eq!(text, "split the plan"),
             ChatOutput::Confirm(_) => panic!("overflow batch asked for confirm"),
         }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            MAX_ADMIN_BATCH,
+            "writes past the batch cap are not dispatched"
+        );
     }
 
     #[test]

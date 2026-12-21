@@ -26,7 +26,7 @@ pub enum AdminToolKind {
     CreateRole,
     EditRole,
     SetChannelOverwrite,
-    DeleteThread,
+    ArchiveThread,
     DeleteChannel,
     DeleteRole,
     ListMembers,
@@ -49,7 +49,7 @@ impl AdminToolKind {
         AdminToolKind::CreateRole,
         AdminToolKind::EditRole,
         AdminToolKind::SetChannelOverwrite,
-        AdminToolKind::DeleteThread,
+        AdminToolKind::ArchiveThread,
         AdminToolKind::DeleteChannel,
         AdminToolKind::DeleteRole,
         AdminToolKind::ListMembers,
@@ -72,7 +72,7 @@ impl AdminToolKind {
             AdminToolKind::CreateRole => "discord_create_role",
             AdminToolKind::EditRole => "discord_edit_role",
             AdminToolKind::SetChannelOverwrite => "discord_set_channel_overwrite",
-            AdminToolKind::DeleteThread => "discord_delete_thread",
+            AdminToolKind::ArchiveThread => "discord_archive_thread",
             AdminToolKind::DeleteChannel => "discord_delete_channel",
             AdminToolKind::DeleteRole => "discord_delete_role",
             AdminToolKind::ListMembers => "discord_list_members",
@@ -116,7 +116,7 @@ impl AdminToolKind {
             | AdminToolKind::SetChannelOverwrite
             | AdminToolKind::DeleteRole
             | AdminToolKind::MemberRole => Permissions::MANAGE_ROLES,
-            AdminToolKind::DeleteThread => Permissions::MANAGE_THREADS,
+            AdminToolKind::ArchiveThread => Permissions::MANAGE_THREADS,
             AdminToolKind::ModerateMember => Permissions::MODERATE_MEMBERS,
             AdminToolKind::ManageMessages => Permissions::MANAGE_MESSAGES,
             AdminToolKind::ManageInvite => Permissions::CREATE_INSTANT_INVITE,
@@ -337,21 +337,23 @@ impl DiscordAdminTool {
             .channels(guild_id)
             .await
             .map_err(|e| PolicyError::Denied(e.to_string()))?;
-        let parent_id = match optional_query(&args, "parent_channel")? {
+        let parent_filter = match optional_query(&args, "parent_channel")? {
             None => None,
-            Some(query) => Some(super::policy::resolve_channel(&channels, query)?.id),
+            Some(query) => Some(resolve_thread_parent_filter(&channels, query)?),
         };
+        let include_archived = optional_bool(&args, "include_archived")?.unwrap_or(false);
         let threads = self
             .deps
             .gateway
-            .threads(guild_id)
+            .threads(guild_id, include_archived)
             .await
             .map_err(|e| PolicyError::Denied(e.to_string()))?;
         let current = cx.channel_id.get();
         let rows: Vec<Value> = threads
             .into_iter()
             .filter(|thread| !thread.private)
-            .filter(|thread| parent_id.is_none_or(|id| thread.parent_id == Some(id)))
+            .filter(|thread| include_archived || !thread.archived)
+            .filter(|thread| thread_matches_parent(thread, &channels, parent_filter))
             .map(|thread| {
                 let parent_name = thread.parent_id.and_then(|id| {
                     channels
@@ -543,23 +545,7 @@ impl DiscordAdminTool {
             cx.bot_id.get(),
         )
         .await?;
-        let threads = if matches!(self.kind, AdminToolKind::DeleteThread) {
-            self.deps
-                .gateway
-                .threads(guild_id)
-                .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?
-        } else {
-            Vec::new()
-        };
-        let action = bind_action(
-            self.kind,
-            self.deps.gateway.as_ref(),
-            &loaded,
-            &threads,
-            &args,
-        )
-        .await?;
+        let action = bind_action(self.kind, self.deps.gateway.as_ref(), &loaded, &args).await?;
         let pending = propose(
             self.deps.gateway.as_ref(),
             guild_id,
@@ -582,7 +568,6 @@ async fn bind_action(
     kind: AdminToolKind,
     gateway: &dyn super::GuildAdmin,
     loaded: &super::actions::LoadedGuild,
-    threads: &[super::policy::ThreadSnapshot],
     args: &Value,
 ) -> Result<AdminAction, PolicyError> {
     match kind {
@@ -671,15 +656,13 @@ async fn bind_action(
                 clear: names_to_bits(args.get("clear"))?,
             })
         }
-        AdminToolKind::DeleteThread => {
+        AdminToolKind::ArchiveThread => {
             let query = required_str(args, "thread")?;
             if let Ok(id) = query.trim().parse::<u64>() {
-                return Ok(AdminAction::DeleteThread { thread_id: id });
+                return Ok(AdminAction::ArchiveThread { thread_id: id });
             }
-            let thread = super::policy::resolve_thread(threads, query)?;
-            Ok(AdminAction::DeleteThread {
-                thread_id: thread.id,
-            })
+            let thread_id = resolve_thread_query(gateway, loaded.guild.id, query).await?;
+            Ok(AdminAction::ArchiveThread { thread_id })
         }
         AdminToolKind::DeleteChannel => {
             let channel =
@@ -835,6 +818,93 @@ fn optional_query<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, Po
     }
 }
 
+#[derive(Clone, Copy)]
+enum ThreadParentFilter {
+    Channel(u64),
+    Category(u64),
+}
+
+fn resolve_thread_parent_filter(
+    channels: &[super::policy::ChannelSnapshot],
+    query: &str,
+) -> Result<ThreadParentFilter, PolicyError> {
+    let found = match super::policy::resolve_channel(channels, query) {
+        Ok(channel) => channel,
+        Err(_) => {
+            let stripped = strip_parent_query(query);
+            if stripped == query.trim() {
+                return Err(PolicyError::Invalid(format!(
+                    "no channel or category named '{}' in this server; pass a channel or category name or id",
+                    query.trim()
+                )));
+            }
+            super::policy::resolve_channel(channels, stripped).map_err(|_| {
+                PolicyError::Invalid(format!(
+                    "no channel or category named '{}' in this server; pass a channel or category name or id",
+                    query.trim()
+                ))
+            })?
+        }
+    };
+    if found.kind == super::policy::ChannelKind::Category {
+        Ok(ThreadParentFilter::Category(found.id))
+    } else {
+        Ok(ThreadParentFilter::Channel(found.id))
+    }
+}
+
+fn strip_parent_query(query: &str) -> &str {
+    let mut trimmed = query.trim();
+    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("the ") {
+        trimmed = trimmed[4..].trim();
+    }
+    for suffix in [" category", " categories", " channel", " channels"] {
+        if trimmed.len() > suffix.len()
+            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return trimmed[..trimmed.len() - suffix.len()].trim();
+        }
+    }
+    trimmed
+}
+
+fn thread_matches_parent(
+    thread: &super::policy::ThreadSnapshot,
+    channels: &[super::policy::ChannelSnapshot],
+    filter: Option<ThreadParentFilter>,
+) -> bool {
+    match filter {
+        None => true,
+        Some(ThreadParentFilter::Channel(id)) => thread.parent_id == Some(id),
+        Some(ThreadParentFilter::Category(category_id)) => {
+            thread.parent_id.is_some_and(|parent_id| {
+                channels.iter().any(|channel| {
+                    channel.id == parent_id && channel.parent_id == Some(category_id)
+                })
+            })
+        }
+    }
+}
+
+async fn resolve_thread_query(
+    gateway: &dyn super::GuildAdmin,
+    guild_id: u64,
+    query: &str,
+) -> Result<u64, PolicyError> {
+    let active = gateway
+        .threads(guild_id, false)
+        .await
+        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+    if let Ok(thread) = super::policy::resolve_thread(&active, query) {
+        return Ok(thread.id);
+    }
+    let all = gateway
+        .threads(guild_id, true)
+        .await
+        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+    Ok(super::policy::resolve_thread(&all, query)?.id)
+}
+
 fn optional_bool(args: &Value, name: &str) -> Result<Option<bool>, PolicyError> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -954,9 +1024,10 @@ fn definition(kind: AdminToolKind) -> Value {
         ),
         AdminToolKind::ListRoles => ("List this server's roles. Read-only.".into(), json!({}), json!([])),
         AdminToolKind::ListThreads => (
-            "List this server's public threads, including archived public threads. Optional parent_channel filters to one channel. Each row includes is_current_thread so the current conversation thread can be left alone. Read-only.".into(),
+            "List this server's active public threads. Pass include_archived true only when the user asks to inspect archived threads. Optional parent_channel filters to one channel or to every channel in a category. Each row includes is_current_thread so the current conversation thread can be left alone. Read-only.".into(),
             json!({
-                "parent_channel": {"type": "string", "description": "Optional parent channel id or unique name"}
+                "parent_channel": {"type": "string", "description": "Optional parent channel or category id or unique name"},
+                "include_archived": {"type": "boolean", "description": "Default false. Set true only to include archived public threads."}
             }),
             json!([]),
         ),
@@ -1034,9 +1105,9 @@ fn definition(kind: AdminToolKind) -> Value {
                 json!(["channel", "target_type", "target"]),
             )
         }
-        AdminToolKind::DeleteThread => (
+        AdminToolKind::ArchiveThread => (
             write_description(
-                "Delete a public thread. Pass the thread id or unique name. The current conversation thread cannot be deleted. Deletion is permanent.",
+                "Archive a public thread so it leaves the active sidebar. Pass the thread id or unique name. History is kept. Already archived threads are refused. The current conversation thread cannot be archived; use /remember for that. Permanent thread deletion is a manual Discord action.",
             ),
             json!({
                 "thread": {"type": "string", "description": "Thread id or unique thread name"}
@@ -1155,7 +1226,10 @@ pub async fn register_tools(
     store: std::sync::Arc<crate::integrations::IntegrationStore>,
     gateway: std::sync::Arc<dyn super::GuildAdmin>,
 ) {
-    let deps = AdminDeps { gateway, store };
+    let deps = AdminDeps {
+        gateway: std::sync::Arc::new(super::cache::CachingGuildAdmin::new(gateway)),
+        store,
+    };
     for kind in AdminToolKind::ALL {
         let inner = std::sync::Arc::new(DiscordAdminTool {
             kind,
@@ -1739,8 +1813,8 @@ mod tests {
             guild_id: 1,
             channel_id: 50,
             perm_channel_id: 50,
-            summary: format!("Delete thread `{name}` (`{thread_id}`)."),
-            action: AdminAction::DeleteThread { thread_id },
+            summary: format!("Archive thread `{name}` (`{thread_id}`)."),
+            action: AdminAction::ArchiveThread { thread_id },
         }
     }
 
@@ -1920,13 +1994,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_delete_threads_applies_every_step() {
+    async fn batch_archive_threads_applies_every_step() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
-        let actions = [
-            thread_pending(81, "old-thread"),
-            thread_pending(82, "archived-old"),
-        ];
+        let actions = [thread_pending(80, "chat"), thread_pending(81, "old-thread")];
         let limit = MemoryWriteLimit::new(20);
         let msg = crate::discord_admin::execute_confirmed_batch(
             gateway.as_ref(),
@@ -1938,15 +2009,29 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(msg.contains("Applied 2 server changes"), "{msg}");
-        let remaining: Vec<_> = gateway
-            .snapshot_threads()
-            .into_iter()
-            .map(|thread| thread.id)
-            .collect();
-        assert!(!remaining.contains(&81), "{remaining:?}");
-        assert!(!remaining.contains(&82), "{remaining:?}");
-        assert!(remaining.contains(&80), "{remaining:?}");
+        assert!(
+            msg.contains("Applied 2 server changes"),
+            "batch archive result"
+        );
+        let threads = gateway.snapshot_threads();
+        assert!(
+            threads
+                .iter()
+                .any(|thread| thread.id == 80 && thread.archived),
+            "first thread archived"
+        );
+        assert!(
+            threads
+                .iter()
+                .any(|thread| thread.id == 81 && thread.archived),
+            "second thread archived"
+        );
+        assert!(
+            threads
+                .iter()
+                .any(|thread| thread.id == 84 && !thread.archived),
+            "unrelated thread stays active"
+        );
     }
 
     fn thread_cx() -> ToolContext {
@@ -1986,68 +2071,201 @@ mod tests {
     async fn list_threads_labels_rows_and_marks_the_current_thread() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
-        let list = tool(AdminToolKind::ListThreads, gateway, store);
+        let list = tool(AdminToolKind::ListThreads, gateway.clone(), store);
         let text = result_text(list.call(&thread_cx(), json!({})).await);
-        assert!(text.contains("untrusted"), "{text}");
-        assert!(text.contains("discord_list_threads"), "{text}");
-        assert!(text.contains("old-thread"), "{text}");
-        assert!(text.contains("archived-old"), "{text}");
-        assert!(!text.contains("secret"), "{text}");
+        assert!(
+            text.contains("untrusted"),
+            "list result is labeled untrusted"
+        );
+        assert!(
+            text.contains("discord_list_threads"),
+            "list result names the tool"
+        );
+        assert!(text.contains("old-thread"), "active thread is listed");
+        assert!(
+            !text.contains("archived-old"),
+            "archived thread is omitted by default"
+        );
+        assert!(!text.contains("secret"), "private thread is omitted");
         assert!(
             text.contains("\"is_current_thread\":true")
                 || text.contains("\"is_current_thread\": true"),
-            "{text}"
+            "current thread is marked"
         );
-        assert!(text.contains("general"), "{text}");
+        assert!(text.contains("general"), "parent channel name is included");
+        assert_eq!(
+            gateway.call_counts().archived_thread_lists,
+            0,
+            "default list does not fetch archived threads"
+        );
 
         let filtered = result_text(
             list.call(&thread_cx(), json!({"parent_channel": "offtopic"}))
                 .await,
         );
-        assert!(filtered.contains("other-parent"), "{filtered}");
-        assert!(!filtered.contains("old-thread"), "{filtered}");
+        assert!(
+            filtered.contains("other-parent"),
+            "parent filter keeps matching threads"
+        );
+        assert!(
+            !filtered.contains("old-thread"),
+            "parent filter drops other channels"
+        );
     }
 
     #[tokio::test]
-    async fn delete_thread_confirms_then_deletes_and_records_audit_reason() {
+    async fn list_threads_include_archived_and_category_filters() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
-        let delete = tool(AdminToolKind::DeleteThread, gateway.clone(), store.clone());
+        let list = tool(AdminToolKind::ListThreads, gateway.clone(), store);
+        let archived = result_text(
+            list.call(&thread_cx(), json!({"include_archived": true}))
+                .await,
+        );
+        assert!(
+            archived.contains("archived-old"),
+            "include_archived lists archived threads"
+        );
+        assert!(
+            gateway.call_counts().archived_thread_lists >= 1,
+            "include_archived fetches archived threads"
+        );
+
+        let category = result_text(
+            list.call(&thread_cx(), json!({"parent_channel": "Staff"}))
+                .await,
+        );
+        assert!(
+            category.contains("old-thread"),
+            "category filter includes child-channel threads"
+        );
+        assert!(
+            !category.contains("other-parent"),
+            "category filter drops threads outside the category"
+        );
+
+        let suffixed = result_text(
+            list.call(&thread_cx(), json!({"parent_channel": "general category"}))
+                .await,
+        );
+        assert!(
+            suffixed.contains("old-thread"),
+            "channel name with a category suffix still resolves"
+        );
+
+        let missing = result_text(
+            list.call(&thread_cx(), json!({"parent_channel": "missing category"}))
+                .await,
+        );
+        assert!(
+            missing.contains("channel or category"),
+            "unknown parent filter returns a clear error"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_thread_confirms_then_archives_and_records_audit_reason() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let archive = tool(AdminToolKind::ArchiveThread, gateway.clone(), store.clone());
         let pending = pending_of(
-            delete
+            archive
                 .call(&thread_cx(), json!({"thread": "old-thread"}))
                 .await,
         );
         assert!(
             pending.summary.contains("old-thread"),
-            "{}",
-            pending.summary
+            "summary names the thread"
         );
-        assert!(pending.summary.contains("81"), "{}", pending.summary);
-        assert!(pending.summary.contains("general"), "{}", pending.summary);
         assert!(
-            pending.summary.to_ascii_lowercase().contains("permanent"),
-            "{}",
-            pending.summary
+            pending.summary.contains("81"),
+            "summary includes the thread id"
+        );
+        assert!(
+            pending.summary.contains("general"),
+            "summary names the parent channel"
+        );
+        assert!(
+            pending.summary.to_ascii_lowercase().contains("archive"),
+            "summary describes archiving"
+        );
+        assert!(
+            !pending.summary.to_ascii_lowercase().contains("permanent"),
+            "archive summary is not a permanent delete"
         );
         let msg = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
-        assert!(msg.contains("old-thread"), "{msg}");
-        assert!(gateway
-            .snapshot_threads()
-            .iter()
-            .all(|thread| thread.id != 81));
+        assert!(msg.contains("old-thread"), "apply result names the thread");
+        assert!(
+            gateway
+                .snapshot_threads()
+                .iter()
+                .any(|thread| thread.id == 81 && thread.archived),
+            "thread remains and is archived"
+        );
         let reason = gateway.last_reason().expect("audit reason");
-        assert!(reason.contains("Countess"), "{reason}");
-        assert!(reason.contains("(7)"), "{reason}");
+        assert!(
+            reason.contains("Countess"),
+            "audit reason includes display name"
+        );
+        assert!(reason.contains("(7)"), "audit reason includes invoker id");
     }
 
     #[tokio::test]
-    async fn delete_thread_refuses_the_current_thread() {
+    async fn archive_thread_refuses_the_current_thread() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
-        let delete = tool(AdminToolKind::DeleteThread, gateway, store);
-        let text = result_text(delete.call(&thread_cx(), json!({"thread": "80"})).await);
-        assert!(text.contains("current thread"), "{text}");
+        let archive = tool(AdminToolKind::ArchiveThread, gateway, store);
+        let text = result_text(archive.call(&thread_cx(), json!({"thread": "80"})).await);
+        assert!(text.contains("current thread"), "current thread is refused");
+    }
+
+    #[tokio::test]
+    async fn archive_thread_refuses_already_archived_threads() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let archive = tool(AdminToolKind::ArchiveThread, gateway, store);
+        let text = result_text(
+            archive
+                .call(&thread_cx(), json!({"thread": "archived-old"}))
+                .await,
+        );
+        assert!(
+            text.contains("already archived"),
+            "already archived thread is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_thread_reuses_guild_channel_and_thread_snapshots() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let cached = Arc::new(crate::discord_admin::cache::CachingGuildAdmin::new(
+            gateway.clone(),
+        ));
+        let archive = DiscordAdminTool {
+            kind: AdminToolKind::ArchiveThread,
+            deps: AdminDeps {
+                gateway: cached,
+                store,
+            },
+        };
+        pending_of(archive.call(&thread_cx(), json!({"thread": "81"})).await);
+        pending_of(archive.call(&thread_cx(), json!({"thread": "84"})).await);
+        pending_of(archive.call(&cx(), json!({"thread": "81"})).await);
+        let counts = gateway.call_counts();
+        assert_eq!(counts.guild, 1, "guild snapshot is reused across writes");
+        assert_eq!(
+            counts.channels, 1,
+            "channel snapshot is reused across writes"
+        );
+        assert_eq!(
+            counts.archived_thread_lists, 0,
+            "archive by id does not fetch archived threads"
+        );
+        assert_eq!(
+            counts.threads, 2,
+            "each distinct thread is fetched once and then reused"
+        );
     }
 
     #[tokio::test]
@@ -2219,11 +2437,11 @@ mod tests {
             Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | Permissions::MANAGE_THREADS,
         );
         store.set_discord_admin(1, true).await.unwrap();
-        let delete = tool(AdminToolKind::DeleteThread, gateway, store);
+        let archive = tool(AdminToolKind::ArchiveThread, gateway, store);
         let mut cx = cx();
         cx.invoker_perms = Permissions::all();
         cx.bot_perms = Permissions::all();
-        let text = result_text(delete.call(&cx, json!({"thread": "old-thread"})).await);
+        let text = result_text(archive.call(&cx, json!({"thread": "old-thread"})).await);
         assert!(text.contains("Manage Threads"), "{text}");
 
         let (gateway, store) = weak_fixture(
@@ -2249,8 +2467,8 @@ mod tests {
             Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
         );
         store.set_discord_admin(1, true).await.unwrap();
-        let delete = tool(AdminToolKind::DeleteThread, gateway, store);
-        let text = result_text(delete.call(&cx, json!({"thread": "old-thread"})).await);
+        let archive = tool(AdminToolKind::ArchiveThread, gateway, store);
+        let text = result_text(archive.call(&cx, json!({"thread": "old-thread"})).await);
         assert!(text.contains("Manage Threads"), "{text}");
         assert!(text.contains("bot"), "{text}");
     }
@@ -2264,8 +2482,8 @@ mod tests {
             guild_id: 1,
             channel_id: 81,
             perm_channel_id: 50,
-            summary: "Delete thread `old-thread`.".into(),
-            action: AdminAction::DeleteThread { thread_id: 81 },
+            summary: "Archive thread `old-thread`.".into(),
+            action: AdminAction::ArchiveThread { thread_id: 81 },
         };
         let limit = MemoryWriteLimit::new(20);
         let err = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
@@ -2275,7 +2493,7 @@ mod tests {
         assert!(gateway
             .snapshot_threads()
             .iter()
-            .any(|thread| thread.id == 81));
+            .any(|thread| thread.id == 81 && !thread.archived));
     }
 
     #[test]

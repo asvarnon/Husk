@@ -92,7 +92,7 @@ pub struct ChannelSnapshot {
     pub overwrites: Vec<OverwriteSnapshot>,
 }
 
-/// Public guild thread. Private threads are omitted from listings and deletes.
+/// Public guild thread. Private threads are omitted from listings and archives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadSnapshot {
     pub id: u64,
@@ -835,7 +835,7 @@ pub fn resolve_thread<'a>(
 pub fn refuse_current_thread(thread_id: u64, current_channel_id: u64) -> Result<(), PolicyError> {
     if thread_id == current_channel_id {
         return Err(PolicyError::Denied(
-            "the current thread cannot be deleted".into(),
+            "the current thread cannot be archived".into(),
         ));
     }
     Ok(())
