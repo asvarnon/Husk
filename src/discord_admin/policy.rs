@@ -430,52 +430,81 @@ pub fn require_member_hierarchy(
     require_hierarchy(invoker, bot, target_top)
 }
 
+/// Canonical channel-applicable overwrite names and bits. Guild-only bits are
+/// omitted. Parse also accepts `MANAGE_PERMISSIONS` as an alias of `MANAGE_ROLES`.
+pub const CHANNEL_PERMISSIONS: &[(&str, Permissions)] = &[
+    ("CREATE_INSTANT_INVITE", Permissions::CREATE_INSTANT_INVITE),
+    ("MANAGE_CHANNELS", Permissions::MANAGE_CHANNELS),
+    ("ADD_REACTIONS", Permissions::ADD_REACTIONS),
+    ("VIEW_CHANNEL", Permissions::VIEW_CHANNEL),
+    ("SEND_MESSAGES", Permissions::SEND_MESSAGES),
+    ("SEND_TTS_MESSAGES", Permissions::SEND_TTS_MESSAGES),
+    ("MANAGE_MESSAGES", Permissions::MANAGE_MESSAGES),
+    ("EMBED_LINKS", Permissions::EMBED_LINKS),
+    ("ATTACH_FILES", Permissions::ATTACH_FILES),
+    ("READ_MESSAGE_HISTORY", Permissions::READ_MESSAGE_HISTORY),
+    ("MENTION_EVERYONE", Permissions::MENTION_EVERYONE),
+    ("USE_EXTERNAL_EMOJIS", Permissions::USE_EXTERNAL_EMOJIS),
+    ("CONNECT", Permissions::CONNECT),
+    ("SPEAK", Permissions::SPEAK),
+    ("MUTE_MEMBERS", Permissions::MUTE_MEMBERS),
+    ("DEAFEN_MEMBERS", Permissions::DEAFEN_MEMBERS),
+    ("MOVE_MEMBERS", Permissions::MOVE_MEMBERS),
+    ("USE_VAD", Permissions::USE_VAD),
+    ("PRIORITY_SPEAKER", Permissions::PRIORITY_SPEAKER),
+    ("STREAM", Permissions::STREAM),
+    ("MANAGE_ROLES", Permissions::MANAGE_ROLES),
+    ("MANAGE_WEBHOOKS", Permissions::MANAGE_WEBHOOKS),
+    (
+        "USE_APPLICATION_COMMANDS",
+        Permissions::USE_APPLICATION_COMMANDS,
+    ),
+    ("REQUEST_TO_SPEAK", Permissions::REQUEST_TO_SPEAK),
+    ("MANAGE_EVENTS", Permissions::MANAGE_EVENTS),
+    ("MANAGE_THREADS", Permissions::MANAGE_THREADS),
+    ("CREATE_PUBLIC_THREADS", Permissions::CREATE_PUBLIC_THREADS),
+    (
+        "CREATE_PRIVATE_THREADS",
+        Permissions::CREATE_PRIVATE_THREADS,
+    ),
+    ("USE_EXTERNAL_STICKERS", Permissions::USE_EXTERNAL_STICKERS),
+    (
+        "SEND_MESSAGES_IN_THREADS",
+        Permissions::SEND_MESSAGES_IN_THREADS,
+    ),
+    (
+        "USE_EMBEDDED_ACTIVITIES",
+        Permissions::USE_EMBEDDED_ACTIVITIES,
+    ),
+    ("USE_SOUNDBOARD", Permissions::USE_SOUNDBOARD),
+    ("CREATE_EVENTS", Permissions::CREATE_EVENTS),
+    ("USE_EXTERNAL_SOUNDS", Permissions::USE_EXTERNAL_SOUNDS),
+    ("SEND_VOICE_MESSAGES", Permissions::SEND_VOICE_MESSAGES),
+    (
+        "SET_VOICE_CHANNEL_STATUS",
+        Permissions::SET_VOICE_CHANNEL_STATUS,
+    ),
+    ("SEND_POLLS", Permissions::SEND_POLLS),
+    ("USE_EXTERNAL_APPS", Permissions::USE_EXTERNAL_APPS),
+];
+
+/// Canonical names accepted on channel overwrite `allow`, `deny`, and `clear`.
+pub fn channel_permission_names() -> Vec<&'static str> {
+    CHANNEL_PERMISSIONS.iter().map(|(name, _)| *name).collect()
+}
+
 /// Channel-applicable overwrite bits only. Guild-only names are rejected even
 /// when [`crate::perms::parse_permission_name`] would accept them.
 pub fn parse_channel_permission(name: &str) -> Option<Permissions> {
     let upper = name.trim().to_ascii_uppercase();
-    Some(match upper.as_str() {
-        "CREATE_INSTANT_INVITE" => Permissions::CREATE_INSTANT_INVITE,
-        "MANAGE_CHANNELS" => Permissions::MANAGE_CHANNELS,
-        "ADD_REACTIONS" => Permissions::ADD_REACTIONS,
-        "VIEW_CHANNEL" => Permissions::VIEW_CHANNEL,
-        "SEND_MESSAGES" => Permissions::SEND_MESSAGES,
-        "SEND_TTS_MESSAGES" => Permissions::SEND_TTS_MESSAGES,
-        "MANAGE_MESSAGES" => Permissions::MANAGE_MESSAGES,
-        "EMBED_LINKS" => Permissions::EMBED_LINKS,
-        "ATTACH_FILES" => Permissions::ATTACH_FILES,
-        "READ_MESSAGE_HISTORY" => Permissions::READ_MESSAGE_HISTORY,
-        "MENTION_EVERYONE" => Permissions::MENTION_EVERYONE,
-        "USE_EXTERNAL_EMOJIS" => Permissions::USE_EXTERNAL_EMOJIS,
-        "CONNECT" => Permissions::CONNECT,
-        "SPEAK" => Permissions::SPEAK,
-        "MUTE_MEMBERS" => Permissions::MUTE_MEMBERS,
-        "DEAFEN_MEMBERS" => Permissions::DEAFEN_MEMBERS,
-        "MOVE_MEMBERS" => Permissions::MOVE_MEMBERS,
-        "USE_VAD" => Permissions::USE_VAD,
-        "PRIORITY_SPEAKER" => Permissions::PRIORITY_SPEAKER,
-        "STREAM" => Permissions::STREAM,
-        // Discord's channel UI labels this "Manage Permissions".
-        "MANAGE_ROLES" | "MANAGE_PERMISSIONS" => Permissions::MANAGE_ROLES,
-        "MANAGE_WEBHOOKS" => Permissions::MANAGE_WEBHOOKS,
-        "USE_APPLICATION_COMMANDS" => Permissions::USE_APPLICATION_COMMANDS,
-        "REQUEST_TO_SPEAK" => Permissions::REQUEST_TO_SPEAK,
-        "MANAGE_EVENTS" => Permissions::MANAGE_EVENTS,
-        "MANAGE_THREADS" => Permissions::MANAGE_THREADS,
-        "CREATE_PUBLIC_THREADS" => Permissions::CREATE_PUBLIC_THREADS,
-        "CREATE_PRIVATE_THREADS" => Permissions::CREATE_PRIVATE_THREADS,
-        "USE_EXTERNAL_STICKERS" => Permissions::USE_EXTERNAL_STICKERS,
-        "SEND_MESSAGES_IN_THREADS" => Permissions::SEND_MESSAGES_IN_THREADS,
-        "USE_EMBEDDED_ACTIVITIES" => Permissions::USE_EMBEDDED_ACTIVITIES,
-        "USE_SOUNDBOARD" => Permissions::USE_SOUNDBOARD,
-        "CREATE_EVENTS" => Permissions::CREATE_EVENTS,
-        "USE_EXTERNAL_SOUNDS" => Permissions::USE_EXTERNAL_SOUNDS,
-        "SEND_VOICE_MESSAGES" => Permissions::SEND_VOICE_MESSAGES,
-        "SET_VOICE_CHANNEL_STATUS" => Permissions::SET_VOICE_CHANNEL_STATUS,
-        "SEND_POLLS" => Permissions::SEND_POLLS,
-        "USE_EXTERNAL_APPS" => Permissions::USE_EXTERNAL_APPS,
-        _ => return None,
-    })
+    // Discord's channel UI labels this "Manage Permissions".
+    if upper == "MANAGE_PERMISSIONS" {
+        return Some(Permissions::MANAGE_ROLES);
+    }
+    CHANNEL_PERMISSIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == upper)
+        .map(|(_, bit)| *bit)
 }
 
 pub fn parse_permission_list(names: &[String]) -> Result<Permissions, PolicyError> {
@@ -874,62 +903,7 @@ fn encoded_len(ch: char) -> usize {
 }
 
 pub fn permission_names(bits: Permissions) -> Vec<String> {
-    const NAMES: &[(&str, Permissions)] = &[
-        ("CREATE_INSTANT_INVITE", Permissions::CREATE_INSTANT_INVITE),
-        ("MANAGE_CHANNELS", Permissions::MANAGE_CHANNELS),
-        ("ADD_REACTIONS", Permissions::ADD_REACTIONS),
-        ("VIEW_CHANNEL", Permissions::VIEW_CHANNEL),
-        ("SEND_MESSAGES", Permissions::SEND_MESSAGES),
-        ("SEND_TTS_MESSAGES", Permissions::SEND_TTS_MESSAGES),
-        ("MANAGE_MESSAGES", Permissions::MANAGE_MESSAGES),
-        ("EMBED_LINKS", Permissions::EMBED_LINKS),
-        ("ATTACH_FILES", Permissions::ATTACH_FILES),
-        ("READ_MESSAGE_HISTORY", Permissions::READ_MESSAGE_HISTORY),
-        ("MENTION_EVERYONE", Permissions::MENTION_EVERYONE),
-        ("USE_EXTERNAL_EMOJIS", Permissions::USE_EXTERNAL_EMOJIS),
-        ("CONNECT", Permissions::CONNECT),
-        ("SPEAK", Permissions::SPEAK),
-        ("MUTE_MEMBERS", Permissions::MUTE_MEMBERS),
-        ("DEAFEN_MEMBERS", Permissions::DEAFEN_MEMBERS),
-        ("MOVE_MEMBERS", Permissions::MOVE_MEMBERS),
-        ("USE_VAD", Permissions::USE_VAD),
-        ("PRIORITY_SPEAKER", Permissions::PRIORITY_SPEAKER),
-        ("STREAM", Permissions::STREAM),
-        ("MANAGE_ROLES", Permissions::MANAGE_ROLES),
-        ("MANAGE_WEBHOOKS", Permissions::MANAGE_WEBHOOKS),
-        (
-            "USE_APPLICATION_COMMANDS",
-            Permissions::USE_APPLICATION_COMMANDS,
-        ),
-        ("REQUEST_TO_SPEAK", Permissions::REQUEST_TO_SPEAK),
-        ("MANAGE_EVENTS", Permissions::MANAGE_EVENTS),
-        ("MANAGE_THREADS", Permissions::MANAGE_THREADS),
-        ("CREATE_PUBLIC_THREADS", Permissions::CREATE_PUBLIC_THREADS),
-        (
-            "CREATE_PRIVATE_THREADS",
-            Permissions::CREATE_PRIVATE_THREADS,
-        ),
-        ("USE_EXTERNAL_STICKERS", Permissions::USE_EXTERNAL_STICKERS),
-        (
-            "SEND_MESSAGES_IN_THREADS",
-            Permissions::SEND_MESSAGES_IN_THREADS,
-        ),
-        (
-            "USE_EMBEDDED_ACTIVITIES",
-            Permissions::USE_EMBEDDED_ACTIVITIES,
-        ),
-        ("USE_SOUNDBOARD", Permissions::USE_SOUNDBOARD),
-        ("CREATE_EVENTS", Permissions::CREATE_EVENTS),
-        ("USE_EXTERNAL_SOUNDS", Permissions::USE_EXTERNAL_SOUNDS),
-        ("SEND_VOICE_MESSAGES", Permissions::SEND_VOICE_MESSAGES),
-        (
-            "SET_VOICE_CHANNEL_STATUS",
-            Permissions::SET_VOICE_CHANNEL_STATUS,
-        ),
-        ("SEND_POLLS", Permissions::SEND_POLLS),
-        ("USE_EXTERNAL_APPS", Permissions::USE_EXTERNAL_APPS),
-    ];
-    NAMES
+    CHANNEL_PERMISSIONS
         .iter()
         .filter(|(_, bit)| bits.contains(*bit))
         .map(|(name, _)| (*name).to_string())

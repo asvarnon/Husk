@@ -69,6 +69,9 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   OpenAI, …). Local runners ignore it. Sent on both chat and distillation.
 
 ### Fixed
+- `discord_set_channel_overwrite` now advertises the allowed channel permission
+  names as a JSON Schema `enum` on `allow`, `deny`, and `clear`, so small local
+  models do not burn tool rounds guessing those names.
 - Write tools now tell the model to call them immediately. Confirm-gated Discord
   admin tools and Raid-Helper `add_signup` no longer say the invoker "must
   Confirm", which led small models to ask in chat and skip the tool call. When
