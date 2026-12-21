@@ -92,7 +92,7 @@ impl EventHandler for Handler {
             .redis
             .lock()
             .await
-            .load_history(thread_id)
+            .load_history_for_chat(thread_id)
             .await
             .unwrap_or_default();
 
@@ -287,7 +287,7 @@ impl Handler {
                     integrations::command::confirm_message(&summary, &token)
                 };
                 thread_channel_id.send_message(&ctx.http, prompt).await?;
-                format!("Waiting for confirmation: {summary}")
+                crate::redis::pending_confirm_history(&summary)
             }
         };
 
@@ -799,7 +799,8 @@ pub async fn distill_thread(
 ) -> Result<Option<usize>> {
     let (history, start) = {
         let mut redis = data.redis.lock().await;
-        let history = redis.load_history(thread_id).await.unwrap_or_default();
+        let mut history = redis.load_history(thread_id).await.unwrap_or_default();
+        crate::redis::sanitize_confirm_history(&mut history);
         let start = redis.distilled_upto(thread_id).await.unwrap_or(0);
         // Nothing new since the last distill — covers an empty thread and one already distilled
         // up to its current length alike. Stop watching it for idleness either way.
