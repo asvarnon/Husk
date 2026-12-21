@@ -4,8 +4,9 @@
 use super::actions::{
     bind_edit_parent, bind_overwrite_target, bind_parent, load_guild, names_to_bits,
     parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, ConversationScope,
-    CreateKind,
+    CreateKind, MessageKind, ModerateKind,
 };
+use super::members::{members_intent_error, resolve_member_query};
 use super::policy::{channel_permission_names, permission_names, PolicyError};
 use crate::integrations::label_untrusted;
 use crate::perms::{effective_permissions, satisfies};
@@ -28,10 +29,17 @@ pub enum AdminToolKind {
     DeleteThread,
     DeleteChannel,
     DeleteRole,
+    ListMembers,
+    ListMessages,
+    ListInvites,
+    MemberRole,
+    ModerateMember,
+    ManageMessages,
+    ManageInvite,
 }
 
 impl AdminToolKind {
-    pub const ALL: [AdminToolKind; 12] = [
+    pub const ALL: [AdminToolKind; 19] = [
         AdminToolKind::ListChannels,
         AdminToolKind::ListRoles,
         AdminToolKind::ListThreads,
@@ -44,6 +52,13 @@ impl AdminToolKind {
         AdminToolKind::DeleteThread,
         AdminToolKind::DeleteChannel,
         AdminToolKind::DeleteRole,
+        AdminToolKind::ListMembers,
+        AdminToolKind::ListMessages,
+        AdminToolKind::ListInvites,
+        AdminToolKind::MemberRole,
+        AdminToolKind::ModerateMember,
+        AdminToolKind::ManageMessages,
+        AdminToolKind::ManageInvite,
     ];
 
     fn name(self) -> &'static str {
@@ -60,21 +75,38 @@ impl AdminToolKind {
             AdminToolKind::DeleteThread => "discord_delete_thread",
             AdminToolKind::DeleteChannel => "discord_delete_channel",
             AdminToolKind::DeleteRole => "discord_delete_role",
+            AdminToolKind::ListMembers => "discord_list_members",
+            AdminToolKind::ListMessages => "discord_list_messages",
+            AdminToolKind::ListInvites => "discord_list_invites",
+            AdminToolKind::MemberRole => "discord_member_role",
+            AdminToolKind::ModerateMember => "discord_moderate_member",
+            AdminToolKind::ManageMessages => "discord_manage_messages",
+            AdminToolKind::ManageInvite => "discord_manage_invite",
         }
     }
 
     fn write(self) -> bool {
         !matches!(
             self,
-            AdminToolKind::ListChannels | AdminToolKind::ListRoles | AdminToolKind::ListThreads
+            AdminToolKind::ListChannels
+                | AdminToolKind::ListRoles
+                | AdminToolKind::ListThreads
+                | AdminToolKind::ListMembers
+                | AdminToolKind::ListMessages
+                | AdminToolKind::ListInvites
         )
     }
 
     fn required(self) -> Permissions {
         match self {
-            AdminToolKind::ListChannels | AdminToolKind::ListRoles | AdminToolKind::ListThreads => {
-                Permissions::VIEW_CHANNEL
+            AdminToolKind::ListChannels
+            | AdminToolKind::ListRoles
+            | AdminToolKind::ListThreads
+            | AdminToolKind::ListMembers => Permissions::VIEW_CHANNEL,
+            AdminToolKind::ListMessages => {
+                Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY
             }
+            AdminToolKind::ListInvites => Permissions::MANAGE_GUILD,
             AdminToolKind::CreateCategory
             | AdminToolKind::CreateChannel
             | AdminToolKind::EditChannel
@@ -82,8 +114,28 @@ impl AdminToolKind {
             AdminToolKind::CreateRole
             | AdminToolKind::EditRole
             | AdminToolKind::SetChannelOverwrite
-            | AdminToolKind::DeleteRole => Permissions::MANAGE_ROLES,
+            | AdminToolKind::DeleteRole
+            | AdminToolKind::MemberRole => Permissions::MANAGE_ROLES,
             AdminToolKind::DeleteThread => Permissions::MANAGE_THREADS,
+            AdminToolKind::ModerateMember => Permissions::MODERATE_MEMBERS,
+            AdminToolKind::ManageMessages => Permissions::MANAGE_MESSAGES,
+            AdminToolKind::ManageInvite => Permissions::CREATE_INSTANT_INVITE,
+        }
+    }
+
+    fn advertised(self, effective: Permissions) -> bool {
+        match self {
+            AdminToolKind::ModerateMember => effective.intersects(
+                Permissions::MODERATE_MEMBERS
+                    | Permissions::KICK_MEMBERS
+                    | Permissions::BAN_MEMBERS,
+            ),
+            AdminToolKind::ManageInvite => effective.intersects(
+                Permissions::CREATE_INSTANT_INVITE
+                    | Permissions::MANAGE_GUILD
+                    | Permissions::MANAGE_CHANNELS,
+            ),
+            _ => satisfies(effective, self.required()),
         }
     }
 }
@@ -104,10 +156,11 @@ impl DiscordAdminTool {
         if !self.deps.store.discord_admin_enabled(guild).await {
             return false;
         }
-        satisfies(
-            effective_permissions(cx.invoker_perms, cx.bot_perms, cx.timed_out),
-            self.kind.required(),
-        )
+        self.kind.advertised(effective_permissions(
+            cx.invoker_perms,
+            cx.bot_perms,
+            cx.timed_out,
+        ))
     }
 
     async fn refuse_scope(&self, cx: &ToolContext) -> Option<ToolOutcome> {
@@ -175,6 +228,9 @@ impl DiscordAdminTool {
             AdminToolKind::ListChannels => self.list_channels(guild_id).await,
             AdminToolKind::ListRoles => self.list_roles(guild_id).await,
             AdminToolKind::ListThreads => self.list_threads(cx, guild_id, args).await,
+            AdminToolKind::ListMembers => self.list_members(guild_id, args).await,
+            AdminToolKind::ListMessages => self.list_messages(cx, guild_id, args).await,
+            AdminToolKind::ListInvites => self.list_invites(cx, guild_id).await,
             _ => self.propose_write(cx, guild_id, args).await,
         }
     }
@@ -320,6 +376,160 @@ impl DiscordAdminTool {
         )))
     }
 
+    async fn list_members(&self, guild_id: u64, args: Value) -> Result<ToolOutcome, PolicyError> {
+        let guild = self
+            .deps
+            .gateway
+            .guild(guild_id)
+            .await
+            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let members = self
+            .deps
+            .gateway
+            .members(guild_id)
+            .await
+            .map_err(members_intent_error)?;
+        let query = optional_str(&args, "query")
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(|query| query.to_ascii_lowercase());
+        let limit = optional_limit(&args, "limit", 25, 100)?;
+        let rows: Vec<Value> = members
+            .into_iter()
+            .filter(|member| match &query {
+                None => true,
+                Some(needle) => member_matches_query(member, needle),
+            })
+            .take(limit)
+            .map(|member| {
+                let roles: Vec<String> = member
+                    .roles
+                    .iter()
+                    .filter_map(|id| guild.role(*id).map(|role| role.name.clone()))
+                    .collect();
+                json!({
+                    "user_id": member.id.to_string(),
+                    "username": member.username,
+                    "global_name": member.global_name,
+                    "server_nick": member.nick,
+                    "display_name": member.display_name(),
+                    "roles": roles,
+                    "is_bot": member.is_bot,
+                })
+            })
+            .collect();
+        Ok(ToolOutcome::Result(label_untrusted(
+            self.kind.name(),
+            &json!({ "members": rows }),
+        )))
+    }
+
+    async fn list_messages(
+        &self,
+        cx: &ToolContext,
+        guild_id: u64,
+        args: Value,
+    ) -> Result<ToolOutcome, PolicyError> {
+        let loaded = load_guild(
+            self.deps.gateway.as_ref(),
+            guild_id,
+            cx.invoker_id.get(),
+            cx.bot_id.get(),
+        )
+        .await?;
+        let channel =
+            super::policy::resolve_channel(&loaded.channels, required_str(&args, "channel")?)?;
+        let invoker = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.invoker,
+        };
+        let bot = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.bot,
+        };
+        super::policy::authorize_channel_action(
+            &invoker,
+            &bot,
+            channel,
+            Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY,
+        )?;
+        let limit = optional_limit(&args, "limit", 15, 50)? as u8;
+        let pinned_only = optional_bool(&args, "pinned_only")?.unwrap_or(false);
+        let messages = self
+            .deps
+            .gateway
+            .messages(channel.id, limit, pinned_only)
+            .await
+            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let rows: Vec<Value> = messages
+            .into_iter()
+            .map(|message| {
+                json!({
+                    "message_id": message.id.to_string(),
+                    "author_display_name": message.author_display_name,
+                    "author_username": message.author_username,
+                    "author_id": message.author_id.to_string(),
+                    "timestamp": message.timestamp,
+                    "pinned": message.pinned,
+                    "content": snippet(&message.content, 200),
+                })
+            })
+            .collect();
+        Ok(ToolOutcome::Result(label_untrusted(
+            self.kind.name(),
+            &json!({ "messages": rows }),
+        )))
+    }
+
+    async fn list_invites(
+        &self,
+        cx: &ToolContext,
+        guild_id: u64,
+    ) -> Result<ToolOutcome, PolicyError> {
+        let loaded = load_guild(
+            self.deps.gateway.as_ref(),
+            guild_id,
+            cx.invoker_id.get(),
+            cx.bot_id.get(),
+        )
+        .await?;
+        let invoker = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.invoker,
+        };
+        let bot = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.bot,
+        };
+        super::policy::authorize_guild_action(&invoker, &bot, Permissions::MANAGE_GUILD)?;
+        let invites = self
+            .deps
+            .gateway
+            .invites(guild_id)
+            .await
+            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let rows: Vec<Value> = invites
+            .into_iter()
+            .map(|invite| {
+                json!({
+                    "code": invite.code,
+                    "url": format!("https://discord.gg/{}", invite.code),
+                    "channel": invite.channel_name,
+                    "inviter": invite.inviter,
+                    "uses": invite.uses,
+                    "max_uses": invite.max_uses,
+                    "max_age_secs": invite.max_age_secs,
+                    "temporary": invite.temporary,
+                    "expires_at": invite.expires_at,
+                })
+            })
+            .collect();
+        Ok(ToolOutcome::Result(label_untrusted(
+            self.kind.name(),
+            &json!({ "invites": rows }),
+        )))
+    }
+
     async fn propose_write(
         &self,
         cx: &ToolContext,
@@ -333,12 +543,6 @@ impl DiscordAdminTool {
             cx.bot_id.get(),
         )
         .await?;
-        let members = self
-            .deps
-            .gateway
-            .members(guild_id)
-            .await
-            .unwrap_or_default();
         let threads = if matches!(self.kind, AdminToolKind::DeleteThread) {
             self.deps
                 .gateway
@@ -348,7 +552,14 @@ impl DiscordAdminTool {
         } else {
             Vec::new()
         };
-        let action = bind_action(self.kind, &loaded, &members, &threads, &args)?;
+        let action = bind_action(
+            self.kind,
+            self.deps.gateway.as_ref(),
+            &loaded,
+            &threads,
+            &args,
+        )
+        .await?;
         let pending = propose(
             self.deps.gateway.as_ref(),
             guild_id,
@@ -367,10 +578,10 @@ impl DiscordAdminTool {
     }
 }
 
-fn bind_action(
+async fn bind_action(
     kind: AdminToolKind,
+    gateway: &dyn super::GuildAdmin,
     loaded: &super::actions::LoadedGuild,
-    members: &[super::policy::MemberSnapshot],
     threads: &[super::policy::ThreadSnapshot],
     args: &Value,
 ) -> Result<AdminAction, PolicyError> {
@@ -446,11 +657,12 @@ fn bind_action(
             let channel =
                 super::policy::resolve_channel(&loaded.channels, required_str(args, "channel")?)?;
             let target = bind_overwrite_target(
+                gateway,
                 loaded,
-                members,
                 required_str(args, "target_type")?,
                 required_str(args, "target")?,
-            )?;
+            )
+            .await?;
             Ok(AdminAction::SetChannelOverwrite {
                 channel_id: channel.id,
                 target,
@@ -481,9 +693,114 @@ fn bind_action(
                 super::policy::resolve_role(&loaded.guild.roles, required_str(args, "role")?)?;
             Ok(AdminAction::DeleteRole { role_id: role.id })
         }
-        AdminToolKind::ListChannels | AdminToolKind::ListRoles | AdminToolKind::ListThreads => Err(
-            PolicyError::Invalid("read tools do not propose writes".into()),
-        ),
+        AdminToolKind::MemberRole => {
+            let add = match required_str(args, "action")? {
+                "add" => true,
+                "remove" => false,
+                _ => {
+                    return Err(PolicyError::Invalid(
+                        "action must be \"add\" or \"remove\"".into(),
+                    ))
+                }
+            };
+            let member =
+                resolve_member_query(gateway, loaded.guild.id, required_str(args, "member")?)
+                    .await?;
+            let role =
+                super::policy::resolve_role(&loaded.guild.roles, required_str(args, "role")?)?;
+            Ok(AdminAction::MemberRole {
+                add,
+                member_id: member.id,
+                role_id: role.id,
+                reason: optional_reason(args),
+            })
+        }
+        AdminToolKind::ModerateMember => {
+            let action = match required_str(args, "action")? {
+                "timeout" => ModerateKind::Timeout,
+                "kick" => ModerateKind::Kick,
+                "ban" => ModerateKind::Ban,
+                _ => {
+                    return Err(PolicyError::Invalid(
+                        "action must be \"timeout\", \"kick\", or \"ban\"".into(),
+                    ))
+                }
+            };
+            let member =
+                resolve_member_query(gateway, loaded.guild.id, required_str(args, "member")?)
+                    .await?;
+            Ok(AdminAction::ModerateMember {
+                action,
+                member_id: member.id,
+                duration_minutes: optional_u32(args, "duration_minutes")?,
+                delete_message_seconds: optional_u32(args, "delete_message_seconds")?,
+                reason: optional_reason(args),
+            })
+        }
+        AdminToolKind::ManageMessages => {
+            let action = match required_str(args, "action")? {
+                "pin" => MessageKind::Pin,
+                "unpin" => MessageKind::Unpin,
+                "delete" => MessageKind::Delete,
+                _ => {
+                    return Err(PolicyError::Invalid(
+                        "action must be \"pin\", \"unpin\", or \"delete\"".into(),
+                    ))
+                }
+            };
+            let channel =
+                super::policy::resolve_channel(&loaded.channels, required_str(args, "channel")?)?;
+            Ok(AdminAction::ManageMessages {
+                action,
+                channel_id: channel.id,
+                message_id: required_u64(args, "message_id")?,
+                reason: optional_reason(args),
+            })
+        }
+        AdminToolKind::ManageInvite => {
+            let create = match required_str(args, "action")? {
+                "create" => true,
+                "delete" => false,
+                _ => {
+                    return Err(PolicyError::Invalid(
+                        "action must be \"create\" or \"delete\"".into(),
+                    ))
+                }
+            };
+            if create {
+                let channel = super::policy::resolve_channel(
+                    &loaded.channels,
+                    required_str(args, "channel")?,
+                )?;
+                Ok(AdminAction::ManageInvite {
+                    create: true,
+                    channel_id: Some(channel.id),
+                    code: None,
+                    max_age_secs: optional_u32(args, "max_age_secs")?,
+                    max_uses: optional_u8(args, "max_uses")?,
+                    temporary: optional_bool(args, "temporary")?,
+                    reason: optional_reason(args),
+                })
+            } else {
+                Ok(AdminAction::ManageInvite {
+                    create: false,
+                    channel_id: None,
+                    code: Some(required_str(args, "code")?.to_string()),
+                    max_age_secs: None,
+                    max_uses: None,
+                    temporary: None,
+                    reason: optional_reason(args),
+                })
+            }
+        }
+        AdminToolKind::ListChannels
+        | AdminToolKind::ListRoles
+        | AdminToolKind::ListThreads
+        | AdminToolKind::ListMembers
+        | AdminToolKind::ListMessages
+        | AdminToolKind::ListInvites => Err(PolicyError::Invalid(
+            "read tools do not propose writes".into(),
+        )),
     }
 }
 
@@ -515,6 +832,85 @@ fn optional_bool(args: &Value, name: &str) -> Result<Option<bool>, PolicyError> 
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(v)) => Ok(Some(*v)),
         Some(_) => Err(PolicyError::Invalid(format!("{name} must be a boolean"))),
+    }
+}
+
+fn optional_reason(args: &Value) -> Option<String> {
+    optional_str(args, "reason")
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string)
+}
+
+fn optional_limit(
+    args: &Value,
+    name: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, PolicyError> {
+    match optional_u64(args, name)? {
+        None => Ok(default),
+        Some(0) => Err(PolicyError::Invalid(format!("{name} must be at least 1"))),
+        Some(value) => Ok((value as usize).min(max)),
+    }
+}
+
+fn optional_u64(args: &Value, name: &str) -> Result<Option<u64>, PolicyError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| PolicyError::Invalid(format!("{name} must be an integer"))),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| PolicyError::Invalid(format!("{name} must be an integer"))),
+        Some(_) => Err(PolicyError::Invalid(format!("{name} must be an integer"))),
+    }
+}
+
+fn optional_u32(args: &Value, name: &str) -> Result<Option<u32>, PolicyError> {
+    match optional_u64(args, name)? {
+        None => Ok(None),
+        Some(value) => u32::try_from(value)
+            .map(Some)
+            .map_err(|_| PolicyError::Invalid(format!("{name} is too large"))),
+    }
+}
+
+fn optional_u8(args: &Value, name: &str) -> Result<Option<u8>, PolicyError> {
+    match optional_u64(args, name)? {
+        None => Ok(None),
+        Some(value) => u8::try_from(value)
+            .map(Some)
+            .map_err(|_| PolicyError::Invalid(format!("{name} is too large"))),
+    }
+}
+
+fn required_u64(args: &Value, name: &str) -> Result<u64, PolicyError> {
+    optional_u64(args, name)?.ok_or_else(|| PolicyError::Invalid(format!("{name} is required")))
+}
+
+fn member_matches_query(member: &super::policy::MemberSnapshot, needle: &str) -> bool {
+    [
+        member.nick.as_deref(),
+        member.global_name.as_deref(),
+        Some(member.username.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.to_ascii_lowercase().contains(needle))
+}
+
+fn snippet(content: &str, max_chars: usize) -> String {
+    let mut chars = content.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
     }
 }
 
@@ -657,6 +1053,78 @@ fn definition(kind: AdminToolKind) -> Value {
             }),
             json!(["role"]),
         ),
+        AdminToolKind::ListMembers => (
+            "List server members. Optional query matches server nick, global display name, or username. Read-only.".into(),
+            json!({
+                "query": {"type": "string", "description": "Optional nick, global display name, or username"},
+                "limit": {"type": "integer", "description": "Default 25, max 100"}
+            }),
+            json!([]),
+        ),
+        AdminToolKind::ListMessages => (
+            "List recent messages in a channel. Optional pinned_only returns pinned messages. Read-only.".into(),
+            json!({
+                "channel": {"type": "string", "description": "Channel id or unique name"},
+                "limit": {"type": "integer", "description": "Default 15, max 50"},
+                "pinned_only": {"type": "boolean"}
+            }),
+            json!(["channel"]),
+        ),
+        AdminToolKind::ListInvites => (
+            "List active server invites. Requires Manage Server. Read-only.".into(),
+            json!({}),
+            json!([]),
+        ),
+        AdminToolKind::MemberRole => (
+            write_description(
+                "Add or remove one role on a member. member accepts a user id, mention, server nick, global display name, or username. Cannot change @everyone, managed roles, or a role at or above your highest role or the bot's highest role.",
+            ),
+            json!({
+                "action": {"type": "string", "enum": ["add", "remove"]},
+                "member": {"type": "string", "description": "User id, mention, nick, global display name, or username"},
+                "role": {"type": "string", "description": "Role id or unique name"},
+                "reason": {"type": "string"}
+            }),
+            json!(["action", "member", "role"]),
+        ),
+        AdminToolKind::ModerateMember => (
+            write_description(
+                "Timeout, kick, or ban a member. timeout needs duration_minutes (1-40320, or 0 to clear). ban may set delete_message_seconds (0-604800). Cannot target yourself, the bot, the owner, or a member at or above your highest role or the bot's.",
+            ),
+            json!({
+                "action": {"type": "string", "enum": ["timeout", "kick", "ban"]},
+                "member": {"type": "string", "description": "User id, mention, nick, global display name, or username"},
+                "duration_minutes": {"type": "integer", "description": "Timeout only: 1-40320, or 0 to clear"},
+                "delete_message_seconds": {"type": "integer", "description": "Ban only: 0-604800"},
+                "reason": {"type": "string"}
+            }),
+            json!(["action", "member"]),
+        ),
+        AdminToolKind::ManageMessages => (
+            write_description("Pin, unpin, or delete one message in a channel."),
+            json!({
+                "action": {"type": "string", "enum": ["pin", "unpin", "delete"]},
+                "channel": {"type": "string", "description": "Channel id or unique name"},
+                "message_id": {"type": "string", "description": "Message id"},
+                "reason": {"type": "string"}
+            }),
+            json!(["action", "channel", "message_id"]),
+        ),
+        AdminToolKind::ManageInvite => (
+            write_description(
+                "Create or delete a server invite. create needs channel and Create Instant Invite. delete needs code and Manage Server or Manage Channels.",
+            ),
+            json!({
+                "action": {"type": "string", "enum": ["create", "delete"]},
+                "channel": {"type": "string", "description": "Required for create: channel id or unique name"},
+                "code": {"type": "string", "description": "Required for delete"},
+                "max_age_secs": {"type": "integer"},
+                "max_uses": {"type": "integer"},
+                "temporary": {"type": "boolean"},
+                "reason": {"type": "string"}
+            }),
+            json!(["action"]),
+        ),
     };
     json!({
         "type": "function",
@@ -740,6 +1208,13 @@ mod tests {
                     Permissions::MANAGE_CHANNELS
                         | Permissions::MANAGE_ROLES
                         | Permissions::MANAGE_THREADS
+                        | Permissions::MANAGE_MESSAGES
+                        | Permissions::MANAGE_GUILD
+                        | Permissions::CREATE_INSTANT_INVITE
+                        | Permissions::KICK_MEMBERS
+                        | Permissions::BAN_MEMBERS
+                        | Permissions::MODERATE_MEMBERS
+                        | Permissions::READ_MESSAGE_HISTORY
                         | Permissions::VIEW_CHANNEL,
                 ),
                 role(
@@ -749,6 +1224,13 @@ mod tests {
                     Permissions::MANAGE_CHANNELS
                         | Permissions::MANAGE_ROLES
                         | Permissions::MANAGE_THREADS
+                        | Permissions::MANAGE_MESSAGES
+                        | Permissions::MANAGE_GUILD
+                        | Permissions::CREATE_INSTANT_INVITE
+                        | Permissions::KICK_MEMBERS
+                        | Permissions::BAN_MEMBERS
+                        | Permissions::MODERATE_MEMBERS
+                        | Permissions::READ_MESSAGE_HISTORY
                         | Permissions::VIEW_CHANNEL,
                 ),
                 role(13, "Admin", 8, Permissions::ADMINISTRATOR),
@@ -764,20 +1246,42 @@ mod tests {
             MemberSnapshot {
                 id: 7,
                 username: "ada".into(),
-                nick: None,
+                global_name: Some("Ada Lovelace".into()),
+                nick: Some("Countess".into()),
                 roles: vec![10],
+                is_bot: false,
             },
             MemberSnapshot {
                 id: 2,
                 username: "husk".into(),
+                global_name: None,
                 nick: None,
                 roles: vec![12],
+                is_bot: true,
             },
             MemberSnapshot {
                 id: 99,
                 username: "owner".into(),
+                global_name: None,
                 nick: None,
                 roles: vec![],
+                is_bot: false,
+            },
+            MemberSnapshot {
+                id: 8,
+                username: "grace".into(),
+                global_name: Some("Grace Hopper".into()),
+                nick: Some("Amazing Grace".into()),
+                roles: vec![],
+                is_bot: false,
+            },
+            MemberSnapshot {
+                id: 20,
+                username: "chief".into(),
+                global_name: None,
+                nick: None,
+                roles: vec![13],
+                is_bot: false,
             },
         ];
         let channels = vec![
@@ -873,8 +1377,46 @@ mod tests {
                 private: false,
             },
         ];
+        let messages = vec![
+            crate::discord_admin::gateway::MessageSnapshot {
+                id: 900,
+                channel_id: 50,
+                author_id: 8,
+                author_username: "grace".into(),
+                author_display_name: "Amazing Grace".into(),
+                timestamp: "2026-12-21T00:00:00Z".into(),
+                pinned: false,
+                content: "hello from general".into(),
+            },
+            crate::discord_admin::gateway::MessageSnapshot {
+                id: 901,
+                channel_id: 50,
+                author_id: 7,
+                author_username: "ada".into(),
+                author_display_name: "Countess".into(),
+                timestamp: "2026-12-21T00:01:00Z".into(),
+                pinned: true,
+                content: "pinned note".into(),
+            },
+        ];
+        let invites = vec![crate::discord_admin::gateway::InviteSnapshot {
+            code: "abc123".into(),
+            channel_id: 50,
+            channel_name: "general".into(),
+            inviter: Some("ada".into()),
+            uses: 2,
+            max_uses: 10,
+            max_age_secs: 86400,
+            temporary: false,
+            expires_at: Some("2026-12-22T00:00:00Z".into()),
+        }];
         (
-            Arc::new(MemoryGuildAdmin::new(guild, members, channels).with_threads(threads)),
+            Arc::new(
+                MemoryGuildAdmin::new(guild, members, channels)
+                    .with_threads(threads)
+                    .with_messages(messages)
+                    .with_invites(invites),
+            ),
             IntegrationStore::memory(),
         )
     }
@@ -1487,7 +2029,7 @@ mod tests {
             .iter()
             .all(|thread| thread.id != 81));
         let reason = gateway.last_reason().expect("audit reason");
-        assert!(reason.contains("ada"), "{reason}");
+        assert!(reason.contains("Countess"), "{reason}");
         assert!(reason.contains("(7)"), "{reason}");
     }
 
@@ -1611,14 +2153,18 @@ mod tests {
             MemberSnapshot {
                 id: 7,
                 username: "ada".into(),
+                global_name: None,
                 nick: None,
                 roles: vec![10],
+                is_bot: false,
             },
             MemberSnapshot {
                 id: 2,
                 username: "husk".into(),
+                global_name: None,
                 nick: None,
                 roles: vec![12],
+                is_bot: true,
             },
         ];
         let channels = vec![
@@ -1722,5 +2268,313 @@ mod tests {
             .snapshot_threads()
             .iter()
             .any(|thread| thread.id == 81));
+    }
+
+    #[test]
+    fn grouped_tool_schemas_advertise_action_enums() {
+        let member_role = definition(AdminToolKind::MemberRole);
+        assert_eq!(
+            member_role["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["add", "remove"])
+        );
+        let moderate = definition(AdminToolKind::ModerateMember);
+        assert_eq!(
+            moderate["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["timeout", "kick", "ban"])
+        );
+        let messages = definition(AdminToolKind::ManageMessages);
+        assert_eq!(
+            messages["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["pin", "unpin", "delete"])
+        );
+        let invite = definition(AdminToolKind::ManageInvite);
+        assert_eq!(
+            invite["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["create", "delete"])
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_advertisement_hides_tools_the_invoker_cannot_use() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let mut cx = cx();
+        cx.invoker_perms = Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY;
+        cx.bot_perms = Permissions::all();
+        assert!(
+            tool(AdminToolKind::ListMembers, gateway.clone(), store.clone())
+                .visible(&cx)
+                .await
+        );
+        assert!(
+            !tool(AdminToolKind::MemberRole, gateway.clone(), store.clone())
+                .visible(&cx)
+                .await
+        );
+        assert!(
+            !tool(
+                AdminToolKind::ModerateMember,
+                gateway.clone(),
+                store.clone()
+            )
+            .visible(&cx)
+            .await
+        );
+        assert!(
+            !tool(AdminToolKind::ListInvites, gateway.clone(), store.clone())
+                .visible(&cx)
+                .await
+        );
+
+        cx.invoker_perms = Permissions::KICK_MEMBERS;
+        assert!(
+            tool(AdminToolKind::ModerateMember, gateway, store)
+                .visible(&cx)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn list_members_filters_and_labels_untrusted() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let list = tool(AdminToolKind::ListMembers, gateway, store);
+        let text = result_text(list.call(&cx(), json!({"query": "hopper"})).await);
+        assert!(text.contains("untrusted"), "{text}");
+        assert!(text.contains("grace"), "{text}");
+        assert!(text.contains("Grace Hopper"), "{text}");
+        assert!(!text.contains("Countess"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn list_members_reports_missing_members_intent() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway.refuse_member_listing();
+        let list = tool(AdminToolKind::ListMembers, gateway, store);
+        let text = result_text(list.call(&cx(), json!({})).await);
+        assert!(text.contains("Server Members Intent"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn mention_lookup_works_when_member_listing_is_blocked() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway.refuse_member_listing();
+        let set = tool(
+            AdminToolKind::SetChannelOverwrite,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pending = pending_of(
+            set.call(
+                &cx(),
+                json!({
+                    "channel": "general",
+                    "target_type": "member",
+                    "target": "<@8>",
+                    "deny": ["SEND_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let channel = gateway
+            .snapshot_channels()
+            .into_iter()
+            .find(|channel| channel.id == 50)
+            .unwrap();
+        assert!(channel.overwrites.iter().any(|row| {
+            row.target == OverwriteTarget::Member(8)
+                && row.deny.contains(Permissions::SEND_MESSAGES)
+        }));
+    }
+
+    #[tokio::test]
+    async fn list_messages_and_invites_return_labeled_rows() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let messages = tool(AdminToolKind::ListMessages, gateway.clone(), store.clone());
+        let text = result_text(
+            messages
+                .call(&cx(), json!({"channel": "general", "pinned_only": true}))
+                .await,
+        );
+        assert!(text.contains("pinned note"), "{text}");
+        assert!(!text.contains("hello from general"), "{text}");
+
+        let invites = tool(AdminToolKind::ListInvites, gateway, store);
+        let text = result_text(invites.call(&cx(), json!({})).await);
+        assert!(text.contains("abc123"), "{text}");
+        assert!(text.contains("https://discord.gg/abc123"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn member_role_and_moderation_confirm_then_apply() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let roles = tool(AdminToolKind::MemberRole, gateway.clone(), store.clone());
+        let pending = pending_of(
+            roles
+                .call(
+                    &cx(),
+                    json!({"action": "add", "member": "Amazing Grace", "role": "Temp"}),
+                )
+                .await,
+        );
+        assert!(pending.summary.contains("Temp"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let grace = gateway
+            .snapshot_members()
+            .into_iter()
+            .find(|member| member.id == 8)
+            .unwrap();
+        assert!(grace.roles.contains(&15));
+        let reason = gateway.last_reason().expect("audit reason");
+        assert!(reason.contains("(7)"), "{reason}");
+
+        let moderate = tool(
+            AdminToolKind::ModerateMember,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pending = pending_of(
+            moderate
+                .call(
+                    &cx(),
+                    json!({"action": "kick", "member": "<@!8>", "reason": "spam"}),
+                )
+                .await,
+        );
+        assert!(pending.summary.contains("Kick"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(gateway
+            .snapshot_members()
+            .iter()
+            .all(|member| member.id != 8));
+        let reason = gateway.last_reason().expect("audit reason");
+        assert!(reason.contains("spam"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn moderation_refuses_self_bot_owner_and_higher_roles() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let moderate = tool(AdminToolKind::ModerateMember, gateway, store);
+        let text = result_text(
+            moderate
+                .call(&cx(), json!({"action": "kick", "member": "7"}))
+                .await,
+        );
+        assert!(text.contains("yourself"), "{text}");
+        let text = result_text(
+            moderate
+                .call(&cx(), json!({"action": "ban", "member": "<@2>"}))
+                .await,
+        );
+        assert!(text.contains("bot"), "{text}");
+        let text = result_text(
+            moderate
+                .call(
+                    &cx(),
+                    json!({"action": "timeout", "member": "owner", "duration_minutes": 5}),
+                )
+                .await,
+        );
+        assert!(text.contains("owner"), "{text}");
+        let text = result_text(
+            moderate
+                .call(&cx(), json!({"action": "kick", "member": "chief"}))
+                .await,
+        );
+        assert!(
+            text.contains("highest role") || text.contains("above"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manage_messages_and_invites_confirm_in_a_batch() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let messages = tool(
+            AdminToolKind::ManageMessages,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pin = pending_of(
+            messages
+                .call(
+                    &cx(),
+                    json!({"action": "pin", "channel": "general", "message_id": "900"}),
+                )
+                .await,
+        );
+        let invites = tool(AdminToolKind::ManageInvite, gateway.clone(), store.clone());
+        let create = pending_of(
+            invites
+                .call(
+                    &cx(),
+                    json!({"action": "create", "channel": "general", "max_uses": 3}),
+                )
+                .await,
+        );
+        let summary =
+            crate::discord_admin::actions::format_batch_summary(&[pin.clone(), create.clone()]);
+        assert!(summary.contains("Pin message 900"), "{summary}");
+        assert!(summary.contains("Create an invite"), "{summary}");
+        let msg = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &MemoryWriteLimit::new(20),
+            &[pin, create],
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("Pinned message 900"), "{msg}");
+        assert!(gateway
+            .snapshot_messages()
+            .iter()
+            .any(|message| message.id == 900 && message.pinned));
+        assert!(gateway.snapshot_invites().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn member_role_refuses_everyone_managed_and_high_roles() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let roles = tool(AdminToolKind::MemberRole, gateway, store);
+        let text = result_text(
+            roles
+                .call(
+                    &cx(),
+                    json!({"action": "add", "member": "grace", "role": "@everyone"}),
+                )
+                .await,
+        );
+        assert!(text.contains("@everyone"), "{text}");
+        let text = result_text(
+            roles
+                .call(
+                    &cx(),
+                    json!({"action": "add", "member": "grace", "role": "Bot Role"}),
+                )
+                .await,
+        );
+        assert!(text.contains("managed"), "{text}");
+        let text = result_text(
+            roles
+                .call(
+                    &cx(),
+                    json!({"action": "add", "member": "grace", "role": "Admin"}),
+                )
+                .await,
+        );
+        assert!(
+            text.contains("highest role") || text.contains("above"),
+            "{text}"
+        );
     }
 }

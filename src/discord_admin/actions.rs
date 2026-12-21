@@ -3,16 +3,21 @@
 //! Summaries are generated from the bound action. Model-written summary text is
 //! never stored or shown. Confirm re-fetches Discord state and re-runs policy.
 
-use super::gateway::{CreateChannelRequest, EditChannelRequest, GuildAdmin, ParentEdit, RoleWrite};
+use super::gateway::{
+    CreateChannelRequest, CreateInviteRequest, EditChannelRequest, GuildAdmin, ParentEdit,
+    RoleWrite,
+};
+use super::members::resolve_member_query;
 use super::policy::{
     audit_log_reason, authorize_channel_action, authorize_delete_role, authorize_edit_role,
-    authorize_guild_action, check_category_has_no_parent, check_overwrite_escalation,
-    check_overwrite_lockout, check_topic_allowed, find_overwrite, merge_overwrite,
-    overwrite_is_empty, parse_color, parse_permission_list, permission_names,
-    refuse_current_channel, refuse_current_thread, require_category_parent, require_hierarchy,
-    require_member_hierarchy, resolve_category, resolve_member, resolve_role, validate_name, Actor,
-    ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget,
-    PolicyError, ThreadSnapshot,
+    authorize_guild_action, authorize_invite_delete, authorize_member_role,
+    authorize_moderate_member, cap_audit_reason, check_category_has_no_parent,
+    check_overwrite_escalation, check_overwrite_lockout, check_topic_allowed, find_overwrite,
+    merge_overwrite, moderate_permission, overwrite_is_empty, parse_color, parse_permission_list,
+    permission_names, refuse_current_channel, refuse_current_thread, require_category_parent,
+    require_hierarchy, require_member_hierarchy, resolve_category, resolve_role, validate_name,
+    Actor, ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch,
+    OverwriteTarget, PolicyError, ThreadSnapshot,
 };
 use crate::integrations::IntegrationStore;
 use async_trait::async_trait;
@@ -146,6 +151,50 @@ pub enum AdminAction {
     DeleteRole {
         role_id: u64,
     },
+    MemberRole {
+        add: bool,
+        member_id: u64,
+        role_id: u64,
+        reason: Option<String>,
+    },
+    ModerateMember {
+        action: ModerateKind,
+        member_id: u64,
+        duration_minutes: Option<u32>,
+        delete_message_seconds: Option<u32>,
+        reason: Option<String>,
+    },
+    ManageMessages {
+        action: MessageKind,
+        channel_id: u64,
+        message_id: u64,
+        reason: Option<String>,
+    },
+    ManageInvite {
+        create: bool,
+        channel_id: Option<u64>,
+        code: Option<String>,
+        max_age_secs: Option<u32>,
+        max_uses: Option<u8>,
+        temporary: Option<bool>,
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModerateKind {
+    Timeout,
+    Kick,
+    Ban,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Pin,
+    Unpin,
+    Delete,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,7 +435,107 @@ pub fn format_summary(
                 .unwrap_or("role");
             format!("Delete role `{name}` (`{role_id}`). This deletion is permanent.")
         }
+        AdminAction::MemberRole {
+            add,
+            member_id,
+            role_id,
+            reason,
+        } => {
+            let role = guild
+                .role(*role_id)
+                .map(|role| role.name.as_str())
+                .unwrap_or("role");
+            let verb = if *add { "Add" } else { "Remove" };
+            let prep = if *add { "to" } else { "from" };
+            with_reason(
+                format!("{verb} role `{role}` {prep} member {member_id}."),
+                reason.as_deref(),
+            )
+        }
+        AdminAction::ModerateMember {
+            action,
+            member_id,
+            duration_minutes,
+            delete_message_seconds,
+            reason,
+        } => {
+            let text = match action {
+                ModerateKind::Timeout => match duration_minutes {
+                    Some(0) | None => format!("Clear timeout on member {member_id}."),
+                    Some(minutes) => {
+                        format!("Timeout member {member_id} for {minutes} minutes.")
+                    }
+                },
+                ModerateKind::Kick => format!("Kick member {member_id}."),
+                ModerateKind::Ban => {
+                    let seconds = delete_message_seconds.unwrap_or(0);
+                    format!(
+                        "Ban member {member_id} and delete {seconds} seconds of their messages."
+                    )
+                }
+            };
+            with_reason(text, reason.as_deref())
+        }
+        AdminAction::ManageMessages {
+            action,
+            channel_id,
+            message_id,
+            reason,
+        } => {
+            let channel = channels
+                .iter()
+                .find(|channel| channel.id == *channel_id)
+                .map(|channel| channel.name.as_str())
+                .unwrap_or("channel");
+            let verb = match action {
+                MessageKind::Pin => "Pin",
+                MessageKind::Unpin => "Unpin",
+                MessageKind::Delete => "Delete",
+            };
+            with_reason(
+                format!("{verb} message {message_id} in `{channel}`."),
+                reason.as_deref(),
+            )
+        }
+        AdminAction::ManageInvite {
+            create,
+            channel_id,
+            code,
+            max_age_secs,
+            max_uses,
+            temporary,
+            reason,
+        } => {
+            let text = if *create {
+                let channel = channel_id
+                    .and_then(|id| channels.iter().find(|channel| channel.id == id))
+                    .map(|channel| channel.name.as_str())
+                    .unwrap_or("channel");
+                let mut text = format!("Create an invite to `{channel}`");
+                if let Some(max_age) = max_age_secs {
+                    text.push_str(&format!(" lasting {max_age} seconds"));
+                }
+                if let Some(max_uses) = max_uses {
+                    text.push_str(&format!(" with {max_uses} uses"));
+                }
+                if *temporary == Some(true) {
+                    text.push_str(", temporary membership");
+                }
+                text.push('.');
+                text
+            } else {
+                format!("Delete invite `{}`.", code.as_deref().unwrap_or("unknown"))
+            };
+            with_reason(text, reason.as_deref())
+        }
     }
+}
+
+fn with_reason(mut text: String, reason: Option<&str>) -> String {
+    if let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        text.push_str(&format!(" Reason: {reason}"));
+    }
+    text
 }
 
 fn join_or_none(names: &[String]) -> String {
@@ -660,6 +809,138 @@ async fn revalidate(
             })?;
             authorize_delete_role(&invoker, &bot, role)
         }
+        AdminAction::MemberRole {
+            member_id, role_id, ..
+        } => {
+            let role = loaded.guild.role(*role_id).ok_or_else(|| {
+                PolicyError::Invalid("that role is no longer in this server".into())
+            })?;
+            authorize_member_role(&invoker, &bot, role)?;
+            gateway
+                .member(loaded.guild.id, *member_id)
+                .await
+                .map_err(|_| PolicyError::Invalid("that member is not in this server".into()))?;
+            Ok(())
+        }
+        AdminAction::ModerateMember {
+            action,
+            member_id,
+            duration_minutes,
+            delete_message_seconds,
+            ..
+        } => {
+            match action {
+                ModerateKind::Timeout => {
+                    let minutes = duration_minutes.ok_or_else(|| {
+                        PolicyError::Invalid(
+                            "duration_minutes is required for timeout (0 clears it)".into(),
+                        )
+                    })?;
+                    if minutes > 40320 {
+                        return Err(PolicyError::Invalid(
+                            "duration_minutes must be 0 to clear, or 1 to 40320".into(),
+                        ));
+                    }
+                }
+                ModerateKind::Kick => {}
+                ModerateKind::Ban => {
+                    if delete_message_seconds.unwrap_or(0) > 604800 {
+                        return Err(PolicyError::Invalid(
+                            "delete_message_seconds must be between 0 and 604800".into(),
+                        ));
+                    }
+                }
+            }
+            let needed = moderate_permission(match action {
+                ModerateKind::Timeout => "timeout",
+                ModerateKind::Kick => "kick",
+                ModerateKind::Ban => "ban",
+            })?;
+            let member = gateway
+                .member(loaded.guild.id, *member_id)
+                .await
+                .map_err(|_| PolicyError::Invalid("that member is not in this server".into()))?;
+            authorize_moderate_member(&invoker, &bot, &member, needed)
+        }
+        AdminAction::ManageMessages {
+            channel_id,
+            message_id,
+            ..
+        } => {
+            let channel = loaded
+                .channels
+                .iter()
+                .find(|channel| channel.id == *channel_id)
+                .ok_or_else(|| {
+                    PolicyError::Invalid("that channel is no longer in this server".into())
+                })?;
+            authorize_channel_action(&invoker, &bot, channel, Permissions::MANAGE_MESSAGES)?;
+            gateway
+                .message(*channel_id, *message_id)
+                .await
+                .map_err(|_| PolicyError::Invalid("that message was not found".into()))?;
+            Ok(())
+        }
+        AdminAction::ManageInvite {
+            create,
+            channel_id,
+            code,
+            max_age_secs,
+            max_uses,
+            ..
+        } => {
+            if *create {
+                let channel_id = channel_id.ok_or_else(|| {
+                    PolicyError::Invalid("channel is required to create an invite".into())
+                })?;
+                let channel = loaded
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == channel_id)
+                    .ok_or_else(|| {
+                        PolicyError::Invalid("that channel is no longer in this server".into())
+                    })?;
+                if let Some(max_age) = max_age_secs {
+                    if *max_age > 604800 {
+                        return Err(PolicyError::Invalid(
+                            "max_age_secs must be between 0 and 604800".into(),
+                        ));
+                    }
+                }
+                if let Some(max_uses) = max_uses {
+                    if *max_uses > 100 {
+                        return Err(PolicyError::Invalid(
+                            "max_uses must be between 0 and 100".into(),
+                        ));
+                    }
+                }
+                authorize_channel_action(
+                    &invoker,
+                    &bot,
+                    channel,
+                    Permissions::CREATE_INSTANT_INVITE,
+                )
+            } else {
+                let code = code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                    .ok_or_else(|| {
+                        PolicyError::Invalid("code is required to delete an invite".into())
+                    })?;
+                authorize_invite_delete(&invoker, &bot)?;
+                let invites = gateway
+                    .invites(loaded.guild.id)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                if !invites.iter().any(|invite| invite.code == code) {
+                    return Err(PolicyError::Invalid(
+                        "that invite is no longer active".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -866,7 +1147,11 @@ async fn execute_one(
         .await
         .map_err(PolicyError::Denied)?;
 
-    let reason = audit_log_reason(loaded.invoker.display_name(), pending.invoker_id);
+    let reason = audit_reason_for(
+        loaded.invoker.display_name(),
+        pending.invoker_id,
+        action_reason(&pending.action),
+    );
     let result = apply(gateway, pending, &loaded, &reason).await?;
     tracing::info!(
         guild_id = pending.guild_id,
@@ -1131,7 +1416,156 @@ async fn apply(
                 .map_err(|e| PolicyError::Denied(e.to_string()))?;
             Ok(format!("Deleted role `{name}` (`{role_id}`)."))
         }
+        AdminAction::MemberRole {
+            add,
+            member_id,
+            role_id,
+            ..
+        } => {
+            if *add {
+                gateway
+                    .add_member_role(pending.guild_id, *member_id, *role_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Added role {role_id} to member {member_id}."))
+            } else {
+                gateway
+                    .remove_member_role(pending.guild_id, *member_id, *role_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Removed role {role_id} from member {member_id}."))
+            }
+        }
+        AdminAction::ModerateMember {
+            action,
+            member_id,
+            duration_minutes,
+            delete_message_seconds,
+            ..
+        } => match action {
+            ModerateKind::Timeout => {
+                let until = match duration_minutes.unwrap_or(0) {
+                    0 => None,
+                    minutes => Some(chrono::Utc::now().timestamp() + i64::from(minutes) * 60),
+                };
+                gateway
+                    .timeout_member(pending.guild_id, *member_id, until, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                if until.is_none() {
+                    Ok(format!("Cleared the timeout on member {member_id}."))
+                } else {
+                    Ok(format!(
+                        "Timed out member {member_id} for {} minutes.",
+                        duration_minutes.unwrap_or(0)
+                    ))
+                }
+            }
+            ModerateKind::Kick => {
+                gateway
+                    .kick_member(pending.guild_id, *member_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Kicked member {member_id}."))
+            }
+            ModerateKind::Ban => {
+                gateway
+                    .ban_member(
+                        pending.guild_id,
+                        *member_id,
+                        delete_message_seconds.unwrap_or(0),
+                        reason,
+                    )
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Banned member {member_id}."))
+            }
+        },
+        AdminAction::ManageMessages {
+            action,
+            channel_id,
+            message_id,
+            ..
+        } => {
+            match action {
+                MessageKind::Pin => gateway
+                    .pin_message(*channel_id, *message_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?,
+                MessageKind::Unpin => gateway
+                    .unpin_message(*channel_id, *message_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?,
+                MessageKind::Delete => gateway
+                    .delete_message(*channel_id, *message_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?,
+            }
+            let verb = match action {
+                MessageKind::Pin => "Pinned",
+                MessageKind::Unpin => "Unpinned",
+                MessageKind::Delete => "Deleted",
+            };
+            Ok(format!("{verb} message {message_id}."))
+        }
+        AdminAction::ManageInvite {
+            create,
+            channel_id,
+            code,
+            max_age_secs,
+            max_uses,
+            temporary,
+            ..
+        } => {
+            if *create {
+                let channel_id = channel_id.ok_or_else(|| {
+                    PolicyError::Invalid("channel is required to create an invite".into())
+                })?;
+                let invite = gateway
+                    .create_invite(
+                        channel_id,
+                        CreateInviteRequest {
+                            max_age_secs: *max_age_secs,
+                            max_uses: *max_uses,
+                            temporary: *temporary,
+                        },
+                        reason,
+                    )
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!(
+                    "Created invite `{}` (https://discord.gg/{}).",
+                    invite.code, invite.code
+                ))
+            } else {
+                let code = code.as_deref().unwrap_or("");
+                gateway
+                    .delete_invite(code, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Deleted invite `{code}`."))
+            }
+        }
     }
+}
+
+fn action_reason(action: &AdminAction) -> Option<&str> {
+    match action {
+        AdminAction::MemberRole { reason, .. }
+        | AdminAction::ModerateMember { reason, .. }
+        | AdminAction::ManageMessages { reason, .. }
+        | AdminAction::ManageInvite { reason, .. } => reason.as_deref(),
+        _ => None,
+    }
+}
+
+fn audit_reason_for(username: &str, invoker_id: u64, extra: Option<&str>) -> String {
+    let mut raw = audit_log_reason(username, invoker_id);
+    if let Some(extra) = extra.map(str::trim).filter(|extra| !extra.is_empty()) {
+        raw.push_str(": ");
+        raw.push_str(extra);
+    }
+    cap_audit_reason(&raw)
 }
 
 /// Bind a create-channel parent from an id or unique category name.
@@ -1175,9 +1609,9 @@ pub fn bind_edit_parent(
     }
 }
 
-pub fn bind_overwrite_target(
+pub async fn bind_overwrite_target(
+    gateway: &dyn GuildAdmin,
     loaded: &LoadedGuild,
-    members: &[MemberSnapshot],
     target_type: &str,
     target: &str,
 ) -> Result<StoredTarget, PolicyError> {
@@ -1185,13 +1619,11 @@ pub fn bind_overwrite_target(
         "role" => Ok(StoredTarget::Role(
             resolve_role(&loaded.guild.roles, target)?.id,
         )),
-        "member" => {
-            if let Ok(id) = target.trim().parse::<u64>() {
-                // Confirm re-fetches the member over HTTP; the id is enough here.
-                return Ok(StoredTarget::Member(id));
-            }
-            Ok(StoredTarget::Member(resolve_member(members, target)?.id))
-        }
+        "member" => Ok(StoredTarget::Member(
+            resolve_member_query(gateway, loaded.guild.id, target)
+                .await?
+                .id,
+        )),
         _ => Err(PolicyError::Invalid(
             "target_type must be \"role\" or \"member\"".into(),
         )),

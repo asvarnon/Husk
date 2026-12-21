@@ -93,7 +93,7 @@ struct Choice {
 
 /// Appended after PERSONA and runtime context when any tools are advertised.
 /// Kept out of PERSONA so the configured voice stays intact.
-const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, or signups), call the matching tool directly. Husk automatically handles user confirmation with a Discord Confirm button. Never ask for confirmation in plain text instead of calling the tool, and never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple related server changes at once (for example two channel overwrites), emit all matching tool calls in the same turn so Husk can present them together under one Confirm button.";
+const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, or signups), call the matching tool directly. Husk automatically handles user confirmation with a Discord Confirm button. Never ask for confirmation in plain text instead of calling the tool, and never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple related server changes at once (for example two channel overwrites), emit all matching tool calls in the same turn so Husk can present them together under one Confirm button.";
 
 fn build_messages(
     history: &[StoredMessage],

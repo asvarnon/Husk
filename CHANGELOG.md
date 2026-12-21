@@ -29,6 +29,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   A webhook cannot run a write and is not sent to the LLM.
 
 ### Added
+- Discord server tools can list members, messages, and invites, assign or remove
+  roles, timeout/kick/ban members, pin or delete messages, and create or delete
+  invites after Confirm. Member arguments accept a user ID, mention, server
+  nickname, global display name, or username, and ambiguous matches list the
+  candidates. Name lookup and member listing need the optional **Server Members
+  Intent** in the Discord Developer Portal; exact ID and mention lookups do not.
+  Husk does not request `GUILD_MEMBERS` at gateway connect, so login still works
+  when that toggle is off.
 - Discord server-management writes from one assistant turn can share a single
   Confirm click. Related changes, such as two channel overwrites or several
   thread deletes, are listed together and applied in order after Confirm. A

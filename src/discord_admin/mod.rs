@@ -6,6 +6,7 @@
 
 pub(crate) mod actions;
 mod gateway;
+pub(crate) mod members;
 mod policy;
 mod tools;
 
@@ -33,7 +34,7 @@ pub fn server_tools_command() -> CreateCommand {
         .add_option(CreateCommandOption::new(
             CommandOptionType::SubCommand,
             "enable",
-            "Offer channel, category, role, thread, and overwrite tools to the model",
+            "Offer channel, role, member, message, invite, and overwrite tools to the model",
         ))
         .add_option(CreateCommandOption::new(
             CommandOptionType::SubCommand,
@@ -81,7 +82,7 @@ pub async fn handle_server_tools(ctx: &Context, data: &BotData, cmd: &CommandInt
             let _ = cmd
                 .create_response(
                     ctx,
-                    ephemeral("Discord server tools are enabled. The bot needs Manage Channels, Manage Roles, and Manage Threads for writes."),
+                    ephemeral("Discord server tools are enabled. The bot needs the matching Manage, Moderate, Kick, Ban, and invite permissions for writes."),
                 )
                 .await;
         }

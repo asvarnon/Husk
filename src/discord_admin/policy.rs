@@ -54,14 +54,23 @@ pub struct RoleSnapshot {
 pub struct MemberSnapshot {
     pub id: u64,
     pub username: String,
+    pub global_name: Option<String>,
     pub nick: Option<String>,
     pub roles: Vec<u64>,
+    pub is_bot: bool,
 }
 
 impl MemberSnapshot {
+    /// Server nick, then global display name, then username.
     pub fn display_name(&self) -> &str {
-        self.nick.as_deref().unwrap_or(self.username.as_str())
+        nonempty(self.nick.as_deref())
+            .or_else(|| nonempty(self.global_name.as_deref()))
+            .unwrap_or(self.username.as_str())
     }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +315,24 @@ fn perm_label(needed: Permissions) -> &'static str {
         "Manage Roles"
     } else if needed == Permissions::MANAGE_THREADS {
         "Manage Threads"
+    } else if needed == Permissions::MANAGE_GUILD {
+        "Manage Server"
+    } else if needed == Permissions::MANAGE_MESSAGES {
+        "Manage Messages"
+    } else if needed == Permissions::MODERATE_MEMBERS {
+        "Timeout Members"
+    } else if needed == Permissions::KICK_MEMBERS {
+        "Kick Members"
+    } else if needed == Permissions::BAN_MEMBERS {
+        "Ban Members"
+    } else if needed == Permissions::CREATE_INSTANT_INVITE {
+        "Create Invite"
+    } else if needed == Permissions::VIEW_CHANNEL {
+        "View Channel"
+    } else if needed == Permissions::READ_MESSAGE_HISTORY {
+        "Read Message History"
+    } else if needed == (Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY) {
+        "View Channel and Read Message History"
     } else {
         "the required permission"
     }
@@ -428,6 +455,65 @@ pub fn require_member_hierarchy(
     let target_top = highest_role(invoker.guild, target)
         .ok_or_else(|| PolicyError::Denied("that member has no roles in this server".into()))?;
     require_hierarchy(invoker, bot, target_top)
+}
+
+/// Kick, ban, and timeout refuse the invoker, the bot, the owner, and anyone
+/// whose highest role is at or above the invoker or the bot.
+pub fn authorize_moderate_member(
+    invoker: &Actor<'_>,
+    bot: &Actor<'_>,
+    target: &MemberSnapshot,
+    needed: Permissions,
+) -> Result<(), PolicyError> {
+    authorize_guild_action(invoker, bot, needed)?;
+    if target.id == invoker.member.id {
+        return Err(PolicyError::Denied(
+            "you cannot moderate yourself with these tools".into(),
+        ));
+    }
+    if target.id == bot.member.id {
+        return Err(PolicyError::Denied("the bot cannot moderate itself".into()));
+    }
+    require_member_hierarchy(invoker, bot, target)
+}
+
+pub fn authorize_member_role(
+    invoker: &Actor<'_>,
+    bot: &Actor<'_>,
+    role: &RoleSnapshot,
+) -> Result<(), PolicyError> {
+    authorize_guild_action(invoker, bot, Permissions::MANAGE_ROLES)?;
+    refuse_protected_role(invoker.guild.id, role, "assigned or removed")?;
+    require_hierarchy(invoker, bot, role)
+}
+
+pub fn authorize_invite_delete(invoker: &Actor<'_>, bot: &Actor<'_>) -> Result<(), PolicyError> {
+    let held = |actor: &Actor<'_>| {
+        let perms = actor.guild_permissions();
+        perms.contains(Permissions::MANAGE_GUILD) || perms.contains(Permissions::MANAGE_CHANNELS)
+    };
+    if !invoker.is_owner() && !held(invoker) {
+        return Err(PolicyError::Denied(
+            "you are missing Manage Server or Manage Channels at the guild level".into(),
+        ));
+    }
+    if !held(bot) {
+        return Err(PolicyError::Denied(
+            "the bot is missing Manage Server or Manage Channels at the guild level".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn moderate_permission(action: &str) -> Result<Permissions, PolicyError> {
+    match action {
+        "timeout" => Ok(Permissions::MODERATE_MEMBERS),
+        "kick" => Ok(Permissions::KICK_MEMBERS),
+        "ban" => Ok(Permissions::BAN_MEMBERS),
+        _ => Err(PolicyError::Invalid(
+            "action must be \"timeout\", \"kick\", or \"ban\"".into(),
+        )),
+    }
 }
 
 /// Canonical channel-applicable overwrite names and bits. Guild-only bits are
@@ -765,45 +851,6 @@ pub fn refuse_current_channel(
     Ok(())
 }
 
-pub fn resolve_member<'a>(
-    members: &'a [MemberSnapshot],
-    query: &str,
-) -> Result<&'a MemberSnapshot, PolicyError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(PolicyError::Invalid("member is required".into()));
-    }
-    if let Ok(id) = trimmed.parse::<u64>() {
-        return members
-            .iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| PolicyError::Invalid(format!("no member with id {id} in this server")));
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    let matches: Vec<&MemberSnapshot> = members
-        .iter()
-        .filter(|m| {
-            m.username.eq_ignore_ascii_case(&needle)
-                || m.nick
-                    .as_deref()
-                    .is_some_and(|nick| nick.eq_ignore_ascii_case(&needle))
-        })
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok(*one),
-        [] => Err(PolicyError::Invalid(format!(
-            "no member named '{trimmed}' in this server"
-        ))),
-        many => {
-            let ids: Vec<String> = many.iter().map(|m| m.id.to_string()).collect();
-            Err(PolicyError::Invalid(format!(
-                "several members are named '{trimmed}'; pass an id ({})",
-                ids.join(", ")
-            )))
-        }
-    }
-}
-
 pub fn require_category_parent(
     channels: &[ChannelSnapshot],
     guild_id: u64,
@@ -932,8 +979,10 @@ mod tests {
         MemberSnapshot {
             id,
             username: format!("user{id}"),
+            global_name: None,
             nick: None,
             roles,
+            is_bot: false,
         }
     }
 
@@ -1278,6 +1327,58 @@ mod tests {
         assert!(check_category_has_no_parent(ChannelKind::Category, Some(1)).is_err());
         assert!(resolve_category(&channels, "general").is_err());
         assert_eq!(resolve_category(&channels, "Cat").unwrap().id, 1);
+    }
+
+    #[test]
+    fn moderation_guards_refuse_self_bot_owner_and_hierarchy() {
+        let g = guild();
+        let invoker_m = member(7, vec![10]);
+        let bot_m = member(2, vec![12]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &bot_m,
+        };
+        let target = member(8, vec![]);
+        assert!(
+            authorize_moderate_member(&invoker, &bot, &target, Permissions::KICK_MEMBERS).is_err()
+        ); // invoker lacks KICK_MEMBERS in this fixture
+
+        let mut g = guild();
+        g.roles[1].permissions |= Permissions::KICK_MEMBERS;
+        g.roles[3].permissions |= Permissions::KICK_MEMBERS;
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &bot_m,
+        };
+        assert!(
+            authorize_moderate_member(&invoker, &bot, &target, Permissions::KICK_MEMBERS).is_ok()
+        );
+        let err = authorize_moderate_member(&invoker, &bot, &invoker_m, Permissions::KICK_MEMBERS)
+            .unwrap_err();
+        assert!(err.into_tool_text().contains("yourself"));
+        let err = authorize_moderate_member(&invoker, &bot, &bot_m, Permissions::KICK_MEMBERS)
+            .unwrap_err();
+        assert!(err.into_tool_text().contains("bot"));
+        let owner = member(99, vec![]);
+        let err = authorize_moderate_member(&invoker, &bot, &owner, Permissions::KICK_MEMBERS)
+            .unwrap_err();
+        assert!(err.into_tool_text().contains("owner"));
+        let admin = member(20, vec![11]);
+        let err = authorize_moderate_member(&invoker, &bot, &admin, Permissions::KICK_MEMBERS)
+            .unwrap_err();
+        let text = err.into_tool_text();
+        assert!(
+            text.contains("highest role") || text.contains("above"),
+            "{text}"
+        );
     }
 
     #[test]
