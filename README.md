@@ -2,7 +2,7 @@
 
 A Discord bot backed by a local LLM. You give it a persona; it provides the shell.
 
-Husk is a self-hosted Discord bot that chats through an OpenAI-compatible local model (llama-server, Ollama, LM Studio, and others), searches the web via [SearXNG](https://docs.searxng.org/), and remembers across conversations. Cold threads are distilled into durable, searchable long-term memory and relevant past context is recalled into new threads. Everything runs on your own infrastructure.
+Husk is a self-hosted Discord bot that chats through an OpenAI-compatible local model (llama-server, Ollama, LM Studio, and others), searches the web via [SearXNG](https://docs.searxng.org/), reads public pages, talks to built-in integrations such as Raid-Helper, and remembers across conversations. Cold threads are distilled into durable, searchable long-term memory and relevant past context is recalled into new threads. Everything runs on your own infrastructure.
 
 The bot itself is persona-agnostic — its identity is entirely the `PERSONA` you configure.
 
@@ -15,6 +15,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **`/remember`.** Use `/remember` in a thread to distill it to long-term memory immediately and archive it.
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
+- **Integrations.** Built-in TOML manifests (Raid-Helper first). A guild turns one on with `/integrate`. Secrets are stored per guild, encrypted. Optional inbound webhooks post a fixed notice; they never reach the model.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
 ## How memory works
@@ -25,10 +26,30 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 
 ## Requirements
 
-- A Discord bot token ([Developer Portal](https://discord.com/developers/applications)).
-- An OpenAI-compatible chat server. For llama-server, start it with `--jinja` so the model's chat template can emit tool calls. Without that flag, tools (web search and integrations) never run.
+- A Discord bot token. Create the application and invite the bot as in [Discord setup](#discord-setup).
+- An OpenAI-compatible chat server. For llama-server, start it with `--jinja` so the model's chat template can emit tool calls. Without that flag, tools (web search, page fetch, and integrations) never run.
 - A Redis instance.
 - *Optional:* a SearXNG instance with the JSON format enabled, for web search.
+
+## Discord setup
+
+Create the application in the [Discord Developer Portal](https://discord.com/developers/applications).
+
+1. Click **New Application**, name it, and create it.
+2. Open **Bot**. If Discord asks, add a bot user. Click **Reset Token**, copy the token, and put it in `DISCORD_TOKEN`. Treat the token like a password.
+3. On the same **Bot** page, under **Privileged Gateway Intents**, enable **Message Content Intent** and save. Husk reads @mention text; without this intent the message body arrives empty. Leave **Bot Permissions** on this tab blank. Those checkboxes only compute a permissions integer; they do not grant anything on a server.
+4. Open **OAuth2 → URL Generator**. Select the scopes **`bot`** and **`applications.commands`**.
+5. Under **Bot Permissions**, select:
+   - **View Channels**
+   - **Send Messages**
+   - **Create Public Threads**
+   - **Send Messages in Threads**
+   - **Read Message History**
+   - **Manage Threads** — `/remember` archives the thread after committing it
+   - **Use Application Commands**
+6. Copy the generated URL, open it in a browser, pick a server, and authorize. The account that invites the bot needs **Manage Server** on that guild.
+
+A single Husk instance can be invited to and serve multiple Discord servers simultaneously. Each guild has its own threads, memory scope, and per-guild integration settings. `PERSONA` and the lexicon file are instance-wide.
 
 ## Quick start (Docker Compose)
 
@@ -48,6 +69,7 @@ services:
     env_file: .env
     environment:
       - CONTEXT_FORGE_DB=/data/husk.db   # long-term memory; needs the volume below
+      # HUSK_STATE_PATH defaults beside CONTEXT_FORGE_DB, so /integrate settings land on the same volume.
     volumes:
       - husk-memory:/data
     depends_on:
@@ -83,6 +105,7 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `HUSK_SECRETS_KEY` | Optional. 32-byte base64 or hex key for integration secrets. Required before `/integrate` can save a key. |
 | `HUSK_STATE_PATH` | Optional. JSON file for per-guild integration settings. Defaults beside `CONTEXT_FORGE_DB`. |
 | `HUSK_WEBHOOK_ADDR` | Optional. `host:port` for inbound webhooks. Unset disables the listener. |
+| `DEV_GUILD_ID` | Optional. Register slash commands to this guild only, so they appear in seconds. Unset registers globally (~1 hour). See [Testing slash commands locally](#testing-slash-commands-locally). |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
 | `CONTEXT_FORGE_PERSONA_LEXICON` | Optional. `true` enables Husk's persona/domain scorer from `LEXICON_CONFIG`. Defaults to `true`. |
 | `RUST_LOG` | Optional. Tracing filter. A good default is `husk::llm=debug,husk::search=debug,husk::fetch=debug,husk=info,context_forge=info,turso_core=warn`. |
@@ -164,11 +187,11 @@ setup. Leave `SEARXNG_URL` unset and the bot starts normally with web search dis
 
 ### Page fetch
 
-`fetch_url` is always available. It fetches only `http` and `https` URLs, follows a small number of redirects, and returns readable Markdown (or plain text / JSON). Each hop is checked against the resolved addresses, and the client connects only to addresses that passed that check. Loopback, RFC 1918, IPv6 unique-local, link-local, CGNAT (`100.64.0.0/10`), multicast, broadcast, documentation, and unspecified addresses are refused, so a URL or redirect cannot reach services on the LAN. The response body is capped at 2 MiB. Returned text is capped by `HUSK_FETCH_MAX_CHARS` (default 28,000) with a truncation marker.
+`fetch_url` is always available. It fetches only `http` and `https` URLs, follows at most five redirects, and returns readable Markdown (or plain text / JSON). Each hop is checked against the resolved addresses, and the client connects only to addresses that passed that check. Loopback, RFC 1918, IPv6 unique-local, link-local, CGNAT (`100.64.0.0/10`), multicast, broadcast, documentation, and unspecified addresses are refused, so a URL or redirect cannot reach services on the LAN. The response body is capped at 2 MiB. Returned text is capped by `HUSK_FETCH_MAX_CHARS` (default 28,000) with a truncation marker.
 
 ### Discord permissions
 
-The bot's role needs **Send Messages**, **Create Public Threads**, **Send Messages in Threads**, and **Use Application Commands**, plus **Manage Threads** so `/remember` can archive a thread after committing it. Integration tools are offered only when both the invoker and the bot have the bits that operation requires (View Channel for reads; View Channel and Send Messages to sign up).
+Invite the bot with the permissions in [Discord setup](#discord-setup): **View Channels**, **Send Messages**, **Create Public Threads**, **Send Messages in Threads**, **Read Message History**, **Manage Threads**, and **Use Application Commands**. Integration tools are offered only when both the invoker and the bot have the bits that operation requires (View Channel for reads; View Channel and Send Messages to sign up).
 
 ### Testing slash commands locally
 
