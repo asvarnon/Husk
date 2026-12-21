@@ -10,15 +10,27 @@ use super::policy::{
 };
 use async_trait::async_trait;
 use serenity::all::{
-    Channel, ChannelId, ChannelType, CreateChannel, EditChannel, EditRole, GuildChannel, GuildId,
-    Http, PermissionOverwriteType, RoleId, TargetId, UserId,
+    Channel, ChannelId, ChannelType, CreateChannel, CreateInvite, EditChannel, EditMember,
+    EditRole, GuildChannel, GuildId, Http, MessageId, PermissionOverwriteType, RoleId, TargetId,
+    Timestamp, UserId,
 };
+use serenity::http::{LightMethod, Request, Route};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct GatewayError(pub String);
+
+impl GatewayError {
+    pub fn missing_members_intent() -> Self {
+        GatewayError(super::members::MEMBERS_INTENT_MESSAGE.into())
+    }
+
+    pub fn is_missing_members_intent(&self) -> bool {
+        self.0.contains("Server Members Intent")
+    }
+}
 
 impl std::fmt::Display for GatewayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,7 +40,23 @@ impl std::fmt::Display for GatewayError {
 
 impl From<serenity::Error> for GatewayError {
     fn from(err: serenity::Error) -> Self {
-        GatewayError(err.to_string())
+        if is_missing_members_intent(&err) {
+            GatewayError::missing_members_intent()
+        } else {
+            GatewayError(err.to_string())
+        }
+    }
+}
+
+fn is_missing_members_intent(err: &serenity::Error) -> bool {
+    match err {
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)) => {
+            resp.status_code.as_u16() == 403 || resp.error.code == 50001
+        }
+        _ => {
+            let text = err.to_string().to_ascii_lowercase();
+            text.contains("403") || text.contains("missing access")
+        }
     }
 }
 
@@ -65,13 +93,63 @@ pub struct RoleWrite {
     pub mentionable: Option<bool>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageSnapshot {
+    pub id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub author_username: String,
+    pub author_display_name: String,
+    pub timestamp: String,
+    pub pinned: bool,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteSnapshot {
+    pub code: String,
+    pub channel_id: u64,
+    pub channel_name: String,
+    pub inviter: Option<String>,
+    pub uses: u64,
+    pub max_uses: u8,
+    pub max_age_secs: u32,
+    pub temporary: bool,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CreateInviteRequest {
+    pub max_age_secs: Option<u32>,
+    pub max_uses: Option<u8>,
+    pub temporary: Option<bool>,
+}
+
 #[async_trait]
 pub trait GuildAdmin: Send + Sync {
     async fn guild(&self, guild_id: u64) -> Result<GuildSnapshot, GatewayError>;
     async fn member(&self, guild_id: u64, user_id: u64) -> Result<MemberSnapshot, GatewayError>;
-    /// Best-effort member list for unique-name resolution. Empty when Discord
-    /// refuses the listing (the members intent is not required for id lookups).
+    /// Full member list. Fails with a Server Members Intent error when Discord
+    /// returns 403 because `GUILD_MEMBERS` is not enabled in the Developer Portal.
     async fn members(&self, guild_id: u64) -> Result<Vec<MemberSnapshot>, GatewayError>;
+    /// Prefix search on username and nickname. Used when listing is blocked.
+    async fn search_members(
+        &self,
+        guild_id: u64,
+        query: &str,
+    ) -> Result<Vec<MemberSnapshot>, GatewayError>;
+    async fn messages(
+        &self,
+        channel_id: u64,
+        limit: u8,
+        pinned_only: bool,
+    ) -> Result<Vec<MessageSnapshot>, GatewayError>;
+    async fn message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError>;
+    async fn invites(&self, guild_id: u64) -> Result<Vec<InviteSnapshot>, GatewayError>;
     async fn channels(&self, guild_id: u64) -> Result<Vec<ChannelSnapshot>, GatewayError>;
     async fn channel(
         &self,
@@ -136,6 +214,75 @@ pub trait GuildAdmin: Send + Sync {
         role_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError>;
+
+    async fn add_member_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn remove_member_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        until_unix: Option<i64>,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn kick_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        delete_message_seconds: u32,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn pin_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn unpin_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn create_invite(
+        &self,
+        channel_id: u64,
+        req: CreateInviteRequest,
+        reason: &str,
+    ) -> Result<InviteSnapshot, GatewayError>;
+
+    async fn delete_invite(&self, code: &str, reason: &str) -> Result<(), GatewayError>;
 }
 
 pub struct SerenityGuildAdmin {
@@ -170,14 +317,70 @@ impl GuildAdmin for SerenityGuildAdmin {
     }
 
     async fn members(&self, guild_id: u64) -> Result<Vec<MemberSnapshot>, GatewayError> {
-        match self
-            .http
-            .get_guild_members(GuildId::new(guild_id), Some(1000), None)
-            .await
-        {
-            Ok(members) => Ok(members.iter().map(member_from_serenity).collect()),
-            Err(_) => Ok(Vec::new()),
+        let guild = GuildId::new(guild_id);
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = guild
+                .members(self.http.as_ref(), Some(1000), after)
+                .await
+                .map_err(GatewayError::from)?;
+            let count = page.len();
+            after = page.last().map(|member| member.user.id);
+            out.extend(page.iter().map(member_from_serenity));
+            if count < 1000 {
+                break;
+            }
         }
+        Ok(out)
+    }
+
+    async fn search_members(
+        &self,
+        guild_id: u64,
+        query: &str,
+    ) -> Result<Vec<MemberSnapshot>, GatewayError> {
+        let members = GuildId::new(guild_id)
+            .search_members(self.http.as_ref(), query, Some(1000))
+            .await
+            .map_err(GatewayError::from)?;
+        Ok(members.iter().map(member_from_serenity).collect())
+    }
+
+    async fn messages(
+        &self,
+        channel_id: u64,
+        limit: u8,
+        pinned_only: bool,
+    ) -> Result<Vec<MessageSnapshot>, GatewayError> {
+        let channel = ChannelId::new(channel_id);
+        let messages = if pinned_only {
+            self.http.get_pins(channel).await?
+        } else {
+            self.http.get_messages(channel, None, Some(limit)).await?
+        };
+        Ok(messages
+            .iter()
+            .take(limit as usize)
+            .map(message_from_serenity)
+            .collect())
+    }
+
+    async fn message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        let message = self
+            .http
+            .get_message(ChannelId::new(channel_id), MessageId::new(message_id))
+            .await?;
+        Ok(message_from_serenity(&message))
+    }
+
+    async fn invites(&self, guild_id: u64) -> Result<Vec<InviteSnapshot>, GatewayError> {
+        let invites = self.http.get_guild_invites(GuildId::new(guild_id)).await?;
+        Ok(invites.iter().map(invite_from_rich).collect())
     }
 
     async fn channels(&self, guild_id: u64) -> Result<Vec<ChannelSnapshot>, GatewayError> {
@@ -386,6 +589,185 @@ impl GuildAdmin for SerenityGuildAdmin {
             .await?;
         Ok(())
     }
+
+    async fn add_member_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .add_member_role(
+                GuildId::new(guild_id),
+                UserId::new(user_id),
+                RoleId::new(role_id),
+                Some(reason),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn remove_member_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .remove_member_role(
+                GuildId::new(guild_id),
+                UserId::new(user_id),
+                RoleId::new(role_id),
+                Some(reason),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        until_unix: Option<i64>,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut builder = EditMember::new().audit_log_reason(reason);
+        builder = match until_unix {
+            Some(unix) => {
+                let until = Timestamp::from_unix_timestamp(unix)
+                    .map_err(|e| GatewayError(format!("invalid timeout timestamp: {e}")))?;
+                builder.disable_communication_until_datetime(until)
+            }
+            None => builder.enable_communication(),
+        };
+        self.http
+            .edit_member(
+                GuildId::new(guild_id),
+                UserId::new(user_id),
+                &builder,
+                Some(reason),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn kick_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .kick_member(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
+            .await?;
+        Ok(())
+    }
+
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        delete_message_seconds: u32,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let request = Request::new(
+            Route::GuildBan {
+                guild_id: GuildId::new(guild_id),
+                user_id: UserId::new(user_id),
+            },
+            LightMethod::Put,
+        )
+        .params(Some(vec![(
+            "delete_message_seconds",
+            delete_message_seconds.to_string(),
+        )]))
+        .headers(Some(audit_reason_headers(reason)));
+        let response = self.http.request(request).await?;
+        if !response.status().is_success() {
+            return Err(GatewayError(format!(
+                "Discord refused the ban ({})",
+                response.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn pin_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .pin_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                Some(reason),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn unpin_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .unpin_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                Some(reason),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .delete_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                Some(reason),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn create_invite(
+        &self,
+        channel_id: u64,
+        req: CreateInviteRequest,
+        reason: &str,
+    ) -> Result<InviteSnapshot, GatewayError> {
+        let mut builder = CreateInvite::new().audit_log_reason(reason);
+        if let Some(max_age) = req.max_age_secs {
+            builder = builder.max_age(max_age);
+        }
+        if let Some(max_uses) = req.max_uses {
+            builder = builder.max_uses(max_uses);
+        }
+        if let Some(temporary) = req.temporary {
+            builder = builder.temporary(temporary);
+        }
+        let invite = ChannelId::new(channel_id)
+            .create_invite(self.http.as_ref(), builder)
+            .await?;
+        Ok(invite_from_rich(&invite))
+    }
+
+    async fn delete_invite(&self, code: &str, reason: &str) -> Result<(), GatewayError> {
+        self.http.delete_invite(code, Some(reason)).await?;
+        Ok(())
+    }
 }
 
 fn overwrite_ids(target: OverwriteTarget) -> (TargetId, u8) {
@@ -424,9 +806,73 @@ fn member_from_serenity(member: &serenity::all::Member) -> MemberSnapshot {
     MemberSnapshot {
         id: member.user.id.get(),
         username: member.user.name.clone(),
+        global_name: member.user.global_name.clone(),
         nick: member.nick.clone(),
         roles: member.roles.iter().map(|id| id.get()).collect(),
+        is_bot: member.user.bot,
     }
+}
+
+fn message_from_serenity(message: &serenity::all::Message) -> MessageSnapshot {
+    MessageSnapshot {
+        id: message.id.get(),
+        channel_id: message.channel_id.get(),
+        author_id: message.author.id.get(),
+        author_username: message.author.name.clone(),
+        author_display_name: message
+            .author
+            .global_name
+            .clone()
+            .unwrap_or_else(|| message.author.name.clone()),
+        timestamp: message.timestamp.to_string(),
+        pinned: message.pinned,
+        content: message.content.clone(),
+    }
+}
+
+fn invite_from_rich(invite: &serenity::all::RichInvite) -> InviteSnapshot {
+    let expires_at = if invite.max_age == 0 {
+        None
+    } else {
+        Timestamp::from_unix_timestamp(
+            invite.created_at.unix_timestamp() + i64::from(invite.max_age),
+        )
+        .ok()
+        .map(|stamp| stamp.to_string())
+    };
+    InviteSnapshot {
+        code: invite.code.clone(),
+        channel_id: invite.channel.id.get(),
+        channel_name: invite.channel.name.clone(),
+        inviter: invite.inviter.as_ref().map(|user| user.name.clone()),
+        uses: invite.uses,
+        max_uses: invite.max_uses,
+        max_age_secs: invite.max_age,
+        temporary: invite.temporary,
+        expires_at,
+    }
+}
+
+fn audit_reason_headers(reason: &str) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let encoded: String = reason
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_string()
+            } else {
+                let mut buf = [0u8; 4];
+                ch.encode_utf8(&mut buf)
+                    .bytes()
+                    .map(|b| format!("%{b:02X}"))
+                    .collect()
+            }
+        })
+        .collect();
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&encoded) {
+        headers.insert("X-Audit-Log-Reason", value);
+    }
+    headers
 }
 
 fn role_from_serenity(role: &serenity::all::Role) -> RoleSnapshot {
@@ -574,6 +1020,9 @@ struct MemoryState {
     members: Vec<MemberSnapshot>,
     channels: Vec<ChannelSnapshot>,
     threads: Vec<ThreadSnapshot>,
+    messages: Vec<MessageSnapshot>,
+    invites: Vec<InviteSnapshot>,
+    refuse_member_listing: bool,
     last_reason: Option<String>,
     next_id: u64,
 }
@@ -598,6 +1047,9 @@ impl MemoryGuildAdmin {
                 members,
                 channels,
                 threads: Vec::new(),
+                messages: Vec::new(),
+                invites: Vec::new(),
+                refuse_member_listing: false,
                 last_reason: None,
                 next_id,
             }),
@@ -631,6 +1083,35 @@ impl MemoryGuildAdmin {
 
     pub fn last_reason(&self) -> Option<String> {
         self.inner.lock().expect("memory guild").last_reason.clone()
+    }
+
+    pub fn with_messages(self, messages: Vec<MessageSnapshot>) -> Self {
+        self.inner.lock().expect("memory guild").messages = messages;
+        self
+    }
+
+    pub fn with_invites(self, invites: Vec<InviteSnapshot>) -> Self {
+        self.inner.lock().expect("memory guild").invites = invites;
+        self
+    }
+
+    pub fn refuse_member_listing(&self) {
+        self.inner
+            .lock()
+            .expect("memory guild")
+            .refuse_member_listing = true;
+    }
+
+    pub fn snapshot_members(&self) -> Vec<MemberSnapshot> {
+        self.inner.lock().expect("memory guild").members.clone()
+    }
+
+    pub fn snapshot_messages(&self) -> Vec<MessageSnapshot> {
+        self.inner.lock().expect("memory guild").messages.clone()
+    }
+
+    pub fn snapshot_invites(&self) -> Vec<InviteSnapshot> {
+        self.inner.lock().expect("memory guild").invites.clone()
     }
 
     fn remember_reason(state: &mut MemoryState, reason: &str) {
@@ -667,7 +1148,73 @@ impl GuildAdmin for MemoryGuildAdmin {
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
+        if state.refuse_member_listing {
+            return Err(GatewayError::missing_members_intent());
+        }
         Ok(state.members.clone())
+    }
+
+    async fn search_members(
+        &self,
+        guild_id: u64,
+        query: &str,
+    ) -> Result<Vec<MemberSnapshot>, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let needle = query.to_ascii_lowercase();
+        Ok(state
+            .members
+            .iter()
+            .filter(|member| {
+                member.username.to_ascii_lowercase().starts_with(&needle)
+                    || member
+                        .nick
+                        .as_deref()
+                        .is_some_and(|nick| nick.to_ascii_lowercase().starts_with(&needle))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn messages(
+        &self,
+        channel_id: u64,
+        limit: u8,
+        pinned_only: bool,
+    ) -> Result<Vec<MessageSnapshot>, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        Ok(state
+            .messages
+            .iter()
+            .filter(|message| message.channel_id == channel_id)
+            .filter(|message| !pinned_only || message.pinned)
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    async fn message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        state
+            .messages
+            .iter()
+            .find(|message| message.channel_id == channel_id && message.id == message_id)
+            .cloned()
+            .ok_or_else(|| GatewayError("message not found".into()))
+    }
+
+    async fn invites(&self, guild_id: u64) -> Result<Vec<InviteSnapshot>, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        Ok(state.invites.clone())
     }
 
     async fn channels(&self, guild_id: u64) -> Result<Vec<ChannelSnapshot>, GatewayError> {
@@ -916,6 +1463,191 @@ impl GuildAdmin for MemoryGuildAdmin {
         }
         for member in &mut state.members {
             member.roles.retain(|id| *id != role_id);
+        }
+        Ok(())
+    }
+
+    async fn add_member_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let member = state
+            .members
+            .iter_mut()
+            .find(|member| member.id == user_id)
+            .ok_or_else(|| GatewayError("member not found".into()))?;
+        if !member.roles.contains(&role_id) {
+            member.roles.push(role_id);
+        }
+        Ok(())
+    }
+
+    async fn remove_member_role(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let member = state
+            .members
+            .iter_mut()
+            .find(|member| member.id == user_id)
+            .ok_or_else(|| GatewayError("member not found".into()))?;
+        member.roles.retain(|id| *id != role_id);
+        Ok(())
+    }
+
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        _until_unix: Option<i64>,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        if !state.members.iter().any(|member| member.id == user_id) {
+            return Err(GatewayError("member not found".into()));
+        }
+        Ok(())
+    }
+
+    async fn kick_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let before = state.members.len();
+        state.members.retain(|member| member.id != user_id);
+        if state.members.len() == before {
+            return Err(GatewayError("member not found".into()));
+        }
+        Ok(())
+    }
+
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        _delete_message_seconds: u32,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.kick_member(guild_id, user_id, reason).await
+    }
+
+    async fn pin_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        let message = state
+            .messages
+            .iter_mut()
+            .find(|message| message.channel_id == channel_id && message.id == message_id)
+            .ok_or_else(|| GatewayError("message not found".into()))?;
+        message.pinned = true;
+        Ok(())
+    }
+
+    async fn unpin_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        let message = state
+            .messages
+            .iter_mut()
+            .find(|message| message.channel_id == channel_id && message.id == message_id)
+            .ok_or_else(|| GatewayError("message not found".into()))?;
+        message.pinned = false;
+        Ok(())
+    }
+
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        let before = state.messages.len();
+        state
+            .messages
+            .retain(|message| !(message.channel_id == channel_id && message.id == message_id));
+        if state.messages.len() == before {
+            return Err(GatewayError("message not found".into()));
+        }
+        Ok(())
+    }
+
+    async fn create_invite(
+        &self,
+        channel_id: u64,
+        req: CreateInviteRequest,
+        reason: &str,
+    ) -> Result<InviteSnapshot, GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        let channel_name = state
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .map(|channel| channel.name.clone())
+            .ok_or_else(|| GatewayError("channel not found".into()))?;
+        let code = format!("inv{}", state.next_id);
+        state.next_id += 1;
+        let invite = InviteSnapshot {
+            code,
+            channel_id,
+            channel_name,
+            inviter: Some("husk".into()),
+            uses: 0,
+            max_uses: req.max_uses.unwrap_or(0),
+            max_age_secs: req.max_age_secs.unwrap_or(86400),
+            temporary: req.temporary.unwrap_or(false),
+            expires_at: None,
+        };
+        state.invites.push(invite.clone());
+        Ok(invite)
+    }
+
+    async fn delete_invite(&self, code: &str, reason: &str) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        let before = state.invites.len();
+        state.invites.retain(|invite| invite.code != code);
+        if state.invites.len() == before {
+            return Err(GatewayError("invite not found".into()));
         }
         Ok(())
     }
