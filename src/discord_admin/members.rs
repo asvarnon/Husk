@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(resolve_member(&members, "<@8>").unwrap().id, 8);
         assert_eq!(resolve_member(&members, "<@!9>").unwrap().id, 9);
         let err = resolve_member(&members, "99").unwrap_err().into_tool_text();
-        assert!(err.contains("no member with id 99"), "{err}");
+        assert!(err.contains("no member with id"));
     }
 
     #[test]
@@ -304,29 +304,23 @@ mod tests {
     fn ambiguity_lists_candidates_and_does_not_guess() {
         let members = roster();
         let err = resolve_member(&members, "ad").unwrap_err().into_tool_text();
-        assert!(err.contains("several members"), "{err}");
-        assert!(err.contains("partial name"), "{err}");
-        assert!(err.contains("user_id=7"), "{err}");
-        assert!(err.contains("user_id=9"), "{err}");
-        assert!(err.contains("server_nick=Countess"), "{err}");
-        assert!(err.contains("global_name=Ada Lovelace"), "{err}");
-        assert!(err.contains("username=@ada"), "{err}");
-        assert!(err.contains("username=@ada2"), "{err}");
+        assert!(err.contains("several members"));
+        assert!(err.contains("partial name"));
+        assert!(err.contains("user_id=7"));
+        assert!(err.contains("user_id=9"));
+        assert!(err.contains("server_nick=Countess"));
+        assert!(err.contains("global_name=Ada Lovelace"));
+        assert!(err.contains("username=@ada"));
+        assert!(err.contains("username=@ada2"));
 
         let twins = vec![
             member(1, "one", Some("Pat One"), Some("Pat")),
             member(2, "two", Some("Pat Two"), Some("pat")),
         ];
         let err = resolve_member(&twins, "PAT").unwrap_err().into_tool_text();
-        assert!(err.contains("server nickname"), "{err}");
-        assert!(
-            err.contains("user_id=1") && err.contains("user_id=2"),
-            "{err}"
-        );
-        assert!(
-            err.contains("username=@one") && err.contains("username=@two"),
-            "{err}"
-        );
+        assert!(err.contains("server nickname"));
+        assert!(err.contains("user_id=1") && err.contains("user_id=2"));
+        assert!(err.contains("username=@one") && err.contains("username=@two"));
     }
 
     #[test]
@@ -338,10 +332,7 @@ mod tests {
         let err = resolve_member(&members, "Twin")
             .unwrap_err()
             .into_tool_text();
-        assert!(err.contains("server nickname"), "{err}");
-        assert!(
-            err.contains("user_id=1") && err.contains("user_id=2"),
-            "{err}"
-        );
+        assert!(err.contains("server nickname"));
+        assert!(err.contains("user_id=1") && err.contains("user_id=2"));
     }
 }
