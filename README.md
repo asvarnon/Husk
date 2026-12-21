@@ -16,6 +16,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
 - **Integrations.** Built-in TOML manifests (Raid-Helper first). A guild turns one on with `/integrate`. Secrets are stored per guild, encrypted. Optional inbound webhooks post a fixed notice; they never reach the model.
+- **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels and roles, and propose channel, category, role, and overwrite edits. Writes wait for Confirm.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
 ## How memory works
@@ -193,6 +194,8 @@ setup. Leave `SEARXNG_URL` unset and the bot starts normally with web search dis
 
 Invite the bot with the permissions in [Discord setup](#discord-setup): **View Channels**, **Send Messages**, **Create Public Threads**, **Send Messages in Threads**, **Read Message History**, **Manage Threads**, and **Use Application Commands**. Integration tools are offered only when both the invoker and the bot have the bits that operation requires (View Channel for reads; View Channel and Send Messages to sign up).
 
+**Manage Channels** and **Manage Roles** are optional. Add them only if a server enables `/server-tools`. Without those bits the write tools are refused even after the guild opts in.
+
 ### Testing slash commands locally
 
 Global slash commands take up to one hour to propagate across all Discord servers. During local development, set `DEV_GUILD_ID` in `.env` to your test server's ID and the bot will register commands to that guild only — changes appear in seconds.
@@ -213,6 +216,25 @@ cargo build --release
 ```
 
 The Docker image stays on Debian trixie in both stages. The ONNX Runtime build used by embeddings needs glibc 2.38; bookworm is too old and the binary fails to load.
+
+## Discord server tools
+
+Off by default. A Manage Server member runs `/server-tools` in the guild (not in DMs):
+
+```
+/server-tools enable
+/server-tools disable
+/server-tools status
+```
+
+When enabled, the model may call:
+
+- `discord_list_channels` and `discord_list_roles` (reads)
+- `discord_create_category`, `discord_create_channel`, `discord_edit_channel`
+- `discord_create_role`, `discord_edit_role`
+- `discord_set_channel_overwrite`
+
+Writes post a Confirm button that only the person who asked can press. Confirm re-checks the opt-in flag, guild and channel permissions, role hierarchy, and the current overwrite before applying. v1 does not delete channels or roles, assign roles, kick, ban, or manage webhooks. Channel overwrite `MANAGE_ROLES` is Discord's Manage Permissions bit.
 
 ## Integrations
 

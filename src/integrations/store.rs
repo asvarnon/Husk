@@ -68,6 +68,9 @@ pub struct WebhookRoute {
 struct Disk {
     #[serde(default)]
     guilds: BTreeMap<String, BTreeMap<String, GuildIntegration>>,
+    /// Per-guild opt-in for native Discord server-management tools. Absent is off.
+    #[serde(default)]
+    discord_admin: BTreeMap<String, bool>,
 }
 
 pub struct IntegrationStore {
@@ -102,6 +105,20 @@ impl IntegrationStore {
             inner: Mutex::new(Disk::default()),
             key: Some(test_key()),
         })
+    }
+
+    pub async fn discord_admin_enabled(&self, guild: u64) -> bool {
+        let disk = self.inner.lock().await;
+        disk.discord_admin
+            .get(&guild.to_string())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub async fn set_discord_admin(&self, guild: u64, enabled: bool) -> Result<(), StoreError> {
+        let mut disk = self.inner.lock().await;
+        disk.discord_admin.insert(guild.to_string(), enabled);
+        self.persist(&disk)
     }
 
     pub async fn is_enabled(&self, guild: u64, integration: &str) -> bool {
@@ -267,6 +284,7 @@ impl IntegrationStore {
     pub async fn remove_guild(&self, guild: u64) -> Result<(), StoreError> {
         let mut disk = self.inner.lock().await;
         disk.guilds.remove(&guild.to_string());
+        disk.discord_admin.remove(&guild.to_string());
         self.persist(&disk)
     }
 
@@ -412,5 +430,28 @@ mod tests {
         let b64 = B64.encode([3u8; 32]);
         assert!(parse_secrets_key(&b64).is_ok());
         assert!(parse_secrets_key("short").is_err());
+    }
+
+    #[tokio::test]
+    async fn discord_admin_defaults_off_toggles_persists_and_clears() {
+        let dir = std::env::temp_dir().join(format!("husk-admin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let store = IntegrationStore::open(path.clone(), Some(test_key()))
+            .await
+            .unwrap();
+        assert!(!store.discord_admin_enabled(5).await);
+        store.set_discord_admin(5, true).await.unwrap();
+        assert!(store.discord_admin_enabled(5).await);
+
+        let reopened = IntegrationStore::open(path.clone(), Some(test_key()))
+            .await
+            .unwrap();
+        assert!(reopened.discord_admin_enabled(5).await);
+        reopened.remove_guild(5).await.unwrap();
+        assert!(!reopened.discord_admin_enabled(5).await);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("\"5\": true"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

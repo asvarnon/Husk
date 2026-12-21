@@ -159,6 +159,9 @@ impl EventHandler for Handler {
                 "integrate" => {
                     integrations::command::handle_integrate(&ctx, &self.data, &cmd).await
                 }
+                "server-tools" => {
+                    crate::discord_admin::handle_server_tools(&ctx, &self.data, &cmd).await
+                }
                 _ => {}
             },
             Interaction::Component(component) => {
@@ -237,6 +240,9 @@ impl Handler {
             &self.data.manifests,
             &self.data.executor,
             &self.data.store,
+            std::sync::Arc::new(crate::discord_admin::SerenityGuildAdmin::new(
+                ctx.http.clone(),
+            )),
         )
         .await;
         let output = llm::run_chat(
@@ -261,9 +267,9 @@ impl Handler {
             }
             ChatOutput::Confirm(action) => {
                 let token = integrations::new_token();
-                let summary = action.summary.clone();
+                let summary = action.summary().to_string();
                 let record = integrations::PendingRecord {
-                    invoker_id: action.invoker_id,
+                    invoker_id: action.invoker_id(),
                     action,
                 };
                 {
@@ -622,6 +628,7 @@ fn slash_commands() -> Vec<CreateCommand> {
             .description("Distill this thread into long-term memory and archive it.")
             .dm_permission(false),
         integrations::command::integrate_command(),
+        crate::discord_admin::server_tools_command(),
         // Manage Server is the default. Guild admins can override that in Discord, and the
         // lexicon is one global file, so `lexicon_gate` also requires `HUSK_OWNER_ID`.
         CreateCommand::new("lexicon")

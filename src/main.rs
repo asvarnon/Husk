@@ -1,3 +1,4 @@
+mod discord_admin;
 mod fetch;
 mod handler;
 mod integrations;

@@ -18,7 +18,7 @@ use super::manifest::*;
 use super::project::{label_untrusted, project};
 use super::validate::required_names;
 use crate::perms::{effective_permissions, satisfies};
-use crate::tools::{PendingAction, ToolContext};
+use crate::tools::{IntegrationPending, PendingAction, ToolContext};
 
 #[derive(Debug)]
 pub enum ExecError {
@@ -555,14 +555,14 @@ impl Executor {
                 .await
                 .map_err(ExecError::Denied)?;
         }
-        Ok(PendingAction {
+        Ok(PendingAction::Integration(IntegrationPending {
             integration_id: manifest.id.clone(),
             op_name: op_name.to_string(),
             guild_id: cx.guild_id.map(|g| g.get()).unwrap_or(0),
             invoker_id: cx.invoker_id.get(),
             summary: prepared.summary.clone(),
             params: prepared.params.clone(),
-        })
+        }))
     }
 
     /// Recheck permissions and preflight guards, then perform the write.
@@ -570,7 +570,7 @@ impl Executor {
     pub async fn execute_confirmed_with_config(
         &self,
         manifest: &Manifest,
-        action: &PendingAction,
+        action: &IntegrationPending,
         cx: &ToolContext,
         secret: Option<&str>,
         overrides: &BTreeMap<String, String>,

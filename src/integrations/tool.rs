@@ -18,36 +18,26 @@ pub struct ManifestTool {
     pub store: Arc<IntegrationStore>,
 }
 
-/// Per-request wrapper. `show` controls the schema only. `call` still checks.
-pub struct OfferedTool {
-    pub inner: Arc<ManifestTool>,
-    pub show: bool,
-}
-
 #[async_trait]
-impl Tool for OfferedTool {
+impl Tool for ManifestTool {
     fn name(&self) -> &str {
-        &self.inner.llm_name
+        &self.llm_name
     }
 
     fn definition(&self) -> Value {
-        self.inner.definition()
+        ManifestTool::definition(self)
     }
 
     fn access(&self) -> Access {
-        self.inner.access_kind()
+        self.access_kind()
     }
 
     fn required(&self) -> serenity::all::Permissions {
-        self.inner.required_bits()
-    }
-
-    fn advertise(&self, _cx: &ToolContext) -> bool {
-        self.show
+        self.required_bits()
     }
 
     async fn call(&self, cx: &ToolContext, args: Value) -> ToolOutcome {
-        self.inner.call(cx, args).await
+        ManifestTool::call(self, cx, args).await
     }
 }
 
@@ -281,7 +271,7 @@ mod tests {
             channels: Arc::new(MapChannelView { rows: vec![] }),
         };
         assert!(!tool.visible(&cx).await);
-        let offered = OfferedTool {
+        let offered = crate::tools::OfferedTool {
             inner: Arc::new(tool),
             show: false,
         };
