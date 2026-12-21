@@ -260,7 +260,9 @@ pub struct ToolContext {
     /// Shared client. SearXNG uses this on purpose; integration HTTP does not.
     pub http: reqwest::Client,
     pub guild_id: Option<GuildId>,
+    /// Conversation channel or thread Husk is answering in.
     pub channel_id: ChannelId,
+    /// Channel whose permission overwrites apply. Public threads use the parent.
     pub perm_channel_id: ChannelId,
     pub invoker_id: UserId,
     pub invoker_perms: Permissions,

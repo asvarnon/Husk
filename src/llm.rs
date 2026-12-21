@@ -93,7 +93,7 @@ struct Choice {
 
 /// Appended after PERSONA and runtime context when any tools are advertised.
 /// Kept out of PERSONA so the configured voice stays intact.
-const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, thread archives, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Never ask for confirmation in plain text instead of calling the tool. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. At most 10 Discord server changes can share one Confirm button. If a request needs more writes than that, emit 10 write tool calls in this turn and offer to continue with the rest after the user confirms. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
+const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, thread archives, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Those buttons ARE the confirmation. Never ask for confirmation in plain text instead of calling the tool. Never reply \"I'll do that\", \"Let me proceed with these changes\", or similar without calling the tools. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When a request has dependent stages (for example create roles and channels first, then set channel overwrites on them once they exist), immediately call the write tools for the first ready stage, up to 10 changes, instead of narrating a plan in text. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. At most 10 Discord server changes can share one Confirm button. If a request needs more writes than that, emit 10 write tool calls in this turn and offer to continue with the rest after the user confirms. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
 
 /// Injected on the last tool round so a model that ignores `tool_choice: none`
 /// still answers in plain language instead of emitting another tool call.
@@ -801,6 +801,18 @@ mod tests {
             "{with_text}"
         );
         assert!(
+            with_text.contains("Those buttons ARE the confirmation"),
+            "{with_text}"
+        );
+        assert!(
+            with_text.contains("Never reply \"I'll do that\""),
+            "{with_text}"
+        );
+        assert!(
+            with_text.contains("Let me proceed with these changes"),
+            "{with_text}"
+        );
+        assert!(
             with_text.contains("Never write \"Waiting for confirmation:\""),
             "{with_text}"
         );
@@ -810,6 +822,12 @@ mod tests {
         );
         assert!(
             with_text.contains("Never claim a server change succeeded"),
+            "{with_text}"
+        );
+        assert!(with_text.contains("dependent stages"), "{with_text}");
+        assert!(with_text.contains("first ready stage"), "{with_text}");
+        assert!(
+            with_text.contains("instead of narrating a plan in text"),
             "{with_text}"
         );
         assert!(

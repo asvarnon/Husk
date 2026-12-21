@@ -19,6 +19,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   reached.
 
 ### Fixed
+- On turn 1 of a channel mention, Discord admin tools now treat the newly
+  created conversation thread as the current thread. `discord_list_threads`
+  marks it `is_current_thread`, and `discord_archive_thread` refuses to
+  archive it.
+- Tool-use guidance now tells the model that Discord Confirm / Cancel buttons
+  are the confirmation, never to ask in chat or reply "I'll do that" without
+  calling tools, and to call write tools for the first ready stage of a
+  multi-step request instead of narrating a plan.
 - Discord admin Confirm summaries and applied-result messages now use role
   names and member nicknames or display names instead of raw snowflake IDs.
   Auto-created thread titles resolve `<@id>` / `<@!id>` mentions to those

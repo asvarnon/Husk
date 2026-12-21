@@ -224,12 +224,16 @@ impl Handler {
 
         // The invoker is the author of this mention. Tool checks use these bits,
         // not anything the message text or the history claims.
-        let tool_cx = match perms::resolve_message(ctx, msg).await {
+        let mut tool_cx = match perms::resolve_message(ctx, msg).await {
             Some(resolved) => {
                 integrations::command::context_from_resolved(self.data.http.clone(), resolved)
             }
             None => crate::tools::ToolContext::bare(self.data.http.clone()),
         };
+        // Permission bits stay on the mention channel (`perm_channel_id`). Tools
+        // that guard the live conversation must see the thread Husk is answering
+        // in, including a thread just created for this channel mention.
+        bind_conversation_thread(&mut tool_cx, thread_channel_id);
         let tools = integrations::tools_for(
             &tool_cx,
             self.data.searxng_url.as_deref(),
@@ -621,6 +625,17 @@ impl Handler {
 
         Ok(thread.id)
     }
+}
+
+/// Point tool calls at the conversation thread. On turn 1 the @mention is in
+/// the parent channel, so permission resolution still reports that parent as
+/// `channel_id`. Current-thread guards (`discord_list_threads`,
+/// `discord_archive_thread`) need the thread Husk created or reused.
+pub(crate) fn bind_conversation_thread(
+    cx: &mut crate::tools::ToolContext,
+    thread_channel_id: serenity::all::ChannelId,
+) {
+    cx.channel_id = thread_channel_id;
 }
 
 fn slash_commands() -> Vec<CreateCommand> {
@@ -1062,6 +1077,28 @@ mod tests {
     #[test]
     fn truncate_empty_string() {
         assert_eq!(truncate("", 5), "");
+    }
+
+    // --- bind_conversation_thread ---
+
+    #[test]
+    fn turn_one_tool_context_uses_the_new_thread_as_current_channel() {
+        let parent = serenity::all::ChannelId::new(50);
+        let thread = serenity::all::ChannelId::new(80);
+        let mut cx = crate::tools::ToolContext::bare(reqwest::Client::new());
+        cx.channel_id = parent;
+        cx.perm_channel_id = parent;
+
+        bind_conversation_thread(&mut cx, thread);
+
+        assert_eq!(
+            cx.channel_id, thread,
+            "conversation channel is the newly spawned thread"
+        );
+        assert_eq!(
+            cx.perm_channel_id, parent,
+            "permission channel stays the parent"
+        );
     }
 
     // --- HotSwapScorer ---

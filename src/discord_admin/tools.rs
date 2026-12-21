@@ -2211,6 +2211,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newly_spawned_thread_is_current_on_turn_one() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        // Turn 1: the mention landed in parent channel 50, then Husk created
+        // thread 80 and ran tools inside it. Permission resolution still
+        // reports the parent until the handler binds the conversation thread.
+        let mut turn_one = cx();
+        assert_eq!(
+            turn_one.channel_id.get(),
+            50,
+            "mention started in the parent channel"
+        );
+        crate::handler::bind_conversation_thread(&mut turn_one, ChannelId::new(80));
+        assert_eq!(
+            turn_one.perm_channel_id.get(),
+            50,
+            "permission channel stays the parent"
+        );
+
+        let list = tool(AdminToolKind::ListThreads, gateway.clone(), store.clone());
+        let listed = result_text(list.call(&turn_one, json!({})).await);
+        let body = listed
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or(listed.as_str());
+        let payload: Value = serde_json::from_str(body).expect("list_threads json");
+        let threads = payload["threads"]
+            .as_array()
+            .expect("threads array is present");
+        let current = threads
+            .iter()
+            .find(|row| row["id"] == "80")
+            .expect("newly spawned thread is listed");
+        assert_eq!(
+            current["is_current_thread"], true,
+            "newly spawned thread is marked current"
+        );
+        let other = threads
+            .iter()
+            .find(|row| row["id"] == "81")
+            .expect("sibling thread is listed");
+        assert_eq!(
+            other["is_current_thread"], false,
+            "sibling thread is not current"
+        );
+
+        let archive = tool(AdminToolKind::ArchiveThread, gateway, store);
+        let refused = result_text(archive.call(&turn_one, json!({"thread": "80"})).await);
+        assert!(
+            refused.contains("current thread"),
+            "newly spawned conversation thread cannot be archived"
+        );
+        let pending = pending_of(archive.call(&turn_one, json!({"thread": "81"})).await);
+        assert_eq!(
+            pending.channel_id, 80,
+            "confirm recheck uses the conversation thread"
+        );
+    }
+
+    #[tokio::test]
     async fn archive_thread_refuses_the_current_thread() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
