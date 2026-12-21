@@ -1204,7 +1204,6 @@ async fn execute_one(
     tracing::info!(
         guild_id = pending.guild_id,
         invoker_id = pending.invoker_id,
-        action = pending.summary.as_str(),
         "applied Discord admin change"
     );
     Ok(result)
@@ -1793,10 +1792,10 @@ mod tests {
             &[],
             &members,
         );
-        assert!(role_summary.contains("Lab Tester"), "{role_summary}");
-        assert!(role_summary.contains("ChivalrousPoptart"), "{role_summary}");
-        assert!(!role_summary.contains("member 8"), "{role_summary}");
-        assert!(!role_summary.contains("role 15"), "{role_summary}");
+        assert!(role_summary.contains("Lab Tester"));
+        assert!(role_summary.contains("ChivalrousPoptart"));
+        assert!(!role_summary.contains("member 8"));
+        assert!(!role_summary.contains("role 15"));
 
         let overwrite = format_summary(
             &AdminAction::SetChannelOverwrite {
@@ -1811,8 +1810,8 @@ mod tests {
             &[],
             &members,
         );
-        assert!(overwrite.contains("ChivalrousPoptart"), "{overwrite}");
-        assert!(!overwrite.contains("member 8"), "{overwrite}");
-        assert!(!overwrite.contains("<@"), "{overwrite}");
+        assert!(overwrite.contains("ChivalrousPoptart"));
+        assert!(!overwrite.contains("member 8"));
+        assert!(!overwrite.contains("<@"));
     }
 }

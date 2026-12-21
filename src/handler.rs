@@ -1019,12 +1019,12 @@ mod tests {
             title,
             "In bot-experiments, allow Ausvarn to manage messages, and create a 1-hour invite"
         );
-        assert!(!title.contains("<@"), "{title}");
-        assert!(!title.contains("92545432059658240"), "{title}");
+        assert!(!title.contains("<@"));
+        assert!(!title.contains("92545432059658240"));
 
         let nick = resolve_user_mentions("allow <@!7> to speak", &names);
         assert_eq!(nick, "allow Countess to speak");
-        assert!(!nick.contains("<@!"), "{nick}");
+        assert!(!nick.contains("<@!"));
     }
 
     #[test]

@@ -2378,12 +2378,8 @@ mod tests {
             )
             .await,
         );
-        assert!(
-            pending.summary.contains("Amazing Grace"),
-            "{}",
-            pending.summary
-        );
-        assert!(!pending.summary.contains("member 8"), "{}", pending.summary);
+        assert!(pending.summary.contains("Amazing Grace"));
+        assert!(!pending.summary.contains("member 8"));
         confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         let channel = gateway
             .snapshot_channels()
@@ -2428,18 +2424,14 @@ mod tests {
                 )
                 .await,
         );
-        assert!(pending.summary.contains("Temp"), "{}", pending.summary);
-        assert!(
-            pending.summary.contains("Amazing Grace"),
-            "{}",
-            pending.summary
-        );
-        assert!(!pending.summary.contains("member 8"), "{}", pending.summary);
+        assert!(pending.summary.contains("Temp"));
+        assert!(pending.summary.contains("Amazing Grace"));
+        assert!(!pending.summary.contains("member 8"));
         let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
-        assert!(applied.contains("Temp"), "{applied}");
-        assert!(applied.contains("Amazing Grace"), "{applied}");
-        assert!(!applied.contains("role 15"), "{applied}");
-        assert!(!applied.contains("member 8"), "{applied}");
+        assert!(applied.contains("Temp"));
+        assert!(applied.contains("Amazing Grace"));
+        assert!(!applied.contains("role 15"));
+        assert!(!applied.contains("member 8"));
         let grace = gateway
             .snapshot_members()
             .into_iter()
@@ -2462,15 +2454,11 @@ mod tests {
                 )
                 .await,
         );
-        assert!(pending.summary.contains("Kick"), "{}", pending.summary);
-        assert!(
-            pending.summary.contains("Amazing Grace"),
-            "{}",
-            pending.summary
-        );
+        assert!(pending.summary.contains("Kick"));
+        assert!(pending.summary.contains("Amazing Grace"));
         let kicked = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
-        assert!(kicked.contains("Amazing Grace"), "{kicked}");
-        assert!(!kicked.contains("member 8"), "{kicked}");
+        assert!(kicked.contains("Amazing Grace"));
+        assert!(!kicked.contains("member 8"));
         assert!(gateway
             .snapshot_members()
             .iter()
@@ -2622,17 +2610,9 @@ mod tests {
             )
             .await,
         );
-        assert!(pending.summary.contains("owner"), "{}", pending.summary);
-        assert!(
-            pending.summary.contains("MANAGE_MESSAGES"),
-            "{}",
-            pending.summary
-        );
-        assert!(
-            !pending.summary.contains("member 99"),
-            "{}",
-            pending.summary
-        );
+        assert!(pending.summary.contains("owner"));
+        assert!(pending.summary.contains("MANAGE_MESSAGES"));
+        assert!(!pending.summary.contains("member 99"));
         confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         let channel = gateway
             .snapshot_channels()
@@ -2656,7 +2636,7 @@ mod tests {
             )
             .await,
         );
-        assert!(pending.summary.contains("chief"), "{}", pending.summary);
+        assert!(pending.summary.contains("chief"));
         confirm(gateway.as_ref(), store.as_ref(), &pending).await;
     }
 
@@ -2678,8 +2658,8 @@ mod tests {
                 )
                 .await,
         );
-        assert!(pending.summary.contains("general"), "{}", pending.summary);
-        assert!(pending.summary.contains("3600"), "{}", pending.summary);
+        assert!(pending.summary.contains("general"));
+        assert!(pending.summary.contains("3600"));
         confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         let created = gateway
             .snapshot_invites()

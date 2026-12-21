@@ -1013,14 +1013,11 @@ mod tests {
              </function>\n\
              </tool_call>";
         let clean = sanitize_assistant_reply(leaked);
-        assert!(
-            clean.contains("The error indicates a permission issue."),
-            "{clean}"
-        );
-        assert!(!clean.contains("<tool_call>"), "{clean}");
-        assert!(!clean.contains("<function="), "{clean}");
-        assert!(!clean.contains("discord_member_role"), "{clean}");
-        assert!(!clean.contains("<parameter="), "{clean}");
+        assert!(clean.contains("The error indicates a permission issue."));
+        assert!(!clean.contains("<tool_call>"));
+        assert!(!clean.contains("<function="));
+        assert!(!clean.contains("discord_member_role"));
+        assert!(!clean.contains("<parameter="));
     }
 
     #[test]
@@ -1062,10 +1059,10 @@ mod tests {
         let out = chat_once(&tools, responses).await;
         match out {
             ChatOutput::Reply(text) => {
-                assert!(text.contains("The overwrite was refused."), "{text}");
-                assert!(!text.contains("<tool_call>"), "{text}");
-                assert!(!text.contains("<function="), "{text}");
-                assert!(!text.contains("discord_member_role"), "{text}");
+                assert!(text.contains("The overwrite was refused."));
+                assert!(!text.contains("<tool_call>"));
+                assert!(!text.contains("<function="));
+                assert!(!text.contains("discord_member_role"));
             }
             ChatOutput::Confirm(_) => panic!("force_answer asked for confirm"),
         }
