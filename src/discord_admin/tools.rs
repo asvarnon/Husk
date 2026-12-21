@@ -5,7 +5,7 @@ use super::actions::{
     bind_edit_parent, bind_overwrite_target, bind_parent, load_guild, names_to_bits,
     parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, CreateKind,
 };
-use super::policy::{permission_names, PolicyError};
+use super::policy::{channel_permission_names, permission_names, PolicyError};
 use crate::integrations::label_untrusted;
 use crate::perms::{effective_permissions, satisfies};
 use crate::tools::{Access, Tool, ToolContext, ToolOutcome};
@@ -483,20 +483,26 @@ fn definition(kind: AdminToolKind) -> Value {
             }),
             json!(["role"]),
         ),
-        AdminToolKind::SetChannelOverwrite => (
-            write_description(
-                "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions.",
-            ),
-            json!({
-                "channel": {"type": "string"},
-                "target_type": {"type": "string", "enum": ["role", "member"]},
-                "target": {"type": "string", "description": "Role or member id, or unique name"},
-                "allow": {"type": "array", "items": {"type": "string"}},
-                "deny": {"type": "array", "items": {"type": "string"}},
-                "clear": {"type": "array", "items": {"type": "string"}}
-            }),
-            json!(["channel", "target_type", "target"]),
-        ),
+        AdminToolKind::SetChannelOverwrite => {
+            let permission_list = json!({
+                "type": "array",
+                "items": {"type": "string", "enum": channel_permission_names()}
+            });
+            (
+                write_description(
+                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions.",
+                ),
+                json!({
+                    "channel": {"type": "string"},
+                    "target_type": {"type": "string", "enum": ["role", "member"]},
+                    "target": {"type": "string", "description": "Role or member id, or unique name"},
+                    "allow": permission_list.clone(),
+                    "deny": permission_list.clone(),
+                    "clear": permission_list
+                }),
+                json!(["channel", "target_type", "target"]),
+            )
+        }
     };
     json!({
         "type": "function",
@@ -669,6 +675,46 @@ mod tests {
         DiscordAdminTool {
             kind,
             deps: AdminDeps { gateway, store },
+        }
+    }
+
+    #[test]
+    fn set_channel_overwrite_schema_enums_match_canonical_permission_names() {
+        let schema = definition(AdminToolKind::SetChannelOverwrite);
+        let properties = &schema["function"]["parameters"]["properties"];
+        let canonical: Vec<String> = channel_permission_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            !canonical.is_empty(),
+            "canonical channel permission names must be non-empty"
+        );
+        for field in ["allow", "deny", "clear"] {
+            let items = &properties[field];
+            assert_eq!(items["type"], "array", "{field}");
+            assert_eq!(items["items"]["type"], "string", "{field}");
+            let enum_values: Vec<String> = items["items"]["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{field} items must carry an enum"))
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{field} enum values must be strings"))
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(enum_values, canonical, "{field}");
+            assert!(!enum_values.is_empty(), "{field} enum must be non-empty");
+            for name in &enum_values {
+                names_to_bits(Some(&json!([name]))).unwrap_or_else(|err| {
+                    panic!(
+                        "{field} enum name {name} failed names_to_bits: {}",
+                        err.into_tool_text()
+                    )
+                });
+            }
         }
     }
 
