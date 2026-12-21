@@ -119,7 +119,7 @@ access = "write_self"
 requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
 confirm = true
 preflight = "get_event"
-description = "Sign the person who asked up for a Raid-Helper event, as themselves. className must be one of that event's classes. Omit specName when the template has no specs."
+description = "Sign the person who asked up for a Raid-Helper event, as themselves. Call this tool immediately when the user asks to sign up. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first. className must be one of that event's classes. Omit specName when the template has no specs."
 response_max_bytes = 65536
 
 [ops.add_signup.params.event_id]

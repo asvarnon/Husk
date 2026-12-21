@@ -106,7 +106,7 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `HUSK_SECRETS_KEY` | Optional. 32-byte base64 or hex key for integration secrets. Required before `/integrate` can save a key. |
 | `HUSK_STATE_PATH` | Optional. JSON file for per-guild integration settings. Defaults beside `CONTEXT_FORGE_DB`. |
 | `HUSK_WEBHOOK_ADDR` | Optional. `host:port` for inbound webhooks. Unset disables the listener. |
-| `DEV_GUILD_ID` | Optional. Register slash commands to this guild only, so they appear in seconds. Unset registers globally (~1 hour). See [Testing slash commands locally](#testing-slash-commands-locally). |
+| `DEV_GUILD_ID` | Optional. Register slash commands to this guild only, so they appear in seconds. Unset registers globally (~1 hour). See [Local development & testing](#local-development--testing). |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
 | `CONTEXT_FORGE_PERSONA_LEXICON` | Optional. `true` enables Husk's persona/domain scorer from `LEXICON_CONFIG`. Defaults to `true`. |
 | `RUST_LOG` | Optional. Tracing filter. A good default is `husk::llm=debug,husk::search=debug,husk::fetch=debug,husk=info,context_forge=info,turso_core=warn`. |
@@ -198,7 +198,7 @@ Invite the bot with the permissions in [Discord setup](#discord-setup): **View C
 
 ### Testing slash commands locally
 
-Global slash commands take up to one hour to propagate across all Discord servers. During local development, set `DEV_GUILD_ID` in `.env` to your test server's ID and the bot will register commands to that guild only — changes appear in seconds.
+Global slash commands take up to one hour to propagate across all Discord servers. During local development, set `DEV_GUILD_ID` in `.env` to your test server's ID and the bot will register commands to that guild only — changes appear in seconds. The full local run loop is in [Local development & testing](#local-development--testing).
 
 ```env
 DEV_GUILD_ID=123456789012345678
@@ -216,6 +216,35 @@ cargo build --release
 ```
 
 The Docker image stays on Debian trixie in both stages. The ONNX Runtime build used by embeddings needs glibc 2.38; bookworm is too old and the binary fails to load.
+
+## Local development & testing
+
+Use a separate Discord application and a test server. Do not point a development bot at a production guild.
+
+1. Create the test application as in [Discord setup](#discord-setup), invite it to the test server, and set `DEV_GUILD_ID` to that server's ID. Slash commands then register in seconds instead of waiting up to an hour for global propagation. See [Testing slash commands locally](#testing-slash-commands-locally).
+2. If Redis is not already running locally, start a lightweight container:
+
+```bash
+docker run -d --name husk-dev-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+```
+
+Set `REDIS_URL=redis://127.0.0.1:6379`.
+
+3. Copy `.env.example` to `.env`. Fill in `DISCORD_TOKEN`, `DEV_GUILD_ID`, `LLM_BASE_URL`, `LLM_MODEL`, `REDIS_URL`, and `PERSONA`. `SEARXNG_URL` is optional. Point `CONTEXT_FORGE_DB`, `LEXICON_CONFIG`, and `HUSK_STATE_PATH` at local writable paths instead of `/data/...`, which is for Docker:
+
+```env
+CONTEXT_FORGE_DB=./data/husk.db
+LEXICON_CONFIG=./data/lexicon.toml
+HUSK_STATE_PATH=./data/husk-integrations.json
+```
+
+Create that directory first (`mkdir -p data`).
+
+4. Husk reads environment variables directly and does not auto-load `.env`. Start it with:
+
+```bash
+set -a; source .env; set +a; cargo run
+```
 
 ## Discord server tools
 
