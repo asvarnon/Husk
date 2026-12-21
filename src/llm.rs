@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 use crate::redis::StoredMessage;
+use crate::tools::{PendingAction, ToolContext, ToolOutcome, ToolSet};
+
+/// A finished turn. A write stops here and is not sent back into the model.
+pub enum ChatOutput {
+    Reply(String),
+    Confirm(PendingAction),
+}
 
 // Circuit breaker on the tool-calling cycle: each iteration is one model round-trip, looping
 // only when the model requests tools (it reads the results next round). A model that never
@@ -81,23 +88,6 @@ struct Choice {
     finish_reason: Option<String>,
 }
 
-fn web_search_tool_def() -> serde_json::Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": "Search the web for current information",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "The search query"}
-                },
-                "required": ["query"]
-            }
-        }
-    })
-}
-
 fn build_messages(
     history: &[StoredMessage],
     system_prompt: &str,
@@ -168,10 +158,11 @@ pub async fn run_chat(
     model: &str,
     history: &[StoredMessage],
     system_prompt: &str,
-    searxng_url: Option<&str>,
+    tools: &ToolSet,
+    tool_cx: &ToolContext,
     memory_block: Option<&str>,
     api_key: Option<&str>,
-) -> Result<String> {
+) -> Result<ChatOutput> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut messages = build_messages(history, system_prompt, memory_block);
     tracing::debug!(
@@ -182,23 +173,20 @@ pub async fn run_chat(
         "starting chat completion"
     );
 
-    // Only advertise web_search when SearXNG is configured, so the model never calls a tool
-    // that isn't available.
-    let tools: Vec<serde_json::Value> = match searxng_url {
-        Some(_) => vec![web_search_tool_def()],
-        None => vec![],
-    };
+    // Advertise only the tools this invoker may use. Dispatch still sees the full set,
+    // so a hidden tool is refused by `call` instead of aborting the reply.
+    let advertised = tools.definitions(tool_cx);
 
     for round in 0..MAX_TOOL_ROUNDS {
         // Last permitted round: forbid further tool calls so the model must produce a final
         // answer from the results it already has, instead of looping into the iteration cap.
-        // Only meaningful when tools are advertised; skip it when SearXNG is unconfigured so we
-        // never send `tool_choice` with an empty `tools` array (some servers reject that).
-        let force_answer = round + 1 == MAX_TOOL_ROUNDS && !tools.is_empty();
+        // Skip it when nothing is advertised so we never send `tool_choice` with an empty
+        // `tools` array (some servers reject that).
+        let force_answer = round + 1 == MAX_TOOL_ROUNDS && !advertised.is_empty();
         let req = ChatRequest {
             model,
             messages: messages.clone(),
-            tools: tools.clone(),
+            tools: advertised.clone(),
             tool_choice: if force_answer { Some("none") } else { None },
             stream: false,
         };
@@ -274,7 +262,7 @@ pub async fn run_chat(
                 response_chars = content.chars().count(),
                 "LLM produced final answer"
             );
-            return Ok(content);
+            return Ok(ChatOutput::Reply(content));
         }
 
         // Echo the assistant turn that requested the tools — pushed once; it carries every
@@ -297,9 +285,9 @@ pub async fn run_chat(
         }
         messages.push(assistant_msg);
 
-        // Answer EVERY call (a model may emit several in one turn), each linked back by its
-        // tool_call_id. Dispatch is a hardcoded match for now — `web_search` is the only tool;
-        // a general tool registry is tracked separately (see issue).
+        // Answer EVERY call. An unknown name or a tool failure becomes a tool-role
+        // error so the model can still produce a reply. Authorization inside a tool
+        // uses `tool_cx` (the invoker), never the text that asked for the call.
         tracing::debug!(
             round = round + 1,
             tool_calls = tool_calls.len(),
@@ -312,52 +300,177 @@ pub async fn run_chat(
                 tool_name = %call.function.name,
                 "dispatching tool call"
             );
-            if call.function.name != "web_search" {
-                return Err(anyhow!(
-                    "model requested unknown tool '{}'",
-                    call.function.name
-                ));
-            }
-
-            // Arguments arrive as a JSON string, so parse it before reading fields.
-            let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
-                .map_err(|e| anyhow!("web_search arguments were not valid JSON: {e}"))?;
-            let query = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("web_search tool call missing query argument"))?
-                .to_string();
-
-            // Defensive: web_search is only advertised when configured, but if a call
-            // arrives while it's None, feed back a tool result instead of erroring.
-            let results = match searxng_url {
-                Some(searxng_url) => {
-                    tracing::info!("web_search: query={:?} model={}", query, model);
-                    let started = Instant::now();
-                    let results = crate::search::web_search(client, searxng_url, &query).await?;
-                    tracing::debug!(
-                        elapsed_ms = started.elapsed().as_millis(),
-                        result_chars = results.chars().count(),
-                        "web_search completed"
-                    );
-                    results
-                }
-                None => {
-                    tracing::warn!("web_search called but SearXNG is not configured");
-                    "web search is not available".to_string()
+            let args = match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
+                Ok(value) => value,
+                Err(_) => {
+                    messages.push(tool_message(
+                        &call.id,
+                        &format!(
+                            "error: tool '{}' arguments were not valid JSON",
+                            call.function.name
+                        ),
+                    ));
+                    continue;
                 }
             };
-
-            messages.push(ChatMessage {
-                role: "tool".to_string(),
-                content: Some(results),
-                tool_calls: None,
-                tool_call_id: Some(call.id),
-                reasoning_content: None,
-            });
+            match tools.dispatch(tool_cx, &call.function.name, args).await {
+                ToolOutcome::Result(text) => {
+                    messages.push(tool_message(&call.id, &text));
+                }
+                ToolOutcome::NeedsConfirmation(action) => {
+                    return Ok(ChatOutput::Confirm(action));
+                }
+            }
         }
         // Falls through to the next loop iteration so the model can use the tool results.
     }
 
     Err(anyhow!("tool call loop exceeded maximum iterations"))
+}
+
+fn tool_message(id: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: "tool".to_string(),
+        content: Some(content.to_string()),
+        tool_calls: None,
+        tool_call_id: Some(id.to_string()),
+        reasoning_content: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct EchoTool {
+        hits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl crate::tools::Tool for EchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn definition(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "description": "echo",
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": true}
+                }
+            })
+        }
+        async fn call(&self, _cx: &ToolContext, args: serde_json::Value) -> ToolOutcome {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            ToolOutcome::Result(format!("echo:{args}"))
+        }
+    }
+
+    async fn serve(responses: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let _ = socket.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn tool_reply(name: &str, args: serde_json::Value) -> String {
+        serde_json::json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": serde_json::to_string(&args).unwrap()
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn fake_tool_is_dispatched_and_unknown_tool_still_finishes() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        let cx = ToolContext::bare(reqwest::Client::new());
+        let history = [StoredMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            name: None,
+        }];
+
+        let base = serve(vec![
+            tool_reply("echo", serde_json::json!({"n": 1})),
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"echoed"}}]}"#.into(),
+        ])
+        .await;
+        let out = run_chat(
+            &reqwest::Client::new(),
+            &base,
+            "m",
+            &history,
+            "persona",
+            &tools,
+            &cx,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        match out {
+            ChatOutput::Reply(text) => assert_eq!(text, "echoed"),
+            ChatOutput::Confirm(_) => panic!("echo asked for confirm"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let base = serve(vec![
+            tool_reply("no_such_tool", serde_json::json!({})),
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"recovered"}}]}"#.into(),
+        ])
+        .await;
+        let out = run_chat(
+            &reqwest::Client::new(),
+            &base,
+            "m",
+            &history,
+            "persona",
+            &tools,
+            &cx,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        match out {
+            ChatOutput::Reply(text) => assert_eq!(text, "recovered"),
+            ChatOutput::Confirm(_) => panic!("unknown tool asked for confirm"),
+        }
+    }
 }

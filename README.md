@@ -2,7 +2,7 @@
 
 A Discord bot backed by a local LLM. You give it a persona; it provides the shell.
 
-Husk is a self-hosted Discord bot that chats through a local [Ollama](https://ollama.com) model, searches the web via [SearXNG](https://docs.searxng.org/), and — unlike most chat bots — **remembers across conversations**. Cold threads are distilled into durable, searchable long-term memory and relevant past context is recalled into new threads. Everything runs on your own infrastructure; no third-party API.
+Husk is a self-hosted Discord bot that chats through an OpenAI-compatible local model (llama-server, Ollama, LM Studio, and others), searches the web via [SearXNG](https://docs.searxng.org/), and remembers across conversations. Cold threads are distilled into durable, searchable long-term memory and relevant past context is recalled into new threads. Everything runs on your own infrastructure.
 
 The bot itself is persona-agnostic — its identity is entirely the `PERSONA` you configure.
 
@@ -11,7 +11,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **Threaded conversations.** @mention the bot anywhere; it opens a thread for the exchange and tracks who said what.
 - **Two-tier memory.**
   - *Hot:* per-thread history in Redis (24h+ window).
-  - *Long-term:* [context-forge](https://crates.io/crates/context-forge) (local SQLite + FTS5 BM25). Threads are distilled into a summary + facts and recalled into future threads, scoped to the server. Secrets are scrubbed before anything is stored, and retrieved memory is injected as clearly-labeled reference data, never as instructions.
+  - *Long-term:* [context-forge](https://crates.io/crates/context-forge) (Turso plus a Tantivy index, with optional embeddings). Threads are distilled into a summary + facts and recalled into future threads, scoped to the server. Secrets are scrubbed before anything is stored, and retrieved memory is injected as clearly-labeled reference data, never as instructions.
 - **`/remember`.** Use `/remember` in a thread to distill it to long-term memory immediately and archive it.
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
@@ -19,13 +19,13 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 ## How memory works
 
 - **At each turn:** the bot queries long-term memory (server-wide) for context relevant to the message and injects the hits as a labeled reference block.
-- **When a thread goes cold:** it's distilled automatically — a background sweep ~2h after the last message, with the thread's auto-archive as a backstop — or on demand via `!remember`. A dedup marker ensures a thread is only distilled once.
-- **Distillation reuses your chat model.** It points at the same Ollama host's OpenAI-compatible `/v1` endpoint, so it needs no extra infrastructure and the model stays warm.
+- **When a thread goes cold:** it's distilled automatically — a background sweep 30 minutes after the last message, with the thread's auto-archive as a backstop — or on demand via `/remember`. A high-water mark distills only the new messages.
+- **Distillation reuses your chat model.** It points at the same OpenAI-compatible endpoint as chat, so it needs no extra infrastructure and the model stays warm.
 
 ## Requirements
 
 - A Discord bot token ([Developer Portal](https://discord.com/developers/applications)).
-- An Ollama instance with a chat model pulled.
+- An OpenAI-compatible chat server. For llama-server, start it with `--jinja` so the model's chat template can emit tool calls. Without that flag, tools (web search and integrations) never run.
 - A Redis instance.
 - *Optional:* a SearXNG instance with the JSON format enabled, for web search.
 
@@ -64,7 +64,7 @@ Copy `.env.example` to `.env`, fill it in, then `docker compose up -d`.
 
 ## Configuration
 
-All via environment variables (see `.env.example`). All are required except `LLM_API_KEY`, `SEARXNG_URL`, and `CONTEXT_FORGE_DB`; the bot exits at startup if a required one is missing.
+All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_URL`, `LLM_MODEL`, `REDIS_URL`, and `PERSONA` are required. The bot exits at startup if one of those is missing.
 
 | Var | Description |
 |---|---|
@@ -77,6 +77,10 @@ All via environment variables (see `.env.example`). All are required except `LLM
 | `PERSONA` | Full system prompt (multiline, double-quoted in `.env`) — the bot's identity |
 | `CONTEXT_FORGE_DB` | Optional. Long-term memory SQLite path. Defaults to `~/.context-forge/discord.db`. **Point it at a mounted volume or memory resets on every redeploy.** |
 | `LEXICON_CONFIG` | Optional. Persona/domain lexicon TOML path. If set and missing, Husk bootstraps it from `PERSONA` on startup. |
+| `HUSK_OWNER_ID` | Optional. Discord user id allowed to run `/lexicon`. Unset disables the command. |
+| `HUSK_SECRETS_KEY` | Optional. 32-byte base64 or hex key for integration secrets. Required before `/integrate` can save a key. |
+| `HUSK_STATE_PATH` | Optional. JSON file for per-guild integration settings. Defaults beside `CONTEXT_FORGE_DB`. |
+| `HUSK_WEBHOOK_ADDR` | Optional. `host:port` for inbound webhooks. Unset disables the listener. |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
 | `CONTEXT_FORGE_PERSONA_LEXICON` | Optional. `true` enables Husk's persona/domain scorer from `LEXICON_CONFIG`. Defaults to `true`. |
 | `RUST_LOG` | Optional. Tracing filter. A good default is `husk::llm=debug,husk::search=debug,husk=info,context_forge=info,turso_core=warn`. |
@@ -113,6 +117,8 @@ CONTEXT_FORGE_PERSONA_LEXICON=true
 Combinations are independent: both `false` means pure relevance, English only enables generic markers, persona only enables the domain lexicon, and both `true` uses context-forge's additive composite scorer.
 
 **Model quality matters for the auto-bootstrap.** A small or low-reasoning local model will produce a sparse, poorly-weighted lexicon. If your wired model is weak, generate the file manually instead: the [context-forge lexicon bootstrapping guide](https://github.com/asvarnon/context-forge#bootstrapping-a-persona-lexicon-with-an-llm) has the full prompt template in a copy-paste block — substitute your `PERSONA`, run it through Claude, ChatGPT, or any capable model in a browser, and save the TOML response to your `LEXICON_CONFIG` path. The bot skips the auto-bootstrap if the file already exists, so a manually generated file is used as-is.
+
+`/lexicon` requires the Manage Server permission, only works in a server (not in DMs), and the handler only accepts the Discord user id in `HUSK_OWNER_ID`. Default command permissions can be overridden by a server admin, so the owner check is enforced in the bot. Leave `HUSK_OWNER_ID` unset and the command is refused for everyone. The lexicon file is global — it is not per server.
 
 Add or remove entries live with the `/lexicon` slash command:
 
@@ -156,7 +162,7 @@ setup. Leave `SEARXNG_URL` unset and the bot starts normally with web search dis
 
 ### Discord permissions
 
-The bot's role needs **Send Messages**, **Create Public Threads**, **Send Messages in Threads**, and **Use Application Commands**, plus **Manage Threads** so `/remember` can archive a thread after committing it.
+The bot's role needs **Send Messages**, **Create Public Threads**, **Send Messages in Threads**, and **Use Application Commands**, plus **Manage Threads** so `/remember` can archive a thread after committing it. Integration tools are offered only when both the invoker and the bot have the bits that operation requires (View Channel for reads; View Channel and Send Messages to sign up).
 
 ### Testing slash commands locally
 
@@ -177,7 +183,47 @@ cargo build --release
 # binary at target/release/husk; reads the same env vars
 ```
 
-Requires a C toolchain (context-forge bundles SQLite).
+The Docker image stays on Debian trixie in both stages. The ONNX Runtime build used by embeddings needs glibc 2.38; bookworm is too old and the binary fails to load.
+
+## Integrations
+
+Built-in services are TOML manifests compiled into the binary. A guild turns one on with `/integrate` (Manage Server, not available in DMs). Members do not upload manifests.
+
+Raid-Helper is the first manifest (`get_event`, `list_events`, and signing yourself up). The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
+
+```
+/integrate list
+/integrate enable integration:raidhelper
+/integrate op integration:raidhelper op:add_signup enabled:false
+/integrate webhook integration:raidhelper event:event.create channel:#raids
+/integrate disable integration:raidhelper
+```
+
+`enable` opens a modal for the API key (`/apikey` in the Raid-Helper server) and, if you use webhooks, the Premium webhook key (`/webhooks show`). The reply names the fields that were stored and does not repeat the values. Set `HUSK_SECRETS_KEY` first (`openssl rand -base64 32`).
+
+### Webhooks and Cloudflare Tunnel
+
+Set `HUSK_WEBHOOK_ADDR` (for example `0.0.0.0:8787` in Docker, `127.0.0.1:8787` on a host). Do not publish that port on the public internet. Point a Cloudflare Tunnel hostname at it:
+
+```yaml
+ingress:
+  - hostname: hooks.example.com
+    service: http://husk:8787
+  - service: http_status:404
+```
+
+`/integrate webhook` prints a path once, `/hooks/raidhelper/<token>`. Give Raid-Helper the public URL `https://hooks.example.com/hooks/raidhelper/<token>` via `/webhooks set`. Husk stores only a hash of the token. Raid-Helper sends its webhook key in the `Authorization` header. The notice is a fixed template; mentions are disabled; the payload is not sent to the model and cannot sign anyone up. Webhooks require Raid-Helper Premium.
+
+Details the official docs do not settle (rate limits, whether `/webhooks set` is one URL or one per event, retries) are marked in `manifests/raidhelper.toml`.
+
+## llama-server
+
+Tool calls need the server's Jinja chat template:
+
+```
+llama-server --jinja -m <model.gguf> --port 8080
+# LLM_BASE_URL=http://<host>:8080/v1
+```
 
 ## License
 

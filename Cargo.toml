@@ -2,7 +2,7 @@
 name = "husk"
 version = "0.1.0"
 edition = "2021"
-description = "A Discord bot backed by a local LLM (Ollama) with long-term memory, web search, and a configurable persona."
+description = "A Discord bot backed by an OpenAI-compatible local LLM, with long-term memory, web search, and manifest-driven integrations."
 license = "Apache-2.0"
 repository = "https://github.com/asvarnon/husk"
 readme = "README.md"
@@ -29,3 +29,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 context-forge = { version = "0.9.0", features = ["distill-http", "semantic"] }
+toml = "0.8"
+regex = "1"
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+hex = "0.4"
+axum = "0.7"
+zeroize = "1"

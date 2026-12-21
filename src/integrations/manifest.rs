@@ -1,0 +1,275 @@
+//! Manifest shapes. Data only: no expressions, no computed values, no scripts.
+//! Unknown fields are rejected by serde. Semantic checks live in `validate`.
+
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub id: String,
+    pub display_name: String,
+    pub base_url: String,
+    #[serde(default = "default_response_max")]
+    pub response_max_bytes: usize,
+    pub auth: Auth,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretDecl>,
+    #[serde(default)]
+    pub config: BTreeMap<String, ConfigDecl>,
+    pub ops: BTreeMap<String, Op>,
+    #[serde(default)]
+    pub inbound: Option<Inbound>,
+}
+
+fn default_response_max() -> usize {
+    65_536
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Auth {
+    pub kind: AuthKind,
+    #[serde(default)]
+    pub header: Option<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    Header,
+    Bearer,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDecl {
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigDecl {
+    #[serde(default)]
+    pub default_from: Option<DefaultFrom>,
+    /// Admin-facing note. The executor reads `default_from`, not this text.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultFrom {
+    GuildId,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Op {
+    pub method: Method,
+    pub path: String,
+    /// `false` skips the manifest auth (public endpoints). Omitted means use it.
+    #[serde(default)]
+    pub auth: Option<bool>,
+    pub access: Access,
+    /// Omitted applies the fail-closed default for `access`.
+    #[serde(default)]
+    pub requires: Option<Vec<String>>,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub preflight: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, Param>,
+    #[serde(default)]
+    pub guards: Vec<Guard>,
+    pub response: ResponseSpec,
+    #[serde(default)]
+    pub response_max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Read,
+    WriteSelf,
+    WriteOthers,
+    Admin,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Param {
+    #[serde(rename = "in")]
+    pub location: ParamIn,
+    #[serde(rename = "type")]
+    pub ty: ParamType,
+    pub source: SourceKind,
+    /// Config key when `source = "config"`.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Literal when `source = "const"`.
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub max_length: Option<usize>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Model params default to required. `required = false` makes one optional.
+    #[serde(default)]
+    pub required: Option<bool>,
+    #[serde(default, rename = "enum")]
+    pub enum_values: Option<Vec<String>>,
+}
+
+impl Param {
+    pub fn is_model(&self) -> bool {
+        self.source == SourceKind::Model
+    }
+
+    pub fn model_required(&self) -> bool {
+        self.is_model() && self.required.unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamIn {
+    Path,
+    Query,
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamType {
+    String,
+    Integer,
+    Boolean,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Model,
+    Invoker,
+    Guild,
+    Config,
+    Const,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Guard {
+    ResponseFieldEquals {
+        pointer: String,
+        equals: ValueRef,
+    },
+    InvokerCanView {
+        pointer: String,
+    },
+    ArrayItemFieldEquals {
+        array_pointer: String,
+        match_pointer: String,
+        match_param: String,
+        field_pointer: String,
+        equals: ValueRef,
+    },
+}
+
+/// What a guard compares a response field to. Exactly one arm is set.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueRef {
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub guild: bool,
+    #[serde(default)]
+    pub invoker: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseSpec {
+    pub include: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Inbound {
+    pub auth: InboundAuth,
+    pub header: String,
+    pub secret: String,
+    /// Optional prefix stripped before an HMAC compare, such as `sha256=`.
+    #[serde(default)]
+    pub signature_prefix: Option<String>,
+    pub max_body_bytes: usize,
+    /// JSON pointer of the event name. Empty means the route token selects it.
+    #[serde(default)]
+    pub event_pointer: String,
+    #[serde(default)]
+    pub timestamp_header: Option<String>,
+    #[serde(default)]
+    pub delivery_id_header: Option<String>,
+    pub events: BTreeMap<String, InboundEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundAuth {
+    HmacSha256,
+    SharedHeader,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundEvent {
+    pub post: PostKind,
+    pub template: String,
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub guild_check: Option<GuildCheck>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostKind {
+    Template,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuildCheck {
+    pub pointer: String,
+    pub equals: ValueRef,
+}
+
+impl Manifest {
+    pub fn tool_name(&self, op: &str) -> String {
+        format!("{}__{op}", self.id)
+    }
+
+    pub fn op(&self, name: &str) -> Option<&Op> {
+        self.ops.get(name)
+    }
+}

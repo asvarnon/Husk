@@ -68,9 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure audit ignores
-        # cargo-audit reads from $CARGO_HOME/audit.toml. The four rustls-webpki
-        # advisories require rustls 0.24 which serenity/reqwest don't yet support.
-        # paste is unmaintained but functional; transitive via fastembed→tokenizers.
+        # cargo-audit reads from $CARGO_HOME/audit.toml. rustls 0.22 (via
+        # serenity → tokio-tungstenite) and its webpki 0.102 cannot take the
+        # patched 0.23/0.103 line. paste is unmaintained but functional;
+        # transitive via fastembed→tokenizers.
         run: |
           mkdir -p ~/.cargo
           cat > ~/.cargo/audit.toml << 'EOF'
@@ -80,6 +81,9 @@ jobs:
             "RUSTSEC-2026-0098",
             "RUSTSEC-2026-0099",
             "RUSTSEC-2026-0104",
+            "RUSTSEC-2026-0382",
+            "RUSTSEC-2026-0346",
+            "RUSTSEC-2026-0349",
             "RUSTSEC-2024-0436",
           ]
           EOF
