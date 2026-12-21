@@ -6,6 +6,18 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ## [Unreleased]
 
+### Changed
+- Thread cleanup now archives with `discord_archive_thread` instead of
+  deleting. Permanent thread deletion stays a manual Discord action.
+  `discord_list_threads` lists active public threads by default and fetches
+  archived threads only when `include_archived` is true. `parent_channel`
+  accepts a channel or category name or id. Archiving a thread uses the same
+  Discord archive event as `/remember` and idle auto-archive, so Husk
+  distills any new messages into long-term memory. Admin tools reuse one
+  guild, channel, and thread snapshot across writes in the same turn, and a
+  round stops dispatching Discord writes once the Confirm batch cap is
+  reached.
+
 ### Fixed
 - Discord admin Confirm summaries and applied-result messages now use role
   names and member nicknames or display names instead of raw snowflake IDs.
@@ -58,15 +70,15 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   when that toggle is off.
 - Discord server-management writes from one assistant turn can share a single
   Confirm click. Related changes, such as two channel overwrites or several
-  thread deletes, are listed together and applied in order after Confirm. A
+  thread archives, are listed together and applied in order after Confirm. A
   mid-batch failure stops the rest and reports which steps already ran.
 - Native Discord server-management tools, opted in per guild with `/server-tools`
   (`enable`, `disable`, `status`). Reads list channels, categories, roles,
   overwrites, and public threads. Writes create or edit categories, channels,
-  and roles, patch one channel overwrite, and delete threads, channels,
+  and roles, patch one channel overwrite, archive threads, and delete channels,
   categories, and roles after the invoker clicks Confirm. Confirm re-validates
   guild-level and channel-level permissions, role hierarchy, and the live
-  overwrite. Deletes refuse the current thread, the current or parent channel,
+  overwrite. Writes refuse the current thread, the current or parent channel,
   `@everyone`, managed roles, and roles the invoker or bot cannot manage.
   Manage Channels, Manage Roles, and Manage Threads are optional bot
   permissions, needed only when a server enables these tools.

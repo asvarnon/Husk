@@ -142,7 +142,7 @@ pub enum AdminAction {
         deny: u64,
         clear: u64,
     },
-    DeleteThread {
+    ArchiveThread {
         thread_id: u64,
     },
     DeleteChannel {
@@ -396,7 +396,7 @@ pub fn format_summary(
                 join_or_none(&clear_n)
             )
         }
-        AdminAction::DeleteThread { thread_id } => {
+        AdminAction::ArchiveThread { thread_id } => {
             let thread = threads.iter().find(|thread| thread.id == *thread_id);
             let name = thread
                 .map(|thread| thread.name.as_str())
@@ -407,7 +407,7 @@ pub fn format_summary(
                 .map(|channel| channel.name.as_str())
                 .unwrap_or("unknown");
             format!(
-                "Delete thread `{name}` (`{thread_id}`) in `{parent}`. This deletion is permanent."
+                "Archive thread `{name}` (`{thread_id}`) in `{parent}`. The thread stays in Discord's archived threads."
             )
         }
         AdminAction::DeleteChannel { channel_id } => {
@@ -651,14 +651,7 @@ pub async fn propose(
 ) -> Result<AdminPending, PolicyError> {
     let loaded = load_guild(gateway, guild_id, invoker_id, bot_id).await?;
     revalidate(gateway, &loaded, &action, scope).await?;
-    let mut threads = load_threads_for(gateway, guild_id, &action).await?;
-    if let AdminAction::DeleteThread { thread_id } = &action {
-        if !threads.iter().any(|thread| thread.id == *thread_id) {
-            if let Ok(thread) = gateway.thread(guild_id, *thread_id).await {
-                threads.push(thread);
-            }
-        }
-    }
+    let threads = load_threads_for(gateway, guild_id, &action).await?;
     let members = load_members_for(gateway, guild_id, &action).await;
     let summary = format_summary(&action, &loaded.channels, &loaded.guild, &threads, &members);
     Ok(AdminPending {
@@ -677,10 +670,12 @@ async fn load_threads_for(
     action: &AdminAction,
 ) -> Result<Vec<ThreadSnapshot>, PolicyError> {
     match action {
-        AdminAction::DeleteThread { .. } => gateway
-            .threads(guild_id)
-            .await
-            .map_err(|e| PolicyError::Denied(format!("could not list threads: {e}"))),
+        AdminAction::ArchiveThread { thread_id } => {
+            match gateway.thread(guild_id, *thread_id).await {
+                Ok(thread) => Ok(vec![thread]),
+                Err(_) => Ok(Vec::new()),
+            }
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -815,7 +810,7 @@ async fn revalidate(
             );
             check_overwrite_lockout(&invoker, &bot, channel, target, new_allow, new_deny)
         }
-        AdminAction::DeleteThread { thread_id } => {
+        AdminAction::ArchiveThread { thread_id } => {
             refuse_current_thread(*thread_id, scope.channel_id)?;
             let thread = gateway
                 .thread(loaded.guild.id, *thread_id)
@@ -825,7 +820,12 @@ async fn revalidate(
                 })?;
             if thread.private {
                 return Err(PolicyError::Denied(
-                    "private threads cannot be deleted with these tools".into(),
+                    "private threads cannot be archived with these tools".into(),
+                ));
+            }
+            if thread.archived {
+                return Err(PolicyError::Invalid(
+                    "that thread is already archived".into(),
                 ));
             }
             authorize_guild_action(&invoker, &bot, Permissions::MANAGE_THREADS)?;
@@ -1416,17 +1416,13 @@ async fn apply(
                 Ok(format!("Updated the overwrite on `{}`.", channel.name))
             }
         }
-        AdminAction::DeleteThread { thread_id } => {
+        AdminAction::ArchiveThread { thread_id } => {
             let thread = gateway
-                .thread(pending.guild_id, *thread_id)
-                .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
-            gateway
-                .delete_channel(*thread_id, reason)
+                .archive_thread(pending.guild_id, *thread_id, reason)
                 .await
                 .map_err(|e| PolicyError::Denied(e.to_string()))?;
             Ok(format!(
-                "Deleted thread `{}` (`{}`).",
+                "Archived thread `{}` (`{}`).",
                 thread.name, thread.id
             ))
         }

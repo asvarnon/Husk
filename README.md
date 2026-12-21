@@ -263,11 +263,13 @@ When enabled, the model may call:
 - `discord_create_role`, `discord_edit_role`, `discord_member_role`
 - `discord_set_channel_overwrite`
 - `discord_moderate_member`, `discord_manage_messages`, `discord_manage_invite`
-- `discord_delete_thread`, `discord_delete_channel`, `discord_delete_role`
+- `discord_archive_thread`, `discord_delete_channel`, `discord_delete_role`
 
 Member arguments accept a user ID, `<@id>` / `<@!id>` mention, server nickname, global display name, or username. Ambiguous names return the candidate list instead of guessing. Name lookup and `discord_list_members` need **Server Members Intent** in the Developer Portal; ID and mention lookups do not. Husk does not request that intent at gateway login.
 
-Writes post a Confirm button that only the person who asked can press. Confirm re-checks the opt-in flag, guild and channel permissions, role hierarchy, and the current overwrite before applying. Deletes, kicks, and bans are permanent. The bot refuses to delete the current thread, the current channel or parent channel, `@everyone`, managed roles, and roles at or above the invoker or the bot. Moderation cannot target the invoker, the bot, the owner, or a member at or above the invoker or the bot. These tools still do not manage webhooks. Channel overwrite `MANAGE_ROLES` is Discord's Manage Permissions bit.
+`discord_list_threads` returns active public threads by default. Pass `include_archived: true` only to inspect archived threads. `parent_channel` accepts a channel or category name or id. Thread cleanup archives with `discord_archive_thread`; permanent thread deletion stays a manual Discord action. Archiving fires the same thread-archive path as `/remember` and idle auto-archive, so Husk distills any new messages into long-term memory without a second archive step.
+
+Writes post a Confirm button that only the person who asked can press. Confirm re-checks the opt-in flag, guild and channel permissions, role hierarchy, and the current overwrite before applying. Channel and role deletes, kicks, and bans are permanent. The bot refuses to archive the current thread, delete the current channel or parent channel, `@everyone`, managed roles, and roles at or above the invoker or the bot. Moderation cannot target the invoker, the bot, the owner, or a member at or above the invoker or the bot. These tools still do not manage webhooks. Channel overwrite `MANAGE_ROLES` is Discord's Manage Permissions bit. At most 10 Discord server changes can share one Confirm.
 
 ## Integrations
 

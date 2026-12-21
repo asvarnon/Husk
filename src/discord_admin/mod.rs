@@ -5,6 +5,7 @@
 //! against fresh Discord state before they run.
 
 pub(crate) mod actions;
+mod cache;
 mod gateway;
 pub(crate) mod members;
 mod policy;
