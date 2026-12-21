@@ -1,8 +1,8 @@
 //! Native Discord server-management tools.
 //!
-//! A guild opts in with `/server-tools`. Reads list channels and roles. Writes
-//! wait for the invoker's Confirm click and are re-validated against fresh
-//! Discord state before they run.
+//! A guild opts in with `/server-tools`. Reads list channels, roles, and
+//! threads. Writes wait for the invoker's Confirm click and are re-validated
+//! against fresh Discord state before they run.
 
 pub(crate) mod actions;
 mod gateway;
@@ -30,7 +30,7 @@ pub fn server_tools_command() -> CreateCommand {
         .add_option(CreateCommandOption::new(
             CommandOptionType::SubCommand,
             "enable",
-            "Offer channel, category, role, and overwrite tools to the model",
+            "Offer channel, category, role, thread, and overwrite tools to the model",
         ))
         .add_option(CreateCommandOption::new(
             CommandOptionType::SubCommand,
@@ -78,7 +78,7 @@ pub async fn handle_server_tools(ctx: &Context, data: &BotData, cmd: &CommandInt
             let _ = cmd
                 .create_response(
                     ctx,
-                    ephemeral("Discord server tools are enabled. The bot needs Manage Channels and Manage Roles for writes."),
+                    ephemeral("Discord server tools are enabled. The bot needs Manage Channels, Manage Roles, and Manage Threads for writes."),
                 )
                 .await;
         }
