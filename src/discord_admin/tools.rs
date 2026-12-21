@@ -412,20 +412,25 @@ fn optional_u16(args: &Value, name: &str) -> Result<Option<u16>, PolicyError> {
     }
 }
 
+/// Action-first wording for Confirm-gated writes. Passive "must Confirm" text
+/// led small models to ask in chat and skip the tool call.
+const WRITE_ACTION_HINT: &str = "Call this tool immediately when the user asks to make this change. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first.";
+
+fn write_description(action: &str) -> String {
+    format!("{action} {WRITE_ACTION_HINT}")
+}
+
 fn definition(kind: AdminToolKind) -> Value {
-    let (description, properties, required) = match kind {
+    let (description, properties, required): (String, Value, Value) = match kind {
         AdminToolKind::ListChannels => (
-            "List this server's categories and channels, including permission overwrites. Read-only.",
+            "List this server's categories and channels, including permission overwrites. Read-only."
+                .into(),
             json!({}),
             json!([]),
         ),
-        AdminToolKind::ListRoles => (
-            "List this server's roles. Read-only.",
-            json!({}),
-            json!([]),
-        ),
+        AdminToolKind::ListRoles => ("List this server's roles. Read-only.".into(), json!({}), json!([])),
         AdminToolKind::CreateCategory => (
-            "Create a category. The invoker must Confirm before anything is created.",
+            write_description("Create a category."),
             json!({
                 "name": {"type": "string", "description": "Category name"},
                 "position": {"type": "integer", "description": "Optional position"}
@@ -433,7 +438,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["name"]),
         ),
         AdminToolKind::CreateChannel => (
-            "Create a text or voice channel. The invoker must Confirm before anything is created.",
+            write_description("Create a text or voice channel."),
             json!({
                 "name": {"type": "string"},
                 "kind": {"type": "string", "enum": ["text", "voice"]},
@@ -443,7 +448,9 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["name", "kind"]),
         ),
         AdminToolKind::EditChannel => (
-            "Edit a channel or category. Pass parent as null to clear the category. Moving a channel does not sync overwrites with the category. The invoker must Confirm.",
+            write_description(
+                "Edit a channel or category. Pass parent as null to clear the category. Moving a channel does not sync overwrites with the category.",
+            ),
             json!({
                 "channel": {"type": "string", "description": "Channel id or unique name"},
                 "name": {"type": "string"},
@@ -454,7 +461,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["channel"]),
         ),
         AdminToolKind::CreateRole => (
-            "Create a role with no permission bits. The invoker must Confirm.",
+            write_description("Create a role with no permission bits."),
             json!({
                 "name": {"type": "string"},
                 "color": {"type": "string", "description": "Hex color such as #5865F2"},
@@ -464,7 +471,9 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["name"]),
         ),
         AdminToolKind::EditRole => (
-            "Edit a role's name, color, hoist, or mentionable flag. Cannot edit @everyone or managed roles. The invoker must Confirm.",
+            write_description(
+                "Edit a role's name, color, hoist, or mentionable flag. Cannot edit @everyone or managed roles.",
+            ),
             json!({
                 "role": {"type": "string", "description": "Role id or unique name"},
                 "name": {"type": "string"},
@@ -475,7 +484,9 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["role"]),
         ),
         AdminToolKind::SetChannelOverwrite => (
-            "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions. The invoker must Confirm.",
+            write_description(
+                "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions.",
+            ),
             json!({
                 "channel": {"type": "string"},
                 "target_type": {"type": "string", "enum": ["role", "member"]},
@@ -658,6 +669,44 @@ mod tests {
         DiscordAdminTool {
             kind,
             deps: AdminDeps { gateway, store },
+        }
+    }
+
+    #[test]
+    fn write_tool_descriptions_tell_the_model_to_call_immediately() {
+        for kind in AdminToolKind::ALL {
+            let description = definition(kind)["function"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            if kind.write() {
+                assert!(
+                    description.contains("Call this tool immediately"),
+                    "{}: {description}",
+                    kind.name()
+                );
+                assert!(
+                    description.contains("Discord Confirm button"),
+                    "{}: {description}",
+                    kind.name()
+                );
+                assert!(
+                    description.contains("do not ask for confirmation in chat first"),
+                    "{}: {description}",
+                    kind.name()
+                );
+                assert!(
+                    !description.to_ascii_lowercase().contains("must confirm"),
+                    "{} still uses passive Confirm wording: {description}",
+                    kind.name()
+                );
+            } else {
+                assert!(
+                    !description.contains("Call this tool immediately"),
+                    "{}: {description}",
+                    kind.name()
+                );
+            }
         }
     }
 

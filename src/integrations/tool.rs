@@ -243,6 +243,23 @@ mod tests {
         assert!(props.get("api_key").is_none());
         assert_eq!(def["function"]["parameters"]["additionalProperties"], false);
         assert_eq!(def["function"]["name"], "raidhelper__add_signup");
+        let description = def["function"]["description"].as_str().unwrap();
+        assert!(
+            description.contains("Call this tool immediately"),
+            "{description}"
+        );
+        assert!(
+            description.contains("Discord Confirm button"),
+            "{description}"
+        );
+        assert!(
+            description.contains("do not ask for confirmation in chat first"),
+            "{description}"
+        );
+        assert!(
+            !description.to_ascii_lowercase().contains("must confirm"),
+            "{description}"
+        );
     }
 
     #[tokio::test]

@@ -66,6 +66,11 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   OpenAI, …). Local runners ignore it. Sent on both chat and distillation.
 
 ### Fixed
+- Write tools now tell the model to call them immediately. Confirm-gated Discord
+  admin tools and Raid-Helper `add_signup` no longer say the invoker "must
+  Confirm", which led small models to ask in chat and skip the tool call. When
+  tools are advertised, the system prompt also tells the model to call the
+  matching tool and never to claim a server change succeeded unless a tool ran.
 - Tool calls: all tool calls in an assistant turn are now answered (each linked
   by its `tool_call_id`), instead of only the first. An unknown tool name or a
   tool failure is a tool-role error the model can recover from, instead of
