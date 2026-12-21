@@ -260,6 +260,7 @@ impl Handler {
 
         let assistant_text = match output {
             ChatOutput::Reply(response) => {
+                let response = llm::sanitize_assistant_reply(&response);
                 thread_channel_id
                     .send_message(&ctx.http, CreateMessage::new().content(&response))
                     .await?;
@@ -600,10 +601,9 @@ impl Handler {
             return Ok(msg.channel_id);
         }
 
-        let thread_name = truncate(
-            &strip_bot_mention(&msg.content, ctx.cache.current_user().id.get()),
-            80,
-        );
+        let stripped = strip_bot_mention(&msg.content, ctx.cache.current_user().id.get());
+        let mention_names = mention_display_names(ctx, msg).await;
+        let thread_name = truncate(&resolve_user_mentions(&stripped, &mention_names), 80);
         let thread_name = if thread_name.is_empty() {
             "New conversation".to_string()
         } else {
@@ -881,6 +881,76 @@ fn strip_bot_mention(content: &str, bot_id: u64) -> String {
         .to_string()
 }
 
+/// Discord thread titles do not render `<@id>` mentions, so replace them with
+/// the member's server nickname, global display name, or username.
+pub fn resolve_user_mentions(
+    content: &str,
+    names: &std::collections::HashMap<u64, String>,
+) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find("<@") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('>') else {
+            out.push_str(&rest[start..]);
+            return collapse_ws(&out);
+        };
+        let inner = &after[..end];
+        if inner.starts_with('&') {
+            out.push_str(&rest[start..start + 2 + end + 1]);
+        } else {
+            let digits = inner.strip_prefix('!').unwrap_or(inner);
+            if let Ok(id) = digits.parse::<u64>() {
+                if digits.chars().all(|c| c.is_ascii_digit()) && !digits.is_empty() {
+                    if let Some(name) = names.get(&id) {
+                        out.push_str(name);
+                    } else {
+                        out.push_str(&rest[start..start + 2 + end + 1]);
+                    }
+                } else {
+                    out.push_str(&rest[start..start + 2 + end + 1]);
+                }
+            } else {
+                out.push_str(&rest[start..start + 2 + end + 1]);
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    collapse_ws(&out)
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn mention_display_names(
+    ctx: &Context,
+    msg: &Message,
+) -> std::collections::HashMap<u64, String> {
+    let mut names = std::collections::HashMap::new();
+    for user in &msg.mentions {
+        let fallback = user
+            .global_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(user.name.as_str())
+            .to_string();
+        let display = if let Some(guild_id) = msg.guild_id {
+            match guild_id.member(&ctx.http, user.id).await {
+                Ok(member) => member.display_name().to_string(),
+                Err(_) => fallback,
+            }
+        } else {
+            fallback
+        };
+        names.insert(user.id.get(), display);
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +1003,37 @@ mod tests {
         assert_eq!(
             strip_bot_mention("  <@123>  what time is it", 123),
             "what time is it"
+        );
+    }
+
+    #[test]
+    fn thread_titles_replace_user_mentions_with_display_names() {
+        let mut names = std::collections::HashMap::new();
+        names.insert(92545432059658240, "Ausvarn".into());
+        names.insert(7, "Countess".into());
+        let title = resolve_user_mentions(
+            "In bot-experiments, allow <@92545432059658240> to manage messages, and create a 1-hour invite",
+            &names,
+        );
+        assert_eq!(
+            title,
+            "In bot-experiments, allow Ausvarn to manage messages, and create a 1-hour invite"
+        );
+        assert!(!title.contains("<@"), "{title}");
+        assert!(!title.contains("92545432059658240"), "{title}");
+
+        let nick = resolve_user_mentions("allow <@!7> to speak", &names);
+        assert_eq!(nick, "allow Countess to speak");
+        assert!(!nick.contains("<@!"), "{nick}");
+    }
+
+    #[test]
+    fn thread_titles_leave_unknown_mentions_and_role_mentions() {
+        let names = std::collections::HashMap::new();
+        assert_eq!(resolve_user_mentions("ping <@999>", &names), "ping <@999>");
+        assert_eq!(
+            resolve_user_mentions("allow <@&12> to view", &names),
+            "allow <@&12> to view"
         );
     }
 

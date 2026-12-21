@@ -6,6 +6,21 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ## [Unreleased]
 
+### Fixed
+- Discord admin Confirm summaries and applied-result messages now use role
+  names and member nicknames or display names instead of raw snowflake IDs.
+  Auto-created thread titles resolve `<@id>` / `<@!id>` mentions to those
+  names, because Discord does not render mentions in thread titles.
+- Channel permission overwrites no longer apply moderation role-hierarchy or
+  server-owner checks. Setting an overwrite for the owner or a member above
+  the bot is allowed when the invoker and bot have Manage Roles, matching
+  Discord. `MANAGE_MESSAGES` remains a valid overwrite bit. A 1-hour
+  single-use invite (`max_age_secs` 3600, `max_uses` 1) is accepted.
+- Final-round assistant replies strip leaked `<tool_call>` XML before Discord
+  sees them, and the last tool round tells the model to answer in plain
+  language. Rejected tool calls log a DEBUG line with the tool name and a
+  safe error category only.
+
 ### Security
 - `/lexicon` now defaults to Manage Server, is disabled in DMs, and the handler
   only accepts `HUSK_OWNER_ID`. The lexicon file is global, and Discord lets

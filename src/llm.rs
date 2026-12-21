@@ -95,6 +95,13 @@ struct Choice {
 /// Kept out of PERSONA so the configured voice stays intact.
 const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Never ask for confirmation in plain text instead of calling the tool. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button.";
 
+/// Injected on the last tool round so a model that ignores `tool_choice: none`
+/// still answers in plain language instead of emitting another tool call.
+const FORCE_ANSWER_GUIDANCE: &str = "Final reply: tools are unavailable on this turn. Answer in plain language from the tool results you already have. Summarize what succeeded or failed and what the user can do next. Do not write tool calls, XML tags, `<tool_call>` blocks, or function-call markup.";
+
+const EMPTY_SANITIZED_REPLY: &str =
+    "I could not complete that request. Please try again with a simpler instruction.";
+
 fn build_messages(
     history: &[StoredMessage],
     system_prompt: &str,
@@ -194,9 +201,19 @@ pub async fn run_chat(
         // Skip it when nothing is advertised so we never send `tool_choice` with an empty
         // `tools` array (some servers reject that).
         let force_answer = round + 1 == MAX_TOOL_ROUNDS && !advertised.is_empty();
+        let mut round_messages = messages.clone();
+        if force_answer {
+            round_messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: Some(FORCE_ANSWER_GUIDANCE.to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            });
+        }
         let req = ChatRequest {
             model,
-            messages: messages.clone(),
+            messages: round_messages,
             tools: advertised.clone(),
             tool_choice: if force_answer { Some("none") } else { None },
             stream: false,
@@ -245,14 +262,14 @@ pub async fn run_chat(
 
         // No tool calls → the assistant has given its final answer.
         let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
-        if tool_calls.is_empty() {
+        if tool_calls.is_empty() || force_answer {
             let content = assistant_msg.content.unwrap_or_default();
             // Guard an empty final answer. Returning it would POST an empty Discord message —
             // "Cannot send an empty message". Known failure mode (seen on the gamehost q4 12b):
             // a reasoning model dumps its substance into `reasoning_content` and leaves `content`
             // empty. Husk reads `content` (correct — the thinking trace is not the answer), so log
             // the split for diagnosis, then surface an error rather than sending nothing.
-            if content.trim().is_empty() {
+            if content.trim().is_empty() && tool_calls.is_empty() {
                 let reasoning_chars = assistant_msg
                     .reasoning_content
                     .as_deref()
@@ -267,6 +284,7 @@ pub async fn run_chat(
                 );
                 return Err(anyhow!("model returned an empty response"));
             }
+            let content = sanitize_assistant_reply(&content);
             tracing::debug!(
                 round = round + 1,
                 finish_reason = ?finish_reason,
@@ -318,6 +336,7 @@ pub async fn run_chat(
                 Ok(value) => value,
                 Err(_) => {
                     saw_error = true;
+                    log_tool_rejection(&call.function.name, "invalid_json");
                     slots.push(tool_message(
                         &call.id,
                         &format!(
@@ -332,6 +351,7 @@ pub async fn run_chat(
                 ToolOutcome::Result(text) => {
                     if unresolved_tool_error(&text) {
                         saw_error = true;
+                        log_tool_rejection(&call.function.name, tool_error_category(&text));
                     }
                     slots.push(tool_message(&call.id, &text));
                 }
@@ -422,6 +442,157 @@ struct HeldAdminWrite {
 fn unresolved_tool_error(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("error:") || trimmed.starts_with("denied:")
+}
+
+fn tool_error_category(text: &str) -> &'static str {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("denied:") {
+        "denied"
+    } else if trimmed.starts_with("error:") {
+        "error"
+    } else {
+        "rejected"
+    }
+}
+
+/// Log a rejected tool call without the result text, arguments, or other
+/// user-controlled content.
+fn log_tool_rejection(tool_name: &str, category: &'static str) {
+    tracing::debug!(
+        tool_name = safe_tool_name(tool_name),
+        error_category = category,
+        "tool call returned an error"
+    );
+}
+
+fn safe_tool_name(name: &str) -> &'static str {
+    match name {
+        "web_search" => "web_search",
+        "fetch_url" => "fetch_url",
+        "discord_list_channels" => "discord_list_channels",
+        "discord_list_roles" => "discord_list_roles",
+        "discord_list_threads" => "discord_list_threads",
+        "discord_create_category" => "discord_create_category",
+        "discord_create_channel" => "discord_create_channel",
+        "discord_edit_channel" => "discord_edit_channel",
+        "discord_create_role" => "discord_create_role",
+        "discord_edit_role" => "discord_edit_role",
+        "discord_set_channel_overwrite" => "discord_set_channel_overwrite",
+        "discord_delete_thread" => "discord_delete_thread",
+        "discord_delete_channel" => "discord_delete_channel",
+        "discord_delete_role" => "discord_delete_role",
+        "discord_list_members" => "discord_list_members",
+        "discord_list_messages" => "discord_list_messages",
+        "discord_list_invites" => "discord_list_invites",
+        "discord_member_role" => "discord_member_role",
+        "discord_moderate_member" => "discord_moderate_member",
+        "discord_manage_messages" => "discord_manage_messages",
+        "discord_manage_invite" => "discord_manage_invite",
+        _ => "unknown",
+    }
+}
+
+/// Strip leaked tool-call markup from a model reply before it is shown in Discord.
+pub fn sanitize_assistant_reply(content: &str) -> String {
+    let mut text = content.to_string();
+    text = strip_tagged_blocks(&text, "tool_call");
+    text = strip_function_blocks(&text);
+    text = strip_parameter_tags(&text);
+    let collapsed = collapse_blank_lines(text.trim());
+    if collapsed.is_empty() {
+        EMPTY_SANITIZED_REPLY.to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn strip_tagged_blocks(content: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let lower = content.to_ascii_lowercase();
+    let open_l = open.to_ascii_lowercase();
+    let close_l = close.to_ascii_lowercase();
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(&open_l) {
+        let start = cursor + rel;
+        out.push_str(&content[cursor..start]);
+        let after_open = start + open.len();
+        if let Some(rel_close) = lower[after_open..].find(&close_l) {
+            cursor = after_open + rel_close + close.len();
+        } else {
+            // Unclosed block: drop the rest of the reply's markup tail.
+            cursor = content.len();
+            break;
+        }
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+fn strip_function_blocks(content: &str) -> String {
+    let lower = content.to_ascii_lowercase();
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("<function=") {
+        let start = cursor + rel;
+        out.push_str(&content[cursor..start]);
+        let after_open = start + "<function=".len();
+        if let Some(rel_close) = lower[after_open..].find("</function>") {
+            cursor = after_open + rel_close + "</function>".len();
+        } else {
+            cursor = content.len();
+            break;
+        }
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+fn strip_parameter_tags(content: &str) -> String {
+    let lower = content.to_ascii_lowercase();
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("<parameter") {
+        let start = cursor + rel;
+        out.push_str(&content[cursor..start]);
+        let after = &content[start..];
+        if let Some(end) = after.find('>') {
+            let rest = &after[end + 1..];
+            let rest_lower = rest.to_ascii_lowercase();
+            if let Some(close) = rest_lower.find("</parameter>") {
+                cursor = start + end + 1 + close + "</parameter>".len();
+            } else {
+                cursor = content.len();
+                break;
+            }
+        } else {
+            cursor = content.len();
+            break;
+        }
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::new();
+    let mut blank = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !blank && !out.is_empty() {
+                out.push('\n');
+            }
+            blank = true;
+        } else {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line.trim_end());
+            blank = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn confirm_admin_actions(actions: Vec<crate::discord_admin::AdminPending>) -> PendingAction {
@@ -634,6 +805,8 @@ mod tests {
             !without_text.contains("Never ask for confirmation in plain text"),
             "{without_text}"
         );
+        assert!(FORCE_ANSWER_GUIDANCE.contains("plain language"));
+        assert!(FORCE_ANSWER_GUIDANCE.contains("<tool_call>"));
     }
 
     #[tokio::test]
@@ -821,5 +994,81 @@ mod tests {
             ChatOutput::Reply(text) => assert_eq!(text, "split the plan"),
             ChatOutput::Confirm(_) => panic!("overflow batch asked for confirm"),
         }
+    }
+
+    #[test]
+    fn sanitize_strips_leaked_tool_call_xml_and_keeps_plain_language() {
+        let leaked = "The error indicates a permission issue. Let me try a different approach.\n\
+             <tool_call>\n\
+             <function=discord_member_role>\n\
+             <parameter=action>\n\
+             add\n\
+             </parameter>\n\
+             <parameter=member>\n\
+             92545432059658240\n\
+             </parameter>\n\
+             <parameter=role>\n\
+             Lab Tester\n\
+             </parameter>\n\
+             </function>\n\
+             </tool_call>";
+        let clean = sanitize_assistant_reply(leaked);
+        assert!(
+            clean.contains("The error indicates a permission issue."),
+            "{clean}"
+        );
+        assert!(!clean.contains("<tool_call>"), "{clean}");
+        assert!(!clean.contains("<function="), "{clean}");
+        assert!(!clean.contains("discord_member_role"), "{clean}");
+        assert!(!clean.contains("<parameter="), "{clean}");
+    }
+
+    #[test]
+    fn sanitize_replaces_a_reply_that_was_only_tool_markup() {
+        let clean = sanitize_assistant_reply(
+            "<tool_call><function=discord_set_channel_overwrite></function></tool_call>",
+        );
+        assert_eq!(clean, EMPTY_SANITIZED_REPLY);
+        assert!(!clean.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn sanitize_strips_unclosed_tool_call_blocks() {
+        let clean = sanitize_assistant_reply("Could not apply that.\n<tool_call>\n<function=echo>");
+        assert_eq!(clean, "Could not apply that.");
+    }
+
+    #[tokio::test]
+    async fn force_answer_strips_leaked_tool_call_xml() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        let mut responses = Vec::new();
+        for _ in 0..5 {
+            responses.push(tool_reply("echo", serde_json::json!({"n": 1})));
+        }
+        responses.push(
+            serde_json::json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "The overwrite was refused.\n<tool_call>\n<function=discord_member_role>\n<parameter=action>\nadd\n</parameter>\n</function>\n</tool_call>"
+                    }
+                }]
+            })
+            .to_string(),
+        );
+        let out = chat_once(&tools, responses).await;
+        match out {
+            ChatOutput::Reply(text) => {
+                assert!(text.contains("The overwrite was refused."), "{text}");
+                assert!(!text.contains("<tool_call>"), "{text}");
+                assert!(!text.contains("<function="), "{text}");
+                assert!(!text.contains("discord_member_role"), "{text}");
+            }
+            ChatOutput::Confirm(_) => panic!("force_answer asked for confirm"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
     }
 }

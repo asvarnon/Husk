@@ -2378,6 +2378,12 @@ mod tests {
             )
             .await,
         );
+        assert!(
+            pending.summary.contains("Amazing Grace"),
+            "{}",
+            pending.summary
+        );
+        assert!(!pending.summary.contains("member 8"), "{}", pending.summary);
         confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         let channel = gateway
             .snapshot_channels()
@@ -2423,7 +2429,17 @@ mod tests {
                 .await,
         );
         assert!(pending.summary.contains("Temp"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(
+            pending.summary.contains("Amazing Grace"),
+            "{}",
+            pending.summary
+        );
+        assert!(!pending.summary.contains("member 8"), "{}", pending.summary);
+        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains("Temp"), "{applied}");
+        assert!(applied.contains("Amazing Grace"), "{applied}");
+        assert!(!applied.contains("role 15"), "{applied}");
+        assert!(!applied.contains("member 8"), "{applied}");
         let grace = gateway
             .snapshot_members()
             .into_iter()
@@ -2447,7 +2463,14 @@ mod tests {
                 .await,
         );
         assert!(pending.summary.contains("Kick"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(
+            pending.summary.contains("Amazing Grace"),
+            "{}",
+            pending.summary
+        );
+        let kicked = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(kicked.contains("Amazing Grace"), "{kicked}");
+        assert!(!kicked.contains("member 8"), "{kicked}");
         assert!(gateway
             .snapshot_members()
             .iter()
@@ -2576,5 +2599,92 @@ mod tests {
             text.contains("highest role") || text.contains("above"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn member_overwrite_allows_owner_and_manage_messages() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let set = tool(
+            AdminToolKind::SetChannelOverwrite,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pending = pending_of(
+            set.call(
+                &cx(),
+                json!({
+                    "channel": "general",
+                    "target_type": "member",
+                    "target": "<@99>",
+                    "allow": ["MANAGE_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        assert!(pending.summary.contains("owner"), "{}", pending.summary);
+        assert!(
+            pending.summary.contains("MANAGE_MESSAGES"),
+            "{}",
+            pending.summary
+        );
+        assert!(
+            !pending.summary.contains("member 99"),
+            "{}",
+            pending.summary
+        );
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let channel = gateway
+            .snapshot_channels()
+            .into_iter()
+            .find(|channel| channel.id == 50)
+            .unwrap();
+        assert!(channel.overwrites.iter().any(|row| {
+            row.target == OverwriteTarget::Member(99)
+                && row.allow.contains(Permissions::MANAGE_MESSAGES)
+        }));
+
+        let pending = pending_of(
+            set.call(
+                &cx(),
+                json!({
+                    "channel": "general",
+                    "target_type": "member",
+                    "target": "chief",
+                    "allow": ["MANAGE_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        assert!(pending.summary.contains("chief"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+    }
+
+    #[tokio::test]
+    async fn one_hour_single_use_invite_is_accepted() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let invites = tool(AdminToolKind::ManageInvite, gateway.clone(), store.clone());
+        let pending = pending_of(
+            invites
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "create",
+                        "channel": "general",
+                        "max_age_secs": 3600,
+                        "max_uses": 1
+                    }),
+                )
+                .await,
+        );
+        assert!(pending.summary.contains("general"), "{}", pending.summary);
+        assert!(pending.summary.contains("3600"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let created = gateway
+            .snapshot_invites()
+            .into_iter()
+            .find(|invite| invite.max_age_secs == 3600 && invite.max_uses == 1);
+        assert!(created.is_some(), "expected a 1-hour single-use invite");
     }
 }
