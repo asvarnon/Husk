@@ -83,6 +83,18 @@ pub struct ChannelSnapshot {
     pub overwrites: Vec<OverwriteSnapshot>,
 }
 
+/// Public guild thread. Private threads are omitted from listings and deletes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSnapshot {
+    pub id: u64,
+    pub guild_id: u64,
+    pub name: String,
+    pub parent_id: Option<u64>,
+    pub archived: bool,
+    pub locked: bool,
+    pub private: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuildSnapshot {
     pub id: u64,
@@ -292,6 +304,8 @@ fn perm_label(needed: Permissions) -> &'static str {
         "Manage Channels"
     } else if needed == Permissions::MANAGE_ROLES {
         "Manage Roles"
+    } else if needed == Permissions::MANAGE_THREADS {
+        "Manage Threads"
     } else {
         "the required permission"
     }
@@ -341,15 +355,38 @@ pub fn authorize_edit_role(
     role: &RoleSnapshot,
 ) -> Result<(), PolicyError> {
     authorize_guild_action(invoker, bot, Permissions::MANAGE_ROLES)?;
-    if is_everyone(invoker.guild.id, role.id) {
-        return Err(PolicyError::Denied(
-            "the @everyone role cannot be edited".into(),
-        ));
+    refuse_protected_role(invoker.guild.id, role, "edited")?;
+    require_hierarchy(invoker, bot, role)
+}
+
+/// Same hierarchy and protection rules as editing: `@everyone`, managed roles,
+/// and any role at or above the invoker (unless owner) or the bot.
+pub fn authorize_delete_role(
+    invoker: &Actor<'_>,
+    bot: &Actor<'_>,
+    role: &RoleSnapshot,
+) -> Result<(), PolicyError> {
+    authorize_guild_action(invoker, bot, Permissions::MANAGE_ROLES)?;
+    refuse_protected_role(invoker.guild.id, role, "deleted")?;
+    require_hierarchy(invoker, bot, role)
+}
+
+fn refuse_protected_role(
+    guild_id: u64,
+    role: &RoleSnapshot,
+    verb: &str,
+) -> Result<(), PolicyError> {
+    if is_everyone(guild_id, role.id) {
+        return Err(PolicyError::Denied(format!(
+            "the @everyone role cannot be {verb}"
+        )));
     }
     if is_managed_role(role) {
-        return Err(PolicyError::Denied("managed roles cannot be edited".into()));
+        return Err(PolicyError::Denied(format!(
+            "managed roles cannot be {verb}"
+        )));
     }
-    require_hierarchy(invoker, bot, role)
+    Ok(())
 }
 
 /// The bot must sit strictly above `role`. The owner skips the invoker half.
@@ -393,52 +430,81 @@ pub fn require_member_hierarchy(
     require_hierarchy(invoker, bot, target_top)
 }
 
+/// Canonical channel-applicable overwrite names and bits. Guild-only bits are
+/// omitted. Parse also accepts `MANAGE_PERMISSIONS` as an alias of `MANAGE_ROLES`.
+pub const CHANNEL_PERMISSIONS: &[(&str, Permissions)] = &[
+    ("CREATE_INSTANT_INVITE", Permissions::CREATE_INSTANT_INVITE),
+    ("MANAGE_CHANNELS", Permissions::MANAGE_CHANNELS),
+    ("ADD_REACTIONS", Permissions::ADD_REACTIONS),
+    ("VIEW_CHANNEL", Permissions::VIEW_CHANNEL),
+    ("SEND_MESSAGES", Permissions::SEND_MESSAGES),
+    ("SEND_TTS_MESSAGES", Permissions::SEND_TTS_MESSAGES),
+    ("MANAGE_MESSAGES", Permissions::MANAGE_MESSAGES),
+    ("EMBED_LINKS", Permissions::EMBED_LINKS),
+    ("ATTACH_FILES", Permissions::ATTACH_FILES),
+    ("READ_MESSAGE_HISTORY", Permissions::READ_MESSAGE_HISTORY),
+    ("MENTION_EVERYONE", Permissions::MENTION_EVERYONE),
+    ("USE_EXTERNAL_EMOJIS", Permissions::USE_EXTERNAL_EMOJIS),
+    ("CONNECT", Permissions::CONNECT),
+    ("SPEAK", Permissions::SPEAK),
+    ("MUTE_MEMBERS", Permissions::MUTE_MEMBERS),
+    ("DEAFEN_MEMBERS", Permissions::DEAFEN_MEMBERS),
+    ("MOVE_MEMBERS", Permissions::MOVE_MEMBERS),
+    ("USE_VAD", Permissions::USE_VAD),
+    ("PRIORITY_SPEAKER", Permissions::PRIORITY_SPEAKER),
+    ("STREAM", Permissions::STREAM),
+    ("MANAGE_ROLES", Permissions::MANAGE_ROLES),
+    ("MANAGE_WEBHOOKS", Permissions::MANAGE_WEBHOOKS),
+    (
+        "USE_APPLICATION_COMMANDS",
+        Permissions::USE_APPLICATION_COMMANDS,
+    ),
+    ("REQUEST_TO_SPEAK", Permissions::REQUEST_TO_SPEAK),
+    ("MANAGE_EVENTS", Permissions::MANAGE_EVENTS),
+    ("MANAGE_THREADS", Permissions::MANAGE_THREADS),
+    ("CREATE_PUBLIC_THREADS", Permissions::CREATE_PUBLIC_THREADS),
+    (
+        "CREATE_PRIVATE_THREADS",
+        Permissions::CREATE_PRIVATE_THREADS,
+    ),
+    ("USE_EXTERNAL_STICKERS", Permissions::USE_EXTERNAL_STICKERS),
+    (
+        "SEND_MESSAGES_IN_THREADS",
+        Permissions::SEND_MESSAGES_IN_THREADS,
+    ),
+    (
+        "USE_EMBEDDED_ACTIVITIES",
+        Permissions::USE_EMBEDDED_ACTIVITIES,
+    ),
+    ("USE_SOUNDBOARD", Permissions::USE_SOUNDBOARD),
+    ("CREATE_EVENTS", Permissions::CREATE_EVENTS),
+    ("USE_EXTERNAL_SOUNDS", Permissions::USE_EXTERNAL_SOUNDS),
+    ("SEND_VOICE_MESSAGES", Permissions::SEND_VOICE_MESSAGES),
+    (
+        "SET_VOICE_CHANNEL_STATUS",
+        Permissions::SET_VOICE_CHANNEL_STATUS,
+    ),
+    ("SEND_POLLS", Permissions::SEND_POLLS),
+    ("USE_EXTERNAL_APPS", Permissions::USE_EXTERNAL_APPS),
+];
+
+/// Canonical names accepted on channel overwrite `allow`, `deny`, and `clear`.
+pub fn channel_permission_names() -> Vec<&'static str> {
+    CHANNEL_PERMISSIONS.iter().map(|(name, _)| *name).collect()
+}
+
 /// Channel-applicable overwrite bits only. Guild-only names are rejected even
 /// when [`crate::perms::parse_permission_name`] would accept them.
 pub fn parse_channel_permission(name: &str) -> Option<Permissions> {
     let upper = name.trim().to_ascii_uppercase();
-    Some(match upper.as_str() {
-        "CREATE_INSTANT_INVITE" => Permissions::CREATE_INSTANT_INVITE,
-        "MANAGE_CHANNELS" => Permissions::MANAGE_CHANNELS,
-        "ADD_REACTIONS" => Permissions::ADD_REACTIONS,
-        "VIEW_CHANNEL" => Permissions::VIEW_CHANNEL,
-        "SEND_MESSAGES" => Permissions::SEND_MESSAGES,
-        "SEND_TTS_MESSAGES" => Permissions::SEND_TTS_MESSAGES,
-        "MANAGE_MESSAGES" => Permissions::MANAGE_MESSAGES,
-        "EMBED_LINKS" => Permissions::EMBED_LINKS,
-        "ATTACH_FILES" => Permissions::ATTACH_FILES,
-        "READ_MESSAGE_HISTORY" => Permissions::READ_MESSAGE_HISTORY,
-        "MENTION_EVERYONE" => Permissions::MENTION_EVERYONE,
-        "USE_EXTERNAL_EMOJIS" => Permissions::USE_EXTERNAL_EMOJIS,
-        "CONNECT" => Permissions::CONNECT,
-        "SPEAK" => Permissions::SPEAK,
-        "MUTE_MEMBERS" => Permissions::MUTE_MEMBERS,
-        "DEAFEN_MEMBERS" => Permissions::DEAFEN_MEMBERS,
-        "MOVE_MEMBERS" => Permissions::MOVE_MEMBERS,
-        "USE_VAD" => Permissions::USE_VAD,
-        "PRIORITY_SPEAKER" => Permissions::PRIORITY_SPEAKER,
-        "STREAM" => Permissions::STREAM,
-        // Discord's channel UI labels this "Manage Permissions".
-        "MANAGE_ROLES" | "MANAGE_PERMISSIONS" => Permissions::MANAGE_ROLES,
-        "MANAGE_WEBHOOKS" => Permissions::MANAGE_WEBHOOKS,
-        "USE_APPLICATION_COMMANDS" => Permissions::USE_APPLICATION_COMMANDS,
-        "REQUEST_TO_SPEAK" => Permissions::REQUEST_TO_SPEAK,
-        "MANAGE_EVENTS" => Permissions::MANAGE_EVENTS,
-        "MANAGE_THREADS" => Permissions::MANAGE_THREADS,
-        "CREATE_PUBLIC_THREADS" => Permissions::CREATE_PUBLIC_THREADS,
-        "CREATE_PRIVATE_THREADS" => Permissions::CREATE_PRIVATE_THREADS,
-        "USE_EXTERNAL_STICKERS" => Permissions::USE_EXTERNAL_STICKERS,
-        "SEND_MESSAGES_IN_THREADS" => Permissions::SEND_MESSAGES_IN_THREADS,
-        "USE_EMBEDDED_ACTIVITIES" => Permissions::USE_EMBEDDED_ACTIVITIES,
-        "USE_SOUNDBOARD" => Permissions::USE_SOUNDBOARD,
-        "CREATE_EVENTS" => Permissions::CREATE_EVENTS,
-        "USE_EXTERNAL_SOUNDS" => Permissions::USE_EXTERNAL_SOUNDS,
-        "SEND_VOICE_MESSAGES" => Permissions::SEND_VOICE_MESSAGES,
-        "SET_VOICE_CHANNEL_STATUS" => Permissions::SET_VOICE_CHANNEL_STATUS,
-        "SEND_POLLS" => Permissions::SEND_POLLS,
-        "USE_EXTERNAL_APPS" => Permissions::USE_EXTERNAL_APPS,
-        _ => return None,
-    })
+    // Discord's channel UI labels this "Manage Permissions".
+    if upper == "MANAGE_PERMISSIONS" {
+        return Some(Permissions::MANAGE_ROLES);
+    }
+    CHANNEL_PERMISSIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == upper)
+        .map(|(_, bit)| *bit)
 }
 
 pub fn parse_permission_list(names: &[String]) -> Result<Permissions, PolicyError> {
@@ -639,6 +705,66 @@ pub fn resolve_role<'a>(
     resolve_named(roles, query, |r| r.id, |r| r.name.as_str(), "role")
 }
 
+pub fn resolve_thread<'a>(
+    threads: &'a [ThreadSnapshot],
+    query: &str,
+) -> Result<&'a ThreadSnapshot, PolicyError> {
+    let public: Vec<&ThreadSnapshot> = threads.iter().filter(|thread| !thread.private).collect();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(PolicyError::Invalid("thread is required".into()));
+    }
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return public
+            .iter()
+            .copied()
+            .find(|thread| thread.id == id)
+            .ok_or_else(|| PolicyError::Invalid(format!("no thread with id {id} in this server")));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<&ThreadSnapshot> = public
+        .iter()
+        .copied()
+        .filter(|thread| thread.name.eq_ignore_ascii_case(&needle))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(PolicyError::Invalid(format!(
+            "no thread named '{trimmed}' in this server"
+        ))),
+        many => {
+            let ids: Vec<String> = many.iter().map(|thread| thread.id.to_string()).collect();
+            Err(PolicyError::Invalid(format!(
+                "several threads are named '{trimmed}'; pass an id ({})",
+                ids.join(", ")
+            )))
+        }
+    }
+}
+
+/// Current conversation thread, or the channel / parent channel of that thread.
+pub fn refuse_current_thread(thread_id: u64, current_channel_id: u64) -> Result<(), PolicyError> {
+    if thread_id == current_channel_id {
+        return Err(PolicyError::Denied(
+            "the current thread cannot be deleted".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn refuse_current_channel(
+    channel_id: u64,
+    current_channel_id: u64,
+    perm_channel_id: u64,
+) -> Result<(), PolicyError> {
+    if channel_id == current_channel_id || channel_id == perm_channel_id {
+        return Err(PolicyError::Denied(
+            "the current channel cannot be deleted".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn resolve_member<'a>(
     members: &'a [MemberSnapshot],
     query: &str,
@@ -777,62 +903,7 @@ fn encoded_len(ch: char) -> usize {
 }
 
 pub fn permission_names(bits: Permissions) -> Vec<String> {
-    const NAMES: &[(&str, Permissions)] = &[
-        ("CREATE_INSTANT_INVITE", Permissions::CREATE_INSTANT_INVITE),
-        ("MANAGE_CHANNELS", Permissions::MANAGE_CHANNELS),
-        ("ADD_REACTIONS", Permissions::ADD_REACTIONS),
-        ("VIEW_CHANNEL", Permissions::VIEW_CHANNEL),
-        ("SEND_MESSAGES", Permissions::SEND_MESSAGES),
-        ("SEND_TTS_MESSAGES", Permissions::SEND_TTS_MESSAGES),
-        ("MANAGE_MESSAGES", Permissions::MANAGE_MESSAGES),
-        ("EMBED_LINKS", Permissions::EMBED_LINKS),
-        ("ATTACH_FILES", Permissions::ATTACH_FILES),
-        ("READ_MESSAGE_HISTORY", Permissions::READ_MESSAGE_HISTORY),
-        ("MENTION_EVERYONE", Permissions::MENTION_EVERYONE),
-        ("USE_EXTERNAL_EMOJIS", Permissions::USE_EXTERNAL_EMOJIS),
-        ("CONNECT", Permissions::CONNECT),
-        ("SPEAK", Permissions::SPEAK),
-        ("MUTE_MEMBERS", Permissions::MUTE_MEMBERS),
-        ("DEAFEN_MEMBERS", Permissions::DEAFEN_MEMBERS),
-        ("MOVE_MEMBERS", Permissions::MOVE_MEMBERS),
-        ("USE_VAD", Permissions::USE_VAD),
-        ("PRIORITY_SPEAKER", Permissions::PRIORITY_SPEAKER),
-        ("STREAM", Permissions::STREAM),
-        ("MANAGE_ROLES", Permissions::MANAGE_ROLES),
-        ("MANAGE_WEBHOOKS", Permissions::MANAGE_WEBHOOKS),
-        (
-            "USE_APPLICATION_COMMANDS",
-            Permissions::USE_APPLICATION_COMMANDS,
-        ),
-        ("REQUEST_TO_SPEAK", Permissions::REQUEST_TO_SPEAK),
-        ("MANAGE_EVENTS", Permissions::MANAGE_EVENTS),
-        ("MANAGE_THREADS", Permissions::MANAGE_THREADS),
-        ("CREATE_PUBLIC_THREADS", Permissions::CREATE_PUBLIC_THREADS),
-        (
-            "CREATE_PRIVATE_THREADS",
-            Permissions::CREATE_PRIVATE_THREADS,
-        ),
-        ("USE_EXTERNAL_STICKERS", Permissions::USE_EXTERNAL_STICKERS),
-        (
-            "SEND_MESSAGES_IN_THREADS",
-            Permissions::SEND_MESSAGES_IN_THREADS,
-        ),
-        (
-            "USE_EMBEDDED_ACTIVITIES",
-            Permissions::USE_EMBEDDED_ACTIVITIES,
-        ),
-        ("USE_SOUNDBOARD", Permissions::USE_SOUNDBOARD),
-        ("CREATE_EVENTS", Permissions::CREATE_EVENTS),
-        ("USE_EXTERNAL_SOUNDS", Permissions::USE_EXTERNAL_SOUNDS),
-        ("SEND_VOICE_MESSAGES", Permissions::SEND_VOICE_MESSAGES),
-        (
-            "SET_VOICE_CHANNEL_STATUS",
-            Permissions::SET_VOICE_CHANNEL_STATUS,
-        ),
-        ("SEND_POLLS", Permissions::SEND_POLLS),
-        ("USE_EXTERNAL_APPS", Permissions::USE_EXTERNAL_APPS),
-    ];
-    NAMES
+    CHANNEL_PERMISSIONS
         .iter()
         .filter(|(_, bit)| bits.contains(*bit))
         .map(|(name, _)| (*name).to_string())
@@ -1005,6 +1076,47 @@ mod tests {
         tagged.tags_present = true;
         let err = authorize_edit_role(&invoker, &bot, &tagged).unwrap_err();
         assert!(err.into_tool_text().contains("managed"));
+    }
+
+    #[test]
+    fn delete_role_reuses_everyone_managed_and_hierarchy_guards() {
+        let g = guild();
+        let invoker_m = member(7, vec![10]);
+        let bot_m = member(2, vec![12]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &bot_m,
+        };
+        let everyone = g.everyone().unwrap();
+        let err = authorize_delete_role(&invoker, &bot, everyone).unwrap_err();
+        assert!(err.into_tool_text().contains("@everyone"));
+
+        let mut managed = role(15, "Bot Role", 1, Permissions::empty());
+        managed.managed = true;
+        let err = authorize_delete_role(&invoker, &bot, &managed).unwrap_err();
+        assert!(err.into_tool_text().contains("managed"));
+
+        let admin_role = g.role(11).unwrap();
+        let err = authorize_delete_role(&invoker, &bot, admin_role)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(err.contains("bot") || err.contains("your"), "{err}");
+
+        let low = role(20, "Temp", 1, Permissions::empty());
+        assert!(authorize_delete_role(&invoker, &bot, &low).is_ok());
+    }
+
+    #[test]
+    fn current_thread_and_channel_deletes_are_refused() {
+        assert!(refuse_current_thread(80, 80).is_err());
+        assert!(refuse_current_thread(81, 80).is_ok());
+        assert!(refuse_current_channel(50, 80, 50).is_err());
+        assert!(refuse_current_channel(80, 80, 50).is_err());
+        assert!(refuse_current_channel(40, 80, 50).is_ok());
     }
 
     #[test]

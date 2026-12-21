@@ -48,6 +48,8 @@ mod pending_tests {
         let admin = PendingAction::DiscordAdmin(AdminPending {
             invoker_id: 7,
             guild_id: 2,
+            channel_id: 50,
+            perm_channel_id: 50,
             summary: "Create category `Raids`.".into(),
             action: crate::discord_admin::AdminAction::CreateCategory {
                 name: "Raids".into(),
@@ -67,6 +69,8 @@ mod pending_tests {
                 AdminPending {
                     invoker_id: 7,
                     guild_id: 2,
+                    channel_id: 50,
+                    perm_channel_id: 50,
                     summary: "Create category `Raids`.".into(),
                     action: crate::discord_admin::AdminAction::CreateCategory {
                         name: "Raids".into(),
@@ -76,6 +80,8 @@ mod pending_tests {
                 AdminPending {
                     invoker_id: 7,
                     guild_id: 2,
+                    channel_id: 50,
+                    perm_channel_id: 50,
                     summary: "Create category `Ops`.".into(),
                     action: crate::discord_admin::AdminAction::CreateCategory {
                         name: "Ops".into(),

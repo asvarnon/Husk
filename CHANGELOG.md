@@ -30,16 +30,19 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ### Added
 - Discord server-management writes from one assistant turn can share a single
-  Confirm click. Related changes, such as two channel overwrites, are listed
-  together and applied in order after Confirm. A mid-batch failure stops the
-  rest and reports which steps already ran.
+  Confirm click. Related changes, such as two channel overwrites or several
+  thread deletes, are listed together and applied in order after Confirm. A
+  mid-batch failure stops the rest and reports which steps already ran.
 - Native Discord server-management tools, opted in per guild with `/server-tools`
-  (`enable`, `disable`, `status`). Reads list channels, categories, roles, and
-  overwrites. Writes create or edit categories, channels, and roles, and patch
-  one channel overwrite, after the invoker clicks Confirm. Confirm re-validates
+  (`enable`, `disable`, `status`). Reads list channels, categories, roles,
+  overwrites, and public threads. Writes create or edit categories, channels,
+  and roles, patch one channel overwrite, and delete threads, channels,
+  categories, and roles after the invoker clicks Confirm. Confirm re-validates
   guild-level and channel-level permissions, role hierarchy, and the live
-  overwrite. Manage Channels and Manage Roles are optional bot permissions,
-  needed only when a server enables these tools.
+  overwrite. Deletes refuse the current thread, the current or parent channel,
+  `@everyone`, managed roles, and roles the invoker or bot cannot manage.
+  Manage Channels, Manage Roles, and Manage Threads are optional bot
+  permissions, needed only when a server enables these tools.
 - `fetch_url` tool. The model can read a public http or https page as Markdown
   instead of relying on search snippets. HTML goes through readability
   extraction; plain text, Markdown, and JSON are returned directly. Private,
@@ -70,6 +73,9 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   OpenAI, …). Local runners ignore it. Sent on both chat and distillation.
 
 ### Fixed
+- `discord_set_channel_overwrite` now advertises the allowed channel permission
+  names as a JSON Schema `enum` on `allow`, `deny`, and `clear`, so small local
+  models do not burn tool rounds guessing those names.
 - Write tools now tell the model to call them immediately. Confirm-gated Discord
   admin tools and Raid-Helper `add_signup` no longer say the invoker "must
   Confirm", which led small models to ask in chat and skip the tool call. When

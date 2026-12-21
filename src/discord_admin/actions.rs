@@ -5,13 +5,14 @@
 
 use super::gateway::{CreateChannelRequest, EditChannelRequest, GuildAdmin, ParentEdit, RoleWrite};
 use super::policy::{
-    audit_log_reason, authorize_channel_action, authorize_edit_role, authorize_guild_action,
-    check_category_has_no_parent, check_overwrite_escalation, check_overwrite_lockout,
-    check_topic_allowed, find_overwrite, merge_overwrite, overwrite_is_empty, parse_color,
-    parse_permission_list, permission_names, require_category_parent, require_hierarchy,
+    audit_log_reason, authorize_channel_action, authorize_delete_role, authorize_edit_role,
+    authorize_guild_action, check_category_has_no_parent, check_overwrite_escalation,
+    check_overwrite_lockout, check_topic_allowed, find_overwrite, merge_overwrite,
+    overwrite_is_empty, parse_color, parse_permission_list, permission_names,
+    refuse_current_channel, refuse_current_thread, require_category_parent, require_hierarchy,
     require_member_hierarchy, resolve_category, resolve_member, resolve_role, validate_name, Actor,
     ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget,
-    PolicyError,
+    PolicyError, ThreadSnapshot,
 };
 use crate::integrations::IntegrationStore;
 use async_trait::async_trait;
@@ -31,6 +32,12 @@ pub struct AdminPending {
     /// First field so a nested payload still exposes `invoker_id` early.
     pub invoker_id: u64,
     pub guild_id: u64,
+    /// Conversation channel when the write was proposed. Confirm re-checks
+    /// current-thread and current-channel delete guards against these ids.
+    #[serde(default)]
+    pub channel_id: u64,
+    #[serde(default)]
+    pub perm_channel_id: u64,
     pub summary: String,
     pub action: AdminAction,
 }
@@ -83,6 +90,13 @@ pub fn format_batch_summary(actions: &[AdminPending]) -> String {
     }
 }
 
+/// Channel ids of the conversation that proposed a write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConversationScope {
+    pub channel_id: u64,
+    pub perm_channel_id: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AdminAction {
@@ -122,6 +136,15 @@ pub enum AdminAction {
         allow: u64,
         deny: u64,
         clear: u64,
+    },
+    DeleteThread {
+        thread_id: u64,
+    },
+    DeleteChannel {
+        channel_id: u64,
+    },
+    DeleteRole {
+        role_id: u64,
     },
 }
 
@@ -181,6 +204,7 @@ pub fn format_summary(
     action: &AdminAction,
     channels: &[ChannelSnapshot],
     guild: &GuildSnapshot,
+    threads: &[ThreadSnapshot],
 ) -> String {
     match action {
         AdminAction::CreateCategory { name, position } => match position {
@@ -321,6 +345,47 @@ pub fn format_summary(
                 join_or_none(&clear_n)
             )
         }
+        AdminAction::DeleteThread { thread_id } => {
+            let thread = threads.iter().find(|thread| thread.id == *thread_id);
+            let name = thread
+                .map(|thread| thread.name.as_str())
+                .unwrap_or("thread");
+            let parent = thread
+                .and_then(|thread| thread.parent_id)
+                .and_then(|id| channels.iter().find(|channel| channel.id == id))
+                .map(|channel| channel.name.as_str())
+                .unwrap_or("unknown");
+            format!(
+                "Delete thread `{name}` (`{thread_id}`) in `{parent}`. This deletion is permanent."
+            )
+        }
+        AdminAction::DeleteChannel { channel_id } => {
+            let channel = channels.iter().find(|channel| channel.id == *channel_id);
+            let name = channel
+                .map(|channel| channel.name.as_str())
+                .unwrap_or("channel");
+            let kind = match channel.map(|channel| channel.kind) {
+                Some(ChannelKind::Category) => "category",
+                _ => "channel",
+            };
+            let mut text = format!("Delete {kind} `{name}` (`{channel_id}`).");
+            if channel.is_some_and(|channel| channel.kind == ChannelKind::Category)
+                && channels
+                    .iter()
+                    .any(|child| child.parent_id == Some(*channel_id))
+            {
+                text.push_str(" Child channels will become uncategorized.");
+            }
+            text.push_str(" This deletion is permanent.");
+            text
+        }
+        AdminAction::DeleteRole { role_id } => {
+            let name = guild
+                .role(*role_id)
+                .map(|role| role.name.as_str())
+                .unwrap_or("role");
+            format!("Delete role `{name}` (`{role_id}`). This deletion is permanent.")
+        }
     }
 }
 
@@ -388,22 +453,48 @@ pub async fn propose(
     invoker_id: u64,
     bot_id: u64,
     action: AdminAction,
+    scope: ConversationScope,
 ) -> Result<AdminPending, PolicyError> {
     let loaded = load_guild(gateway, guild_id, invoker_id, bot_id).await?;
-    revalidate(gateway, &loaded, &action).await?;
-    let summary = format_summary(&action, &loaded.channels, &loaded.guild);
+    revalidate(gateway, &loaded, &action, scope).await?;
+    let mut threads = load_threads_for(gateway, guild_id, &action).await?;
+    if let AdminAction::DeleteThread { thread_id } = &action {
+        if !threads.iter().any(|thread| thread.id == *thread_id) {
+            if let Ok(thread) = gateway.thread(guild_id, *thread_id).await {
+                threads.push(thread);
+            }
+        }
+    }
+    let summary = format_summary(&action, &loaded.channels, &loaded.guild, &threads);
     Ok(AdminPending {
         invoker_id,
         guild_id,
+        channel_id: scope.channel_id,
+        perm_channel_id: scope.perm_channel_id,
         summary,
         action,
     })
+}
+
+async fn load_threads_for(
+    gateway: &dyn GuildAdmin,
+    guild_id: u64,
+    action: &AdminAction,
+) -> Result<Vec<ThreadSnapshot>, PolicyError> {
+    match action {
+        AdminAction::DeleteThread { .. } => gateway
+            .threads(guild_id)
+            .await
+            .map_err(|e| PolicyError::Denied(format!("could not list threads: {e}"))),
+        _ => Ok(Vec::new()),
+    }
 }
 
 async fn revalidate(
     gateway: &dyn GuildAdmin,
     loaded: &LoadedGuild,
     action: &AdminAction,
+    scope: ConversationScope,
 ) -> Result<(), PolicyError> {
     let (invoker, bot) = actors(loaded);
     match action {
@@ -526,6 +617,48 @@ async fn revalidate(
                 &patch,
             );
             check_overwrite_lockout(&invoker, &bot, channel, target, new_allow, new_deny)
+        }
+        AdminAction::DeleteThread { thread_id } => {
+            refuse_current_thread(*thread_id, scope.channel_id)?;
+            let thread = gateway
+                .thread(loaded.guild.id, *thread_id)
+                .await
+                .map_err(|_| {
+                    PolicyError::Invalid("that thread is no longer in this server".into())
+                })?;
+            if thread.private {
+                return Err(PolicyError::Denied(
+                    "private threads cannot be deleted with these tools".into(),
+                ));
+            }
+            authorize_guild_action(&invoker, &bot, Permissions::MANAGE_THREADS)?;
+            if let Some(parent_id) = thread.parent_id {
+                if let Some(parent) = loaded
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == parent_id)
+                {
+                    authorize_channel_action(&invoker, &bot, parent, Permissions::MANAGE_THREADS)?;
+                }
+            }
+            Ok(())
+        }
+        AdminAction::DeleteChannel { channel_id } => {
+            refuse_current_channel(*channel_id, scope.channel_id, scope.perm_channel_id)?;
+            let channel = loaded
+                .channels
+                .iter()
+                .find(|channel| channel.id == *channel_id)
+                .ok_or_else(|| {
+                    PolicyError::Invalid("that channel is no longer in this server".into())
+                })?;
+            authorize_channel_action(&invoker, &bot, channel, Permissions::MANAGE_CHANNELS)
+        }
+        AdminAction::DeleteRole { role_id } => {
+            let role = loaded.guild.role(*role_id).ok_or_else(|| {
+                PolicyError::Invalid("that role is no longer in this server".into())
+            })?;
+            authorize_delete_role(&invoker, &bot, role)
         }
     }
 }
@@ -718,7 +851,16 @@ async fn execute_one(
         ));
     }
     let loaded = load_guild(gateway, pending.guild_id, pending.invoker_id, bot_id).await?;
-    revalidate(gateway, &loaded, &pending.action).await?;
+    revalidate(
+        gateway,
+        &loaded,
+        &pending.action,
+        ConversationScope {
+            channel_id: pending.channel_id,
+            perm_channel_id: pending.perm_channel_id,
+        },
+    )
+    .await?;
     limit
         .count_write(pending.guild_id)
         .await
@@ -941,6 +1083,53 @@ async fn apply(
                     .map_err(|e| PolicyError::Denied(e.to_string()))?;
                 Ok(format!("Updated the overwrite on `{}`.", channel.name))
             }
+        }
+        AdminAction::DeleteThread { thread_id } => {
+            let thread = gateway
+                .thread(pending.guild_id, *thread_id)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            gateway
+                .delete_channel(*thread_id, reason)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!(
+                "Deleted thread `{}` (`{}`).",
+                thread.name, thread.id
+            ))
+        }
+        AdminAction::DeleteChannel { channel_id } => {
+            let channel = gateway
+                .channel(pending.guild_id, *channel_id)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            gateway
+                .delete_channel(*channel_id, reason)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!(
+                "Deleted {} `{}` (`{}`).",
+                if channel.kind == ChannelKind::Category {
+                    "category"
+                } else {
+                    "channel"
+                },
+                channel.name,
+                channel.id
+            ))
+        }
+        AdminAction::DeleteRole { role_id } => {
+            let name = gateway
+                .guild(pending.guild_id)
+                .await
+                .ok()
+                .and_then(|guild| guild.role(*role_id).map(|role| role.name.clone()))
+                .unwrap_or_else(|| "role".into());
+            gateway
+                .delete_role(pending.guild_id, *role_id, reason)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!("Deleted role `{name}` (`{role_id}`)."))
         }
     }
 }

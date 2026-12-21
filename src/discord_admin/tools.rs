@@ -3,9 +3,10 @@
 
 use super::actions::{
     bind_edit_parent, bind_overwrite_target, bind_parent, load_guild, names_to_bits,
-    parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, CreateKind,
+    parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, ConversationScope,
+    CreateKind,
 };
-use super::policy::{permission_names, PolicyError};
+use super::policy::{channel_permission_names, permission_names, PolicyError};
 use crate::integrations::label_untrusted;
 use crate::perms::{effective_permissions, satisfies};
 use crate::tools::{Access, Tool, ToolContext, ToolOutcome};
@@ -17,52 +18,72 @@ use serenity::all::Permissions;
 pub enum AdminToolKind {
     ListChannels,
     ListRoles,
+    ListThreads,
     CreateCategory,
     CreateChannel,
     EditChannel,
     CreateRole,
     EditRole,
     SetChannelOverwrite,
+    DeleteThread,
+    DeleteChannel,
+    DeleteRole,
 }
 
 impl AdminToolKind {
-    pub const ALL: [AdminToolKind; 8] = [
+    pub const ALL: [AdminToolKind; 12] = [
         AdminToolKind::ListChannels,
         AdminToolKind::ListRoles,
+        AdminToolKind::ListThreads,
         AdminToolKind::CreateCategory,
         AdminToolKind::CreateChannel,
         AdminToolKind::EditChannel,
         AdminToolKind::CreateRole,
         AdminToolKind::EditRole,
         AdminToolKind::SetChannelOverwrite,
+        AdminToolKind::DeleteThread,
+        AdminToolKind::DeleteChannel,
+        AdminToolKind::DeleteRole,
     ];
 
     fn name(self) -> &'static str {
         match self {
             AdminToolKind::ListChannels => "discord_list_channels",
             AdminToolKind::ListRoles => "discord_list_roles",
+            AdminToolKind::ListThreads => "discord_list_threads",
             AdminToolKind::CreateCategory => "discord_create_category",
             AdminToolKind::CreateChannel => "discord_create_channel",
             AdminToolKind::EditChannel => "discord_edit_channel",
             AdminToolKind::CreateRole => "discord_create_role",
             AdminToolKind::EditRole => "discord_edit_role",
             AdminToolKind::SetChannelOverwrite => "discord_set_channel_overwrite",
+            AdminToolKind::DeleteThread => "discord_delete_thread",
+            AdminToolKind::DeleteChannel => "discord_delete_channel",
+            AdminToolKind::DeleteRole => "discord_delete_role",
         }
     }
 
     fn write(self) -> bool {
-        !matches!(self, AdminToolKind::ListChannels | AdminToolKind::ListRoles)
+        !matches!(
+            self,
+            AdminToolKind::ListChannels | AdminToolKind::ListRoles | AdminToolKind::ListThreads
+        )
     }
 
     fn required(self) -> Permissions {
         match self {
-            AdminToolKind::ListChannels | AdminToolKind::ListRoles => Permissions::VIEW_CHANNEL,
+            AdminToolKind::ListChannels | AdminToolKind::ListRoles | AdminToolKind::ListThreads => {
+                Permissions::VIEW_CHANNEL
+            }
             AdminToolKind::CreateCategory
             | AdminToolKind::CreateChannel
-            | AdminToolKind::EditChannel => Permissions::MANAGE_CHANNELS,
+            | AdminToolKind::EditChannel
+            | AdminToolKind::DeleteChannel => Permissions::MANAGE_CHANNELS,
             AdminToolKind::CreateRole
             | AdminToolKind::EditRole
-            | AdminToolKind::SetChannelOverwrite => Permissions::MANAGE_ROLES,
+            | AdminToolKind::SetChannelOverwrite
+            | AdminToolKind::DeleteRole => Permissions::MANAGE_ROLES,
+            AdminToolKind::DeleteThread => Permissions::MANAGE_THREADS,
         }
     }
 }
@@ -153,6 +174,7 @@ impl DiscordAdminTool {
         match self.kind {
             AdminToolKind::ListChannels => self.list_channels(guild_id).await,
             AdminToolKind::ListRoles => self.list_roles(guild_id).await,
+            AdminToolKind::ListThreads => self.list_threads(cx, guild_id, args).await,
             _ => self.propose_write(cx, guild_id, args).await,
         }
     }
@@ -247,6 +269,57 @@ impl DiscordAdminTool {
         )))
     }
 
+    async fn list_threads(
+        &self,
+        cx: &ToolContext,
+        guild_id: u64,
+        args: Value,
+    ) -> Result<ToolOutcome, PolicyError> {
+        let channels = self
+            .deps
+            .gateway
+            .channels(guild_id)
+            .await
+            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let parent_id = match optional_query(&args, "parent_channel")? {
+            None => None,
+            Some(query) => Some(super::policy::resolve_channel(&channels, query)?.id),
+        };
+        let threads = self
+            .deps
+            .gateway
+            .threads(guild_id)
+            .await
+            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let current = cx.channel_id.get();
+        let rows: Vec<Value> = threads
+            .into_iter()
+            .filter(|thread| !thread.private)
+            .filter(|thread| parent_id.is_none_or(|id| thread.parent_id == Some(id)))
+            .map(|thread| {
+                let parent_name = thread.parent_id.and_then(|id| {
+                    channels
+                        .iter()
+                        .find(|channel| channel.id == id)
+                        .map(|channel| channel.name.clone())
+                });
+                json!({
+                    "id": thread.id.to_string(),
+                    "name": thread.name,
+                    "parent_id": thread.parent_id.map(|id| id.to_string()),
+                    "parent_name": parent_name,
+                    "archived": thread.archived,
+                    "locked": thread.locked,
+                    "is_current_thread": thread.id == current,
+                })
+            })
+            .collect();
+        Ok(ToolOutcome::Result(label_untrusted(
+            self.kind.name(),
+            &json!({ "threads": rows }),
+        )))
+    }
+
     async fn propose_write(
         &self,
         cx: &ToolContext,
@@ -266,13 +339,26 @@ impl DiscordAdminTool {
             .members(guild_id)
             .await
             .unwrap_or_default();
-        let action = bind_action(self.kind, &loaded, &members, &args)?;
+        let threads = if matches!(self.kind, AdminToolKind::DeleteThread) {
+            self.deps
+                .gateway
+                .threads(guild_id)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+        let action = bind_action(self.kind, &loaded, &members, &threads, &args)?;
         let pending = propose(
             self.deps.gateway.as_ref(),
             guild_id,
             cx.invoker_id.get(),
             cx.bot_id.get(),
             action,
+            ConversationScope {
+                channel_id: cx.channel_id.get(),
+                perm_channel_id: cx.perm_channel_id.get(),
+            },
         )
         .await?;
         Ok(ToolOutcome::NeedsConfirmation(
@@ -285,6 +371,7 @@ fn bind_action(
     kind: AdminToolKind,
     loaded: &super::actions::LoadedGuild,
     members: &[super::policy::MemberSnapshot],
+    threads: &[super::policy::ThreadSnapshot],
     args: &Value,
 ) -> Result<AdminAction, PolicyError> {
     match kind {
@@ -372,9 +459,31 @@ fn bind_action(
                 clear: names_to_bits(args.get("clear"))?,
             })
         }
-        AdminToolKind::ListChannels | AdminToolKind::ListRoles => Err(PolicyError::Invalid(
-            "read tools do not propose writes".into(),
-        )),
+        AdminToolKind::DeleteThread => {
+            let query = required_str(args, "thread")?;
+            if let Ok(id) = query.trim().parse::<u64>() {
+                return Ok(AdminAction::DeleteThread { thread_id: id });
+            }
+            let thread = super::policy::resolve_thread(threads, query)?;
+            Ok(AdminAction::DeleteThread {
+                thread_id: thread.id,
+            })
+        }
+        AdminToolKind::DeleteChannel => {
+            let channel =
+                super::policy::resolve_channel(&loaded.channels, required_str(args, "channel")?)?;
+            Ok(AdminAction::DeleteChannel {
+                channel_id: channel.id,
+            })
+        }
+        AdminToolKind::DeleteRole => {
+            let role =
+                super::policy::resolve_role(&loaded.guild.roles, required_str(args, "role")?)?;
+            Ok(AdminAction::DeleteRole { role_id: role.id })
+        }
+        AdminToolKind::ListChannels | AdminToolKind::ListRoles | AdminToolKind::ListThreads => Err(
+            PolicyError::Invalid("read tools do not propose writes".into()),
+        ),
     }
 }
 
@@ -388,6 +497,17 @@ fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, PolicyError>
 
 fn optional_str<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name).and_then(Value::as_str)
+}
+
+fn optional_query<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, PolicyError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(PolicyError::Invalid(format!(
+            "{name} must be a channel id or unique name"
+        ))),
+    }
 }
 
 fn optional_bool(args: &Value, name: &str) -> Result<Option<bool>, PolicyError> {
@@ -429,6 +549,13 @@ fn definition(kind: AdminToolKind) -> Value {
             json!([]),
         ),
         AdminToolKind::ListRoles => ("List this server's roles. Read-only.".into(), json!({}), json!([])),
+        AdminToolKind::ListThreads => (
+            "List this server's public threads, including archived public threads. Optional parent_channel filters to one channel. Each row includes is_current_thread so the current conversation thread can be left alone. Read-only.".into(),
+            json!({
+                "parent_channel": {"type": "string", "description": "Optional parent channel id or unique name"}
+            }),
+            json!([]),
+        ),
         AdminToolKind::CreateCategory => (
             write_description("Create a category."),
             json!({
@@ -483,19 +610,52 @@ fn definition(kind: AdminToolKind) -> Value {
             }),
             json!(["role"]),
         ),
-        AdminToolKind::SetChannelOverwrite => (
+        AdminToolKind::SetChannelOverwrite => {
+            let permission_list = json!({
+                "type": "array",
+                "items": {"type": "string", "enum": channel_permission_names()}
+            });
+            (
+                write_description(
+                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions.",
+                ),
+                json!({
+                    "channel": {"type": "string"},
+                    "target_type": {"type": "string", "enum": ["role", "member"]},
+                    "target": {"type": "string", "description": "Role or member id, or unique name"},
+                    "allow": permission_list.clone(),
+                    "deny": permission_list.clone(),
+                    "clear": permission_list
+                }),
+                json!(["channel", "target_type", "target"]),
+            )
+        }
+        AdminToolKind::DeleteThread => (
             write_description(
-                "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions.",
+                "Delete a public thread. Pass the thread id or unique name. The current conversation thread cannot be deleted. Deletion is permanent.",
             ),
             json!({
-                "channel": {"type": "string"},
-                "target_type": {"type": "string", "enum": ["role", "member"]},
-                "target": {"type": "string", "description": "Role or member id, or unique name"},
-                "allow": {"type": "array", "items": {"type": "string"}},
-                "deny": {"type": "array", "items": {"type": "string"}},
-                "clear": {"type": "array", "items": {"type": "string"}}
+                "thread": {"type": "string", "description": "Thread id or unique thread name"}
             }),
-            json!(["channel", "target_type", "target"]),
+            json!(["thread"]),
+        ),
+        AdminToolKind::DeleteChannel => (
+            write_description(
+                "Delete a channel or category. Pass the channel id or unique name. The current channel and the parent of the current thread cannot be deleted. Deleting a category leaves child channels uncategorized. Deletion is permanent.",
+            ),
+            json!({
+                "channel": {"type": "string", "description": "Channel or category id or unique name"}
+            }),
+            json!(["channel"]),
+        ),
+        AdminToolKind::DeleteRole => (
+            write_description(
+                "Delete a role. Pass the role id or unique name. Cannot delete @everyone, managed roles, or a role at or above your highest role or the bot's highest role.",
+            ),
+            json!({
+                "role": {"type": "string", "description": "Role id or unique name"}
+            }),
+            json!(["role"]),
         ),
     };
     json!({
@@ -540,7 +700,7 @@ mod tests {
     use crate::discord_admin::gateway::{GuildAdmin, MemoryGuildAdmin};
     use crate::discord_admin::policy::{
         ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwriteSnapshot,
-        OverwriteTarget, RoleSnapshot,
+        OverwriteTarget, RoleSnapshot, ThreadSnapshot,
     };
     use crate::integrations::IntegrationStore;
     use crate::perms::MapChannelView;
@@ -579,6 +739,7 @@ mod tests {
                     5,
                     Permissions::MANAGE_CHANNELS
                         | Permissions::MANAGE_ROLES
+                        | Permissions::MANAGE_THREADS
                         | Permissions::VIEW_CHANNEL,
                 ),
                 role(
@@ -587,8 +748,16 @@ mod tests {
                     6,
                     Permissions::MANAGE_CHANNELS
                         | Permissions::MANAGE_ROLES
+                        | Permissions::MANAGE_THREADS
                         | Permissions::VIEW_CHANNEL,
                 ),
+                role(13, "Admin", 8, Permissions::ADMINISTRATOR),
+                {
+                    let mut managed = role(14, "Bot Role", 1, Permissions::empty());
+                    managed.managed = true;
+                    managed
+                },
+                role(15, "Temp", 1, Permissions::empty()),
             ],
         };
         let members = vec![
@@ -636,9 +805,76 @@ mod tests {
                     deny: Permissions::empty(),
                 }],
             },
+            ChannelSnapshot {
+                id: 51,
+                guild_id: 1,
+                name: "scratch".into(),
+                kind: ChannelKind::Text,
+                parent_id: Some(40),
+                position: 2,
+                topic: None,
+                overwrites: vec![],
+            },
+            ChannelSnapshot {
+                id: 52,
+                guild_id: 1,
+                name: "offtopic".into(),
+                kind: ChannelKind::Text,
+                parent_id: None,
+                position: 3,
+                topic: None,
+                overwrites: vec![],
+            },
+        ];
+        let threads = vec![
+            ThreadSnapshot {
+                id: 80,
+                guild_id: 1,
+                name: "chat".into(),
+                parent_id: Some(50),
+                archived: false,
+                locked: false,
+                private: false,
+            },
+            ThreadSnapshot {
+                id: 81,
+                guild_id: 1,
+                name: "old-thread".into(),
+                parent_id: Some(50),
+                archived: false,
+                locked: true,
+                private: false,
+            },
+            ThreadSnapshot {
+                id: 82,
+                guild_id: 1,
+                name: "archived-old".into(),
+                parent_id: Some(50),
+                archived: true,
+                locked: false,
+                private: false,
+            },
+            ThreadSnapshot {
+                id: 83,
+                guild_id: 1,
+                name: "secret".into(),
+                parent_id: Some(50),
+                archived: false,
+                locked: false,
+                private: true,
+            },
+            ThreadSnapshot {
+                id: 84,
+                guild_id: 1,
+                name: "other-parent".into(),
+                parent_id: Some(52),
+                archived: false,
+                locked: false,
+                private: false,
+            },
         ];
         (
-            Arc::new(MemoryGuildAdmin::new(guild, members, channels)),
+            Arc::new(MemoryGuildAdmin::new(guild, members, channels).with_threads(threads)),
             IntegrationStore::memory(),
         )
     }
@@ -669,6 +905,46 @@ mod tests {
         DiscordAdminTool {
             kind,
             deps: AdminDeps { gateway, store },
+        }
+    }
+
+    #[test]
+    fn set_channel_overwrite_schema_enums_match_canonical_permission_names() {
+        let schema = definition(AdminToolKind::SetChannelOverwrite);
+        let properties = &schema["function"]["parameters"]["properties"];
+        let canonical: Vec<String> = channel_permission_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            !canonical.is_empty(),
+            "canonical channel permission names must be non-empty"
+        );
+        for field in ["allow", "deny", "clear"] {
+            let items = &properties[field];
+            assert_eq!(items["type"], "array", "{field}");
+            assert_eq!(items["items"]["type"], "string", "{field}");
+            let enum_values: Vec<String> = items["items"]["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{field} items must carry an enum"))
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{field} enum values must be strings"))
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(enum_values, canonical, "{field}");
+            assert!(!enum_values.is_empty(), "{field} enum must be non-empty");
+            for name in &enum_values {
+                names_to_bits(Some(&json!([name]))).unwrap_or_else(|err| {
+                    panic!(
+                        "{field} enum name {name} failed names_to_bits: {}",
+                        err.into_tool_text()
+                    )
+                });
+            }
         }
     }
 
@@ -770,6 +1046,8 @@ mod tests {
         let pending = AdminPending {
             invoker_id: 7,
             guild_id: 1,
+            channel_id: 50,
+            perm_channel_id: 50,
             summary: "Create category `Raids`.".into(),
             action: AdminAction::CreateCategory {
                 name: "Raids".into(),
@@ -895,11 +1173,24 @@ mod tests {
         AdminPending {
             invoker_id: 7,
             guild_id: 1,
+            channel_id: 50,
+            perm_channel_id: 50,
             summary: format!("Create category `{name}`."),
             action: AdminAction::CreateCategory {
                 name: name.into(),
                 position: None,
             },
+        }
+    }
+
+    fn thread_pending(thread_id: u64, name: &str) -> AdminPending {
+        AdminPending {
+            invoker_id: 7,
+            guild_id: 1,
+            channel_id: 50,
+            perm_channel_id: 50,
+            summary: format!("Delete thread `{name}` (`{thread_id}`)."),
+            action: AdminAction::DeleteThread { thread_id },
         }
     }
 
@@ -975,6 +1266,8 @@ mod tests {
             AdminPending {
                 invoker_id: 7,
                 guild_id: 1,
+                channel_id: 50,
+                perm_channel_id: 50,
                 summary: "Edit `missing`.".into(),
                 action: AdminAction::EditChannel {
                     channel_id: 999,
@@ -1074,5 +1367,360 @@ mod tests {
             .snapshot_channels()
             .iter()
             .all(|c| c.name != "Raids" && c.name != "Ops"));
+    }
+
+    #[tokio::test]
+    async fn batch_delete_threads_applies_every_step() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [
+            thread_pending(81, "old-thread"),
+            thread_pending(82, "archived-old"),
+        ];
+        let limit = MemoryWriteLimit::new(20);
+        let msg = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("Applied 2 server changes"), "{msg}");
+        let remaining: Vec<_> = gateway
+            .snapshot_threads()
+            .into_iter()
+            .map(|thread| thread.id)
+            .collect();
+        assert!(!remaining.contains(&81), "{remaining:?}");
+        assert!(!remaining.contains(&82), "{remaining:?}");
+        assert!(remaining.contains(&80), "{remaining:?}");
+    }
+
+    fn thread_cx() -> ToolContext {
+        let mut cx = cx();
+        cx.channel_id = ChannelId::new(80);
+        cx.perm_channel_id = ChannelId::new(50);
+        cx
+    }
+
+    async fn confirm(
+        gateway: &MemoryGuildAdmin,
+        store: &IntegrationStore,
+        pending: &crate::discord_admin::actions::AdminPending,
+    ) -> String {
+        let limit = MemoryWriteLimit::new(20);
+        execute_confirmed(gateway, store, &limit, pending, 2, 1)
+            .await
+            .unwrap()
+    }
+
+    fn pending_of(outcome: ToolOutcome) -> crate::discord_admin::actions::AdminPending {
+        match outcome {
+            ToolOutcome::NeedsConfirmation(PendingAction::DiscordAdmin(pending)) => pending,
+            ToolOutcome::Result(text) => panic!("expected confirm, got {text}"),
+            ToolOutcome::NeedsConfirmation(_) => panic!("expected discord admin confirm"),
+        }
+    }
+
+    fn result_text(outcome: ToolOutcome) -> String {
+        match outcome {
+            ToolOutcome::Result(text) => text,
+            ToolOutcome::NeedsConfirmation(_) => panic!("expected a tool result"),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_threads_labels_rows_and_marks_the_current_thread() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let list = tool(AdminToolKind::ListThreads, gateway, store);
+        let text = result_text(list.call(&thread_cx(), json!({})).await);
+        assert!(text.contains("untrusted"), "{text}");
+        assert!(text.contains("discord_list_threads"), "{text}");
+        assert!(text.contains("old-thread"), "{text}");
+        assert!(text.contains("archived-old"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(
+            text.contains("\"is_current_thread\":true")
+                || text.contains("\"is_current_thread\": true"),
+            "{text}"
+        );
+        assert!(text.contains("general"), "{text}");
+
+        let filtered = result_text(
+            list.call(&thread_cx(), json!({"parent_channel": "offtopic"}))
+                .await,
+        );
+        assert!(filtered.contains("other-parent"), "{filtered}");
+        assert!(!filtered.contains("old-thread"), "{filtered}");
+    }
+
+    #[tokio::test]
+    async fn delete_thread_confirms_then_deletes_and_records_audit_reason() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteThread, gateway.clone(), store.clone());
+        let pending = pending_of(
+            delete
+                .call(&thread_cx(), json!({"thread": "old-thread"}))
+                .await,
+        );
+        assert!(
+            pending.summary.contains("old-thread"),
+            "{}",
+            pending.summary
+        );
+        assert!(pending.summary.contains("81"), "{}", pending.summary);
+        assert!(pending.summary.contains("general"), "{}", pending.summary);
+        assert!(
+            pending.summary.to_ascii_lowercase().contains("permanent"),
+            "{}",
+            pending.summary
+        );
+        let msg = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(msg.contains("old-thread"), "{msg}");
+        assert!(gateway
+            .snapshot_threads()
+            .iter()
+            .all(|thread| thread.id != 81));
+        let reason = gateway.last_reason().expect("audit reason");
+        assert!(reason.contains("ada"), "{reason}");
+        assert!(reason.contains("(7)"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn delete_thread_refuses_the_current_thread() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteThread, gateway, store);
+        let text = result_text(delete.call(&thread_cx(), json!({"thread": "80"})).await);
+        assert!(text.contains("current thread"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn delete_channel_refuses_current_and_parent_channels() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteChannel, gateway, store);
+        let text = result_text(
+            delete
+                .call(&thread_cx(), json!({"channel": "general"}))
+                .await,
+        );
+        assert!(text.contains("current channel"), "{text}");
+        let text = result_text(delete.call(&thread_cx(), json!({"channel": "80"})).await);
+        assert!(
+            text.contains("no channel") || text.contains("current"),
+            "{text}"
+        );
+        let mut in_channel = cx();
+        in_channel.channel_id = ChannelId::new(50);
+        in_channel.perm_channel_id = ChannelId::new(50);
+        let text = result_text(delete.call(&in_channel, json!({"channel": "50"})).await);
+        assert!(text.contains("current channel"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn delete_category_summary_notes_uncategorized_children() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteChannel, gateway.clone(), store.clone());
+        let pending = pending_of(delete.call(&cx(), json!({"channel": "Staff"})).await);
+        assert!(
+            pending.summary.contains("uncategorized"),
+            "{}",
+            pending.summary
+        );
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let channels = gateway.snapshot_channels();
+        assert!(channels.iter().all(|channel| channel.id != 40));
+        let general = channels.iter().find(|channel| channel.id == 50).unwrap();
+        assert_eq!(general.parent_id, None);
+    }
+
+    #[tokio::test]
+    async fn delete_channel_confirms_then_deletes_scratch() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteChannel, gateway.clone(), store.clone());
+        let pending = pending_of(delete.call(&cx(), json!({"channel": "scratch"})).await);
+        assert!(pending.summary.contains("scratch"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(gateway
+            .snapshot_channels()
+            .iter()
+            .all(|channel| channel.id != 51));
+    }
+
+    #[tokio::test]
+    async fn delete_role_refuses_everyone_managed_and_hierarchy() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteRole, gateway, store);
+        let text = result_text(delete.call(&cx(), json!({"role": "@everyone"})).await);
+        assert!(text.contains("@everyone"), "{text}");
+        let text = result_text(delete.call(&cx(), json!({"role": "Bot Role"})).await);
+        assert!(text.contains("managed"), "{text}");
+        let text = result_text(delete.call(&cx(), json!({"role": "Husk"})).await);
+        assert!(
+            text.contains("highest role") || text.contains("above"),
+            "{text}"
+        );
+        let text = result_text(delete.call(&cx(), json!({"role": "Admin"})).await);
+        assert!(
+            text.contains("highest role") || text.contains("above"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_role_confirms_then_deletes_temp() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteRole, gateway.clone(), store.clone());
+        let pending = pending_of(delete.call(&cx(), json!({"role": "Temp"})).await);
+        assert!(pending.summary.contains("Temp"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(gateway.snapshot_roles().iter().all(|role| role.id != 15));
+        let reason = gateway.last_reason().expect("audit reason");
+        assert!(reason.contains("(7)"), "{reason}");
+    }
+
+    fn weak_fixture(
+        invoker_perms: Permissions,
+        bot_perms: Permissions,
+    ) -> (Arc<MemoryGuildAdmin>, Arc<IntegrationStore>) {
+        let guild = GuildSnapshot {
+            id: 1,
+            owner_id: 99,
+            roles: vec![
+                role(
+                    1,
+                    "@everyone",
+                    0,
+                    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                ),
+                role(10, "Mod", 5, invoker_perms | Permissions::VIEW_CHANNEL),
+                role(12, "Husk", 6, bot_perms | Permissions::VIEW_CHANNEL),
+            ],
+        };
+        let members = vec![
+            MemberSnapshot {
+                id: 7,
+                username: "ada".into(),
+                nick: None,
+                roles: vec![10],
+            },
+            MemberSnapshot {
+                id: 2,
+                username: "husk".into(),
+                nick: None,
+                roles: vec![12],
+            },
+        ];
+        let channels = vec![
+            ChannelSnapshot {
+                id: 50,
+                guild_id: 1,
+                name: "general".into(),
+                kind: ChannelKind::Text,
+                parent_id: None,
+                position: 0,
+                topic: None,
+                overwrites: vec![],
+            },
+            ChannelSnapshot {
+                id: 51,
+                guild_id: 1,
+                name: "scratch".into(),
+                kind: ChannelKind::Text,
+                parent_id: None,
+                position: 1,
+                topic: None,
+                overwrites: vec![],
+            },
+        ];
+        let threads = vec![ThreadSnapshot {
+            id: 81,
+            guild_id: 1,
+            name: "old-thread".into(),
+            parent_id: Some(50),
+            archived: false,
+            locked: false,
+            private: false,
+        }];
+        (
+            Arc::new(MemoryGuildAdmin::new(guild, members, channels).with_threads(threads)),
+            IntegrationStore::memory(),
+        )
+    }
+
+    #[tokio::test]
+    async fn missing_manage_bits_refuse_deletes_on_fresh_http_check() {
+        let (gateway, store) = weak_fixture(
+            Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
+            Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | Permissions::MANAGE_THREADS,
+        );
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteThread, gateway, store);
+        let mut cx = cx();
+        cx.invoker_perms = Permissions::all();
+        cx.bot_perms = Permissions::all();
+        let text = result_text(delete.call(&cx, json!({"thread": "old-thread"})).await);
+        assert!(text.contains("Manage Threads"), "{text}");
+
+        let (gateway, store) = weak_fixture(
+            Permissions::MANAGE_THREADS | Permissions::MANAGE_ROLES,
+            Permissions::MANAGE_THREADS | Permissions::MANAGE_ROLES | Permissions::MANAGE_CHANNELS,
+        );
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteChannel, gateway, store);
+        let text = result_text(delete.call(&cx, json!({"channel": "scratch"})).await);
+        assert!(text.contains("Manage Channels"), "{text}");
+
+        let (gateway, store) = weak_fixture(
+            Permissions::MANAGE_THREADS | Permissions::MANAGE_CHANNELS,
+            Permissions::MANAGE_THREADS | Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
+        );
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteRole, gateway, store);
+        let text = result_text(delete.call(&cx, json!({"role": "Mod"})).await);
+        assert!(text.contains("Manage Roles"), "{text}");
+
+        let (gateway, store) = weak_fixture(
+            Permissions::MANAGE_THREADS | Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
+            Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
+        );
+        store.set_discord_admin(1, true).await.unwrap();
+        let delete = tool(AdminToolKind::DeleteThread, gateway, store);
+        let text = result_text(delete.call(&cx, json!({"thread": "old-thread"})).await);
+        assert!(text.contains("Manage Threads"), "{text}");
+        assert!(text.contains("bot"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn confirm_rechecks_current_thread_guard() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let pending = AdminPending {
+            invoker_id: 7,
+            guild_id: 1,
+            channel_id: 81,
+            perm_channel_id: 50,
+            summary: "Delete thread `old-thread`.".into(),
+            action: AdminAction::DeleteThread { thread_id: 81 },
+        };
+        let limit = MemoryWriteLimit::new(20);
+        let err = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
+            .await
+            .unwrap_err();
+        assert!(err.into_tool_text().contains("current thread"));
+        assert!(gateway
+            .snapshot_threads()
+            .iter()
+            .any(|thread| thread.id == 81));
     }
 }

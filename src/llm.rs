@@ -549,6 +549,8 @@ mod tests {
                 crate::discord_admin::AdminPending {
                     invoker_id: 7,
                     guild_id: 1,
+                    channel_id: 50,
+                    perm_channel_id: 50,
                     summary: format!("Create category `{label}`."),
                     action: crate::discord_admin::AdminAction::CreateCategory {
                         name: label.into(),
