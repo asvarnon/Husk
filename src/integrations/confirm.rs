@@ -266,6 +266,8 @@ mod tests {
             action: PendingAction::DiscordAdmin(crate::discord_admin::AdminPending {
                 guild_id: 1,
                 invoker_id: 7,
+                channel_id: 50,
+                perm_channel_id: 50,
                 summary: "Create category `Raids`.".into(),
                 action: crate::discord_admin::AdminAction::CreateCategory {
                     name: "Raids".into(),

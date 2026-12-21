@@ -6,12 +6,12 @@
 
 use super::policy::{
     ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwriteSnapshot,
-    OverwriteTarget, RoleSnapshot,
+    OverwriteTarget, RoleSnapshot, ThreadSnapshot,
 };
 use async_trait::async_trait;
 use serenity::all::{
-    Channel, ChannelId, ChannelType, CreateChannel, EditChannel, EditRole, GuildId, Http,
-    PermissionOverwriteType, RoleId, TargetId, UserId,
+    Channel, ChannelId, ChannelType, CreateChannel, EditChannel, EditRole, GuildChannel, GuildId,
+    Http, PermissionOverwriteType, RoleId, TargetId, UserId,
 };
 use std::sync::Arc;
 #[cfg(test)]
@@ -78,6 +78,10 @@ pub trait GuildAdmin: Send + Sync {
         guild_id: u64,
         channel_id: u64,
     ) -> Result<ChannelSnapshot, GatewayError>;
+    /// Active public threads, plus public archived threads from text, news, and
+    /// forum parents. Private threads are omitted.
+    async fn threads(&self, guild_id: u64) -> Result<Vec<ThreadSnapshot>, GatewayError>;
+    async fn thread(&self, guild_id: u64, thread_id: u64) -> Result<ThreadSnapshot, GatewayError>;
 
     async fn create_channel(
         &self,
@@ -121,6 +125,15 @@ pub trait GuildAdmin: Send + Sync {
         &self,
         channel_id: u64,
         target: OverwriteTarget,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn delete_channel(&self, channel_id: u64, reason: &str) -> Result<(), GatewayError>;
+
+    async fn delete_role(
+        &self,
+        guild_id: u64,
+        role_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError>;
 }
@@ -184,6 +197,50 @@ impl GuildAdmin for SerenityGuildAdmin {
             Channel::Guild(gc) if gc.guild_id.get() == guild_id => Ok(channel_from_serenity(&gc)),
             Channel::Guild(_) => Err(GatewayError("channel is not in this server".into())),
             _ => Err(GatewayError("channel is not a guild channel".into())),
+        }
+    }
+
+    async fn threads(&self, guild_id: u64) -> Result<Vec<ThreadSnapshot>, GatewayError> {
+        let mut by_id = std::collections::BTreeMap::new();
+        let active = self
+            .http
+            .get_guild_active_threads(GuildId::new(guild_id))
+            .await?;
+        for channel in &active.threads {
+            if let Some(thread) = thread_from_serenity(channel, guild_id) {
+                if !thread.private {
+                    by_id.insert(thread.id, thread);
+                }
+            }
+        }
+        let channels = self.http.get_channels(GuildId::new(guild_id)).await?;
+        for channel in &channels {
+            if !hosts_public_threads(channel.kind) {
+                continue;
+            }
+            match archived_public_threads(self.http.as_ref(), channel.id, guild_id).await {
+                Ok(archived) => {
+                    for thread in archived {
+                        by_id.entry(thread.id).or_insert(thread);
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    async fn thread(&self, guild_id: u64, thread_id: u64) -> Result<ThreadSnapshot, GatewayError> {
+        match ChannelId::new(thread_id)
+            .to_channel(self.http.as_ref())
+            .await?
+        {
+            Channel::Guild(gc) => thread_from_serenity(&gc, guild_id)
+                .filter(|thread| !thread.private)
+                .ok_or_else(|| {
+                    GatewayError("channel is not a public thread in this server".into())
+                }),
+            _ => Err(GatewayError("channel is not a guild thread".into())),
         }
     }
 
@@ -310,6 +367,25 @@ impl GuildAdmin for SerenityGuildAdmin {
             .await?;
         Ok(())
     }
+
+    async fn delete_channel(&self, channel_id: u64, reason: &str) -> Result<(), GatewayError> {
+        self.http
+            .delete_channel(ChannelId::new(channel_id), Some(reason))
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_role(
+        &self,
+        guild_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .delete_role(GuildId::new(guild_id), RoleId::new(role_id), Some(reason))
+            .await?;
+        Ok(())
+    }
 }
 
 fn overwrite_ids(target: OverwriteTarget) -> (TargetId, u8) {
@@ -410,6 +486,82 @@ fn kind_from_serenity(kind: ChannelType) -> ChannelKind {
     }
 }
 
+fn hosts_public_threads(kind: ChannelType) -> bool {
+    matches!(
+        kind,
+        ChannelType::Text | ChannelType::News | ChannelType::Forum
+    )
+}
+
+fn is_public_thread(kind: ChannelType) -> bool {
+    matches!(kind, ChannelType::PublicThread | ChannelType::NewsThread)
+}
+
+fn thread_from_serenity(channel: &GuildChannel, guild_id: u64) -> Option<ThreadSnapshot> {
+    if channel.guild_id.get() != guild_id {
+        return None;
+    }
+    let private = match channel.kind {
+        ChannelType::PrivateThread => true,
+        kind if is_public_thread(kind) => false,
+        _ => return None,
+    };
+    let (archived, locked) = channel
+        .thread_metadata
+        .map(|meta| (meta.archived, meta.locked))
+        .unwrap_or((false, false));
+    Some(ThreadSnapshot {
+        id: channel.id.get(),
+        guild_id,
+        name: channel.name.clone(),
+        parent_id: channel.parent_id.map(|id| id.get()),
+        archived,
+        locked,
+        private,
+    })
+}
+
+async fn archived_public_threads(
+    http: &Http,
+    parent_id: ChannelId,
+    guild_id: u64,
+) -> Result<Vec<ThreadSnapshot>, GatewayError> {
+    let mut out = Vec::new();
+    let mut before = None;
+    for _ in 0..5 {
+        let page = http
+            .get_channel_archived_public_threads(parent_id, before, Some(100))
+            .await?;
+        let mut oldest = None;
+        for channel in &page.threads {
+            if let Some(thread) = thread_from_serenity(channel, guild_id) {
+                if !thread.private {
+                    out.push(thread);
+                }
+            }
+            if let Some(ts) = channel
+                .thread_metadata
+                .as_ref()
+                .and_then(|meta| meta.archive_timestamp.as_ref())
+            {
+                let stamp = ts.unix_timestamp();
+                oldest = Some(match oldest {
+                    Some(current) if current < stamp => current,
+                    _ => stamp,
+                });
+            }
+        }
+        if !page.has_more {
+            break;
+        }
+        let Some(stamp) = oldest.filter(|value| *value > 0) else {
+            break;
+        };
+        before = Some(stamp as u64);
+    }
+    Ok(out)
+}
+
 /// In-memory guild used by unit tests.
 #[cfg(test)]
 pub struct MemoryGuildAdmin {
@@ -421,6 +573,8 @@ struct MemoryState {
     guild: GuildSnapshot,
     members: Vec<MemberSnapshot>,
     channels: Vec<ChannelSnapshot>,
+    threads: Vec<ThreadSnapshot>,
+    last_reason: Option<String>,
     next_id: u64,
 }
 
@@ -443,13 +597,44 @@ impl MemoryGuildAdmin {
                 guild,
                 members,
                 channels,
+                threads: Vec::new(),
+                last_reason: None,
                 next_id,
             }),
         }
     }
 
+    pub fn with_threads(self, threads: Vec<ThreadSnapshot>) -> Self {
+        {
+            let mut state = self.inner.lock().expect("memory guild");
+            if let Some(max_id) = threads.iter().map(|thread| thread.id).max() {
+                if max_id >= state.next_id {
+                    state.next_id = max_id + 1;
+                }
+            }
+            state.threads = threads;
+        }
+        self
+    }
+
     pub fn snapshot_channels(&self) -> Vec<ChannelSnapshot> {
         self.inner.lock().expect("memory guild").channels.clone()
+    }
+
+    pub fn snapshot_threads(&self) -> Vec<ThreadSnapshot> {
+        self.inner.lock().expect("memory guild").threads.clone()
+    }
+
+    pub fn snapshot_roles(&self) -> Vec<RoleSnapshot> {
+        self.inner.lock().expect("memory guild").guild.roles.clone()
+    }
+
+    pub fn last_reason(&self) -> Option<String> {
+        self.inner.lock().expect("memory guild").last_reason.clone()
+    }
+
+    fn remember_reason(state: &mut MemoryState, reason: &str) {
+        state.last_reason = Some(reason.to_string());
     }
 }
 
@@ -507,13 +692,37 @@ impl GuildAdmin for MemoryGuildAdmin {
             .ok_or_else(|| GatewayError("channel not found".into()))
     }
 
+    async fn threads(&self, guild_id: u64) -> Result<Vec<ThreadSnapshot>, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        Ok(state
+            .threads
+            .iter()
+            .filter(|thread| thread.guild_id == guild_id && !thread.private)
+            .cloned()
+            .collect())
+    }
+
+    async fn thread(&self, guild_id: u64, thread_id: u64) -> Result<ThreadSnapshot, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        state
+            .threads
+            .iter()
+            .find(|thread| thread.guild_id == guild_id && thread.id == thread_id && !thread.private)
+            .cloned()
+            .ok_or_else(|| GatewayError("thread not found".into()))
+    }
+
     async fn create_channel(
         &self,
         guild_id: u64,
         req: CreateChannelRequest,
-        _reason: &str,
+        reason: &str,
     ) -> Result<ChannelSnapshot, GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -537,9 +746,10 @@ impl GuildAdmin for MemoryGuildAdmin {
         &self,
         channel_id: u64,
         req: EditChannelRequest,
-        _reason: &str,
+        reason: &str,
     ) -> Result<ChannelSnapshot, GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
         let channel = state
             .channels
             .iter_mut()
@@ -566,9 +776,10 @@ impl GuildAdmin for MemoryGuildAdmin {
         &self,
         guild_id: u64,
         write: RoleWrite,
-        _reason: &str,
+        reason: &str,
     ) -> Result<RoleSnapshot, GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -594,9 +805,10 @@ impl GuildAdmin for MemoryGuildAdmin {
         guild_id: u64,
         role_id: u64,
         write: RoleWrite,
-        _reason: &str,
+        reason: &str,
     ) -> Result<RoleSnapshot, GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -627,9 +839,10 @@ impl GuildAdmin for MemoryGuildAdmin {
         target: OverwriteTarget,
         allow: serenity::all::Permissions,
         deny: serenity::all::Permissions,
-        _reason: &str,
+        reason: &str,
     ) -> Result<(), GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
         let channel = state
             .channels
             .iter_mut()
@@ -648,15 +861,62 @@ impl GuildAdmin for MemoryGuildAdmin {
         &self,
         channel_id: u64,
         target: OverwriteTarget,
-        _reason: &str,
+        reason: &str,
     ) -> Result<(), GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
         let channel = state
             .channels
             .iter_mut()
             .find(|c| c.id == channel_id)
             .ok_or_else(|| GatewayError("channel not found".into()))?;
         channel.overwrites.retain(|row| row.target != target);
+        Ok(())
+    }
+
+    async fn delete_channel(&self, channel_id: u64, reason: &str) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        let Some(index) = state.channels.iter().position(|c| c.id == channel_id) else {
+            if state.threads.iter().any(|thread| thread.id == channel_id) {
+                state.threads.retain(|thread| thread.id != channel_id);
+                return Ok(());
+            }
+            return Err(GatewayError("channel not found".into()));
+        };
+        let removed = state.channels.remove(index);
+        if removed.kind == ChannelKind::Category {
+            for channel in &mut state.channels {
+                if channel.parent_id == Some(channel_id) {
+                    channel.parent_id = None;
+                }
+            }
+        }
+        state
+            .threads
+            .retain(|thread| thread.parent_id != Some(channel_id));
+        Ok(())
+    }
+
+    async fn delete_role(
+        &self,
+        guild_id: u64,
+        role_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let before = state.guild.roles.len();
+        state.guild.roles.retain(|role| role.id != role_id);
+        if state.guild.roles.len() == before {
+            return Err(GatewayError("role not found".into()));
+        }
+        for member in &mut state.members {
+            member.roles.retain(|id| *id != role_id);
+        }
         Ok(())
     }
 }
