@@ -20,6 +20,10 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   sees them, and the last tool round tells the model to answer in plain
   language. Rejected tool calls log a DEBUG line with the tool name and a
   safe error category only.
+- Discord admin member lookup treats `me`, `myself`, `self`, and `i` as the
+  message invoker. Those lookups use the invoker's member record, so they
+  work without Server Members Intent. Moderation still refuses targeting
+  yourself.
 
 ### Security
 - `/lexicon` now defaults to Manage Server, is disabled in DMs, and the handler

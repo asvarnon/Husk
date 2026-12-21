@@ -93,7 +93,7 @@ struct Choice {
 
 /// Appended after PERSONA and runtime context when any tools are advertised.
 /// Kept out of PERSONA so the configured voice stays intact.
-const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Never ask for confirmation in plain text instead of calling the tool. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button.";
+const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Never ask for confirmation in plain text instead of calling the tool. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
 
 /// Injected on the last tool round so a model that ignores `tool_choice: none`
 /// still answers in plain language instead of emitting another tool call.
@@ -807,6 +807,8 @@ mod tests {
         );
         assert!(FORCE_ANSWER_GUIDANCE.contains("plain language"));
         assert!(FORCE_ANSWER_GUIDANCE.contains("<tool_call>"));
+        assert!(TOOL_USE_GUIDANCE.contains("pass \"me\""));
+        assert!(TOOL_USE_GUIDANCE.contains("\"myself\""));
     }
 
     #[tokio::test]

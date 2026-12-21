@@ -1680,7 +1680,7 @@ pub async fn bind_overwrite_target(
             resolve_role(&loaded.guild.roles, target)?.id,
         )),
         "member" => Ok(StoredTarget::Member(
-            resolve_member_query(gateway, loaded.guild.id, target)
+            resolve_member_query(gateway, loaded.guild.id, loaded.invoker.id, target)
                 .await?
                 .id,
         )),

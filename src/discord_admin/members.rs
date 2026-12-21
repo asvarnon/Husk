@@ -8,7 +8,15 @@ use super::gateway::{GatewayError, GuildAdmin};
 use super::policy::{MemberSnapshot, PolicyError};
 
 /// Discord returns 403 on List Guild Members when the portal toggle is off.
-pub const MEMBERS_INTENT_MESSAGE: &str = "Discord refused the member listing because the privileged Server Members Intent (GUILD_MEMBERS) is not enabled. Enable Server Members Intent on the Bot page of the Discord Developer Portal. Exact user ID and mention lookups still work without that intent.";
+pub const MEMBERS_INTENT_MESSAGE: &str = "Discord refused the member listing because the privileged Server Members Intent (GUILD_MEMBERS) is not enabled. Enable Server Members Intent on the Bot page of the Discord Developer Portal. Exact user ID, mention, and self-reference (me, myself, self, i) lookups still work without that intent.";
+
+/// Case-insensitive self-references the invoker can use instead of a mention.
+pub fn is_self_reference(query: &str) -> bool {
+    matches!(
+        query.trim().to_ascii_lowercase().as_str(),
+        "me" | "myself" | "self" | "i"
+    )
+}
 
 pub fn parse_user_id(query: &str) -> Option<u64> {
     let trimmed = query.trim();
@@ -83,16 +91,24 @@ pub fn resolve_member<'a>(
 
 /// Resolve a member query against live Discord state.
 ///
-/// Ids and mentions use `GuildId::member`. Names try a full listing, then
-/// Discord's prefix search when listing is blocked by the members intent.
+/// Ids, mentions, and self-references (`me`, `myself`, `self`, `i`) use
+/// `GuildId::member`, which does not need Server Members Intent. Names try a
+/// full listing, then Discord's prefix search when listing is blocked.
 pub async fn resolve_member_query(
     gateway: &dyn GuildAdmin,
     guild_id: u64,
+    invoker_id: u64,
     query: &str,
 ) -> Result<MemberSnapshot, PolicyError> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Err(PolicyError::Invalid("member is required".into()));
+    }
+    if is_self_reference(trimmed) {
+        return gateway
+            .member(guild_id, invoker_id)
+            .await
+            .map_err(|_| PolicyError::Invalid("you are not a member of this server".into()));
     }
     if let Some(id) = parse_user_id(trimmed) {
         return gateway
@@ -252,6 +268,57 @@ mod tests {
         assert_eq!(parse_user_id("<@!7>"), Some(7));
         assert_eq!(parse_user_id("<@&7>"), None);
         assert_eq!(parse_user_id("ada"), None);
+    }
+
+    #[test]
+    fn self_references_are_case_insensitive() {
+        for query in ["me", "ME", " myself ", "Self", "i", "I"] {
+            assert!(is_self_reference(query));
+        }
+        assert!(!is_self_reference("ada"));
+        assert!(!is_self_reference("mention"));
+        assert!(!is_self_reference(""));
+    }
+
+    #[tokio::test]
+    async fn self_references_resolve_to_the_invoker_without_member_listing() {
+        use crate::discord_admin::gateway::{GuildAdmin, MemoryGuildAdmin};
+        use crate::discord_admin::policy::{GuildSnapshot, RoleSnapshot};
+        use serenity::all::Permissions;
+
+        let guild = GuildSnapshot {
+            id: 1,
+            owner_id: 99,
+            roles: vec![RoleSnapshot {
+                id: 1,
+                name: "@everyone".into(),
+                position: 0,
+                permissions: Permissions::empty(),
+                color: 0,
+                hoist: false,
+                mentionable: false,
+                managed: false,
+                tags_present: false,
+            }],
+        };
+        let members = vec![
+            member(7, "ada", Some("Ada Lovelace"), Some("Countess")),
+            member(8, "grace", Some("Grace Hopper"), Some("Amazing Grace")),
+        ];
+        let gateway = MemoryGuildAdmin::new(guild, members, vec![]);
+        gateway.refuse_member_listing();
+
+        for query in ["me", "Myself", "SELF", "i"] {
+            let found = resolve_member_query(&gateway, 1, 7, query)
+                .await
+                .expect("self-reference should resolve");
+            assert_eq!(found.id, 7);
+        }
+        let other = resolve_member_query(&gateway, 1, 7, "<@8>")
+            .await
+            .expect("mention lookup still works");
+        assert_eq!(other.id, 8);
+        let _ = gateway.members(1).await.expect_err("listing stays blocked");
     }
 
     #[test]
