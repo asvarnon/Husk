@@ -533,6 +533,18 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
             .await;
         return;
     }
+    if !super::confirm::guild_matches(
+        record.action.guild_id(),
+        component.guild_id.map(|g| g.get()),
+    ) {
+        let _ = component
+            .create_response(
+                ctx,
+                ephemeral("That confirmation belongs to a different server."),
+            )
+            .await;
+        return;
+    }
     if kind == "cancel" {
         let _ = take(data, token, user_id).await;
         let _ = component
@@ -555,7 +567,82 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
             .await;
         return;
     };
-    let tool_cx = match confirm_context(ctx, data, component, &record).await {
+
+    match &record.action {
+        crate::tools::PendingAction::DiscordAdmin(_) => {
+            confirm_discord_admin(ctx, data, component, token, user_id, guild_id.get()).await;
+        }
+        crate::tools::PendingAction::Integration(_) => {
+            confirm_integration(ctx, data, component, &record, token, user_id, guild_id).await;
+        }
+    }
+}
+
+async fn confirm_discord_admin(
+    ctx: &Context,
+    data: &BotData,
+    component: &ComponentInteraction,
+    token: &str,
+    user_id: u64,
+    guild_id: u64,
+) {
+    if let Err(err) = component.defer(ctx).await {
+        tracing::warn!("confirm defer failed: {err}");
+        return;
+    }
+    let taken = take(data, token, user_id).await;
+    let TakeResult::Taken(record) = taken else {
+        let _ = component
+            .edit_response(
+                ctx,
+                EditInteractionResponse::new()
+                    .content("That confirmation expired or was already used.")
+                    .components(Vec::new()),
+            )
+            .await;
+        return;
+    };
+    let crate::tools::PendingAction::DiscordAdmin(pending) = record.action else {
+        return;
+    };
+    let gateway = crate::discord_admin::SerenityGuildAdmin::new(ctx.http.clone());
+    let limit = crate::discord_admin::RedisWriteLimit {
+        redis: data.redis.as_ref(),
+    };
+    let bot_id = ctx.cache.current_user().id.get();
+    let content = match crate::discord_admin::execute_confirmed(
+        &gateway,
+        data.store.as_ref(),
+        &limit,
+        &pending,
+        bot_id,
+        guild_id,
+    )
+    .await
+    {
+        Ok(text) => clip_discord(&text),
+        Err(err) => clip_discord(&err.into_tool_text()),
+    };
+    let _ = component
+        .edit_response(
+            ctx,
+            EditInteractionResponse::new()
+                .content(content)
+                .components(Vec::new()),
+        )
+        .await;
+}
+
+async fn confirm_integration(
+    ctx: &Context,
+    data: &BotData,
+    component: &ComponentInteraction,
+    record: &PendingRecord,
+    token: &str,
+    user_id: u64,
+    guild_id: serenity::all::GuildId,
+) {
+    let tool_cx = match confirm_context(ctx, data, component, record).await {
         Some(cx) => cx,
         None => {
             let _ = component
@@ -567,17 +654,20 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
             return;
         }
     };
+    let crate::tools::PendingAction::Integration(action) = &record.action else {
+        return;
+    };
     let manifest = data
         .manifests
         .iter()
-        .find(|m| m.id == record.action.integration_id);
+        .find(|m| m.id == action.integration_id);
     let Some(manifest) = manifest else {
         let _ = component
             .create_response(ctx, ephemeral("That integration is no longer available."))
             .await;
         return;
     };
-    let Some(op) = manifest.ops.get(&record.action.op_name) else {
+    let Some(op) = manifest.ops.get(&action.op_name) else {
         return;
     };
     if !crate::integrations::executor::permissions_allow(op, &tool_cx) {
@@ -605,6 +695,9 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
             .await;
         return;
     };
+    let crate::tools::PendingAction::Integration(action) = record.action else {
+        return;
+    };
     let overrides = data
         .store
         .config_overrides(guild_id.get(), &manifest.id)
@@ -623,13 +716,7 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
     }
     let result = data
         .executor
-        .execute_confirmed_with_config(
-            manifest,
-            &record.action,
-            &tool_cx,
-            secret.as_deref(),
-            &overrides,
-        )
+        .execute_confirmed_with_config(manifest, &action, &tool_cx, secret.as_deref(), &overrides)
         .await;
     if let Some(value) = secret.as_mut() {
         use zeroize::Zeroize;

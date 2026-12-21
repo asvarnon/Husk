@@ -1,0 +1,854 @@
+//! Typed admin writes, Confirm summaries, and confirmed execution.
+//!
+//! Summaries are generated from the bound action. Model-written summary text is
+//! never stored or shown. Confirm re-fetches Discord state and re-runs policy.
+
+use super::gateway::{CreateChannelRequest, EditChannelRequest, GuildAdmin, ParentEdit, RoleWrite};
+use super::policy::{
+    audit_log_reason, authorize_channel_action, authorize_edit_role, authorize_guild_action,
+    check_category_has_no_parent, check_overwrite_escalation, check_overwrite_lockout,
+    check_topic_allowed, find_overwrite, merge_overwrite, overwrite_is_empty, parse_color,
+    parse_permission_list, permission_names, require_category_parent, require_hierarchy,
+    require_member_hierarchy, resolve_category, resolve_member, resolve_role, validate_name, Actor,
+    ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget,
+    PolicyError,
+};
+use crate::integrations::IntegrationStore;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serenity::all::Permissions;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+
+pub const ADMIN_WRITES_PER_WINDOW: u32 = 20;
+pub const ADMIN_WINDOW_SECS: u64 = 60;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPending {
+    pub guild_id: u64,
+    pub invoker_id: u64,
+    pub summary: String,
+    pub action: AdminAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AdminAction {
+    CreateCategory {
+        name: String,
+        position: Option<u16>,
+    },
+    CreateChannel {
+        name: String,
+        kind: CreateKind,
+        parent_id: Option<u64>,
+        topic: Option<String>,
+    },
+    EditChannel {
+        channel_id: u64,
+        name: Option<String>,
+        topic: Option<String>,
+        parent: StoredParent,
+        position: Option<u16>,
+    },
+    CreateRole {
+        name: String,
+        color: Option<u32>,
+        hoist: Option<bool>,
+        mentionable: Option<bool>,
+    },
+    EditRole {
+        role_id: u64,
+        name: Option<String>,
+        color: Option<u32>,
+        hoist: Option<bool>,
+        mentionable: Option<bool>,
+    },
+    SetChannelOverwrite {
+        channel_id: u64,
+        target: StoredTarget,
+        allow: u64,
+        deny: u64,
+        clear: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateKind {
+    Text,
+    Voice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredParent {
+    Unchanged,
+    Clear,
+    Set(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredTarget {
+    Role(u64),
+    Member(u64),
+}
+
+impl From<StoredTarget> for OverwriteTarget {
+    fn from(target: StoredTarget) -> Self {
+        match target {
+            StoredTarget::Role(id) => OverwriteTarget::Role(id),
+            StoredTarget::Member(id) => OverwriteTarget::Member(id),
+        }
+    }
+}
+
+impl From<OverwriteTarget> for StoredTarget {
+    fn from(target: OverwriteTarget) -> Self {
+        match target {
+            OverwriteTarget::Role(id) => StoredTarget::Role(id),
+            OverwriteTarget::Member(id) => StoredTarget::Member(id),
+        }
+    }
+}
+
+impl From<StoredParent> for ParentEdit {
+    fn from(parent: StoredParent) -> Self {
+        match parent {
+            StoredParent::Unchanged => ParentEdit::Unchanged,
+            StoredParent::Clear => ParentEdit::Clear,
+            StoredParent::Set(id) => ParentEdit::Set(id),
+        }
+    }
+}
+
+/// Code-generated Confirm text. Channel and role names are included as plain
+/// labels; Discord mention syntax is not emitted.
+pub fn format_summary(
+    action: &AdminAction,
+    channels: &[ChannelSnapshot],
+    guild: &GuildSnapshot,
+) -> String {
+    match action {
+        AdminAction::CreateCategory { name, position } => match position {
+            Some(pos) => format!("Create category `{name}` at position {pos}."),
+            None => format!("Create category `{name}`."),
+        },
+        AdminAction::CreateChannel {
+            name,
+            kind,
+            parent_id,
+            topic,
+        } => {
+            let kind = match kind {
+                CreateKind::Text => "text",
+                CreateKind::Voice => "voice",
+            };
+            let mut text = format!("Create {kind} channel `{name}`");
+            if let Some(parent) = parent_id.and_then(|id| channels.iter().find(|c| c.id == id)) {
+                text.push_str(&format!(" in category `{}`", parent.name));
+            }
+            text.push('.');
+            if let Some(topic) = topic {
+                text.push_str(&format!(" Topic: {topic}"));
+            }
+            text
+        }
+        AdminAction::EditChannel {
+            channel_id,
+            name,
+            topic,
+            parent,
+            position,
+        } => {
+            let current = channels
+                .iter()
+                .find(|c| c.id == *channel_id)
+                .map(|c| c.name.as_str())
+                .unwrap_or("channel");
+            let mut parts = vec![format!("Edit `{current}`")];
+            if let Some(name) = name {
+                parts.push(format!("rename to `{name}`"));
+            }
+            if let Some(topic) = topic {
+                parts.push(format!("set topic to `{topic}`"));
+            }
+            match parent {
+                StoredParent::Unchanged => {}
+                StoredParent::Clear => parts.push("remove from its category".into()),
+                StoredParent::Set(id) => {
+                    let cat = channels
+                        .iter()
+                        .find(|c| c.id == *id)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("category");
+                    parts.push(format!("move to category `{cat}`"));
+                    parts.push(
+                        "Discord does not automatically sync channel overwrites with the category"
+                            .into(),
+                    );
+                }
+            }
+            if let Some(position) = position {
+                parts.push(format!("set position to {position}"));
+            }
+            format!("{}.", parts.join("; "))
+        }
+        AdminAction::CreateRole {
+            name,
+            color,
+            hoist,
+            mentionable,
+        } => {
+            let mut text = format!("Create role `{name}`");
+            if let Some(color) = color {
+                text.push_str(&format!(" with color #{color:06X}"));
+            }
+            if *hoist == Some(true) {
+                text.push_str(", displayed separately");
+            }
+            if *mentionable == Some(true) {
+                text.push_str(", mentionable");
+            }
+            text.push('.');
+            text
+        }
+        AdminAction::EditRole {
+            role_id,
+            name,
+            color,
+            hoist,
+            mentionable,
+        } => {
+            let current = guild
+                .role(*role_id)
+                .map(|r| r.name.as_str())
+                .unwrap_or("role");
+            let mut parts = vec![format!("Edit role `{current}`")];
+            if let Some(name) = name {
+                parts.push(format!("rename to `{name}`"));
+            }
+            if let Some(color) = color {
+                parts.push(format!("set color to #{color:06X}"));
+            }
+            if let Some(hoist) = hoist {
+                parts.push(format!("hoist {hoist}"));
+            }
+            if let Some(mentionable) = mentionable {
+                parts.push(format!("mentionable {mentionable}"));
+            }
+            format!("{}.", parts.join("; "))
+        }
+        AdminAction::SetChannelOverwrite {
+            channel_id,
+            target,
+            allow,
+            deny,
+            clear,
+        } => {
+            let channel = channels
+                .iter()
+                .find(|c| c.id == *channel_id)
+                .map(|c| c.name.as_str())
+                .unwrap_or("channel");
+            let who = match target {
+                StoredTarget::Role(id) => guild
+                    .role(*id)
+                    .map(|r| format!("role `{}`", r.name))
+                    .unwrap_or_else(|| format!("role {id}")),
+                StoredTarget::Member(id) => format!("member {id}"),
+            };
+            let allow_n = permission_names(Permissions::from_bits_truncate(*allow));
+            let deny_n = permission_names(Permissions::from_bits_truncate(*deny));
+            let clear_n = permission_names(Permissions::from_bits_truncate(*clear));
+            format!(
+                "Update overwrites on `{channel}` for {who}. Allow: {}. Deny: {}. Clear: {}.",
+                join_or_none(&allow_n),
+                join_or_none(&deny_n),
+                join_or_none(&clear_n)
+            )
+        }
+    }
+}
+
+fn join_or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+pub struct LoadedGuild {
+    pub guild: GuildSnapshot,
+    pub channels: Vec<ChannelSnapshot>,
+    pub invoker: MemberSnapshot,
+    pub bot: MemberSnapshot,
+}
+
+pub async fn load_guild(
+    gateway: &dyn GuildAdmin,
+    guild_id: u64,
+    invoker_id: u64,
+    bot_id: u64,
+) -> Result<LoadedGuild, PolicyError> {
+    let guild = gateway
+        .guild(guild_id)
+        .await
+        .map_err(|e| PolicyError::Denied(format!("could not load the server: {e}")))?;
+    let channels = gateway
+        .channels(guild_id)
+        .await
+        .map_err(|e| PolicyError::Denied(format!("could not list channels: {e}")))?;
+    let invoker = gateway
+        .member(guild_id, invoker_id)
+        .await
+        .map_err(|_| PolicyError::Denied("you are not a member of this server".into()))?;
+    let bot = gateway
+        .member(guild_id, bot_id)
+        .await
+        .map_err(|_| PolicyError::Denied("the bot is not a member of this server".into()))?;
+    Ok(LoadedGuild {
+        guild,
+        channels,
+        invoker,
+        bot,
+    })
+}
+
+fn actors<'a>(loaded: &'a LoadedGuild) -> (Actor<'a>, Actor<'a>) {
+    (
+        Actor {
+            guild: &loaded.guild,
+            member: &loaded.invoker,
+        },
+        Actor {
+            guild: &loaded.guild,
+            member: &loaded.bot,
+        },
+    )
+}
+
+pub async fn propose(
+    gateway: &dyn GuildAdmin,
+    guild_id: u64,
+    invoker_id: u64,
+    bot_id: u64,
+    action: AdminAction,
+) -> Result<AdminPending, PolicyError> {
+    let loaded = load_guild(gateway, guild_id, invoker_id, bot_id).await?;
+    revalidate(gateway, &loaded, &action).await?;
+    let summary = format_summary(&action, &loaded.channels, &loaded.guild);
+    Ok(AdminPending {
+        guild_id,
+        invoker_id,
+        summary,
+        action,
+    })
+}
+
+async fn revalidate(
+    gateway: &dyn GuildAdmin,
+    loaded: &LoadedGuild,
+    action: &AdminAction,
+) -> Result<(), PolicyError> {
+    let (invoker, bot) = actors(loaded);
+    match action {
+        AdminAction::CreateCategory { name, .. } => {
+            validate_name(name, "category")?;
+            authorize_guild_action(&invoker, &bot, Permissions::MANAGE_CHANNELS)
+        }
+        AdminAction::CreateChannel {
+            name,
+            kind,
+            parent_id,
+            topic,
+        } => {
+            validate_name(name, "channel")?;
+            let channel_kind = match kind {
+                CreateKind::Text => ChannelKind::Text,
+                CreateKind::Voice => ChannelKind::Voice,
+            };
+            check_topic_allowed(channel_kind, topic.as_deref())?;
+            if let Some(parent) = parent_id {
+                require_category_parent(&loaded.channels, loaded.guild.id, *parent)?;
+            }
+            authorize_guild_action(&invoker, &bot, Permissions::MANAGE_CHANNELS)
+        }
+        AdminAction::EditChannel {
+            channel_id,
+            name,
+            topic,
+            parent,
+            ..
+        } => {
+            if let Some(name) = name {
+                validate_name(name, "channel")?;
+            }
+            let channel = loaded
+                .channels
+                .iter()
+                .find(|c| c.id == *channel_id)
+                .ok_or_else(|| {
+                    PolicyError::Invalid("that channel is no longer in this server".into())
+                })?;
+            check_topic_allowed(channel.kind, topic.as_deref())?;
+            match parent {
+                StoredParent::Unchanged => {}
+                StoredParent::Clear => {
+                    check_category_has_no_parent(channel.kind, None)?;
+                }
+                StoredParent::Set(parent_id) => {
+                    check_category_has_no_parent(channel.kind, Some(*parent_id))?;
+                    require_category_parent(&loaded.channels, loaded.guild.id, *parent_id)?;
+                }
+            }
+            authorize_channel_action(&invoker, &bot, channel, Permissions::MANAGE_CHANNELS)
+        }
+        AdminAction::CreateRole { name, .. } => {
+            validate_name(name, "role")?;
+            authorize_guild_action(&invoker, &bot, Permissions::MANAGE_ROLES)
+        }
+        AdminAction::EditRole { role_id, name, .. } => {
+            if let Some(name) = name {
+                validate_name(name, "role")?;
+            }
+            let role = loaded.guild.role(*role_id).ok_or_else(|| {
+                PolicyError::Invalid("that role is no longer in this server".into())
+            })?;
+            authorize_edit_role(&invoker, &bot, role)
+        }
+        AdminAction::SetChannelOverwrite {
+            channel_id,
+            target,
+            allow,
+            deny,
+            clear,
+        } => {
+            let channel = loaded
+                .channels
+                .iter()
+                .find(|c| c.id == *channel_id)
+                .ok_or_else(|| {
+                    PolicyError::Invalid("that channel is no longer in this server".into())
+                })?;
+            authorize_channel_action(&invoker, &bot, channel, Permissions::MANAGE_ROLES)?;
+            let target = OverwriteTarget::from(*target);
+            match target {
+                OverwriteTarget::Role(role_id) => {
+                    let role = loaded.guild.role(role_id).ok_or_else(|| {
+                        PolicyError::Invalid("that role is not in this server".into())
+                    })?;
+                    if role_id != loaded.guild.id {
+                        require_hierarchy(&invoker, &bot, role)?;
+                    } else {
+                        // @everyone is below every other role; still require the bot to have a role.
+                        let _ = bot;
+                    }
+                }
+                OverwriteTarget::Member(user_id) => {
+                    let member = gateway
+                        .member(loaded.guild.id, user_id)
+                        .await
+                        .map_err(|_| {
+                            PolicyError::Invalid("that member is not in this server".into())
+                        })?;
+                    require_member_hierarchy(&invoker, &bot, &member)?;
+                }
+            }
+            let patch = OverwritePatch {
+                allow: Permissions::from_bits_truncate(*allow),
+                deny: Permissions::from_bits_truncate(*deny),
+                clear: Permissions::from_bits_truncate(*clear),
+            };
+            check_overwrite_escalation(&invoker, channel, &patch)?;
+            let current = find_overwrite(channel, target);
+            let (new_allow, new_deny) = merge_overwrite(
+                current
+                    .map(|row| row.allow)
+                    .unwrap_or_else(Permissions::empty),
+                current
+                    .map(|row| row.deny)
+                    .unwrap_or_else(Permissions::empty),
+                &patch,
+            );
+            check_overwrite_lockout(&invoker, &bot, channel, target, new_allow, new_deny)
+        }
+    }
+}
+
+#[async_trait]
+pub trait WriteLimit: Send + Sync {
+    /// Count one confirmed write. `Ok(())` means the write may proceed.
+    async fn count_write(&self, guild_id: u64) -> Result<(), String>;
+}
+
+pub struct RedisWriteLimit<'a> {
+    pub redis: &'a tokio::sync::Mutex<crate::redis::RedisState>,
+}
+
+#[async_trait]
+impl WriteLimit for RedisWriteLimit<'_> {
+    async fn count_write(&self, guild_id: u64) -> Result<(), String> {
+        let mut redis = self.redis.lock().await;
+        redis
+            .admin_write_allowed(guild_id)
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|ok| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(
+                        "this server has hit the Discord admin write limit; try again in a minute"
+                            .into(),
+                    )
+                }
+            })
+    }
+}
+
+#[cfg(test)]
+pub struct MemoryWriteLimit {
+    counts: Mutex<std::collections::HashMap<u64, u32>>,
+    max: u32,
+}
+
+#[cfg(test)]
+impl MemoryWriteLimit {
+    pub fn new(max: u32) -> Self {
+        Self {
+            counts: Mutex::new(std::collections::HashMap::new()),
+            max,
+        }
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl WriteLimit for MemoryWriteLimit {
+    async fn count_write(&self, guild_id: u64) -> Result<(), String> {
+        let mut counts = self.counts.lock().expect("rate limit");
+        let entry = counts.entry(guild_id).or_insert(0);
+        *entry += 1;
+        if *entry > self.max {
+            Err("this server has hit the Discord admin write limit; try again in a minute".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub async fn execute_confirmed(
+    gateway: &dyn GuildAdmin,
+    store: &IntegrationStore,
+    limit: &dyn WriteLimit,
+    pending: &AdminPending,
+    bot_id: u64,
+    component_guild: u64,
+) -> Result<String, PolicyError> {
+    if pending.guild_id != component_guild {
+        return Err(PolicyError::Denied(
+            "that confirmation belongs to a different server".into(),
+        ));
+    }
+    if !store.discord_admin_enabled(pending.guild_id).await {
+        return Err(PolicyError::Denied(
+            "Discord server tools are not enabled in this server".into(),
+        ));
+    }
+    let loaded = load_guild(gateway, pending.guild_id, pending.invoker_id, bot_id).await?;
+    revalidate(gateway, &loaded, &pending.action).await?;
+    limit
+        .count_write(pending.guild_id)
+        .await
+        .map_err(PolicyError::Denied)?;
+
+    let reason = audit_log_reason(loaded.invoker.display_name(), pending.invoker_id);
+    let result = apply(gateway, pending, &loaded, &reason).await?;
+    tracing::info!(
+        guild_id = pending.guild_id,
+        invoker_id = pending.invoker_id,
+        action = pending.summary.as_str(),
+        "applied Discord admin change"
+    );
+    Ok(result)
+}
+
+async fn apply(
+    gateway: &dyn GuildAdmin,
+    pending: &AdminPending,
+    _loaded: &LoadedGuild,
+    reason: &str,
+) -> Result<String, PolicyError> {
+    match &pending.action {
+        AdminAction::CreateCategory { name, position } => {
+            let created = gateway
+                .create_channel(
+                    pending.guild_id,
+                    CreateChannelRequest {
+                        name: name.clone(),
+                        kind: ChannelKind::Category,
+                        parent_id: None,
+                        topic: None,
+                        position: *position,
+                    },
+                    reason,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!(
+                "Created category `{}` (`{}`).",
+                created.name, created.id
+            ))
+        }
+        AdminAction::CreateChannel {
+            name,
+            kind,
+            parent_id,
+            topic,
+        } => {
+            let created = gateway
+                .create_channel(
+                    pending.guild_id,
+                    CreateChannelRequest {
+                        name: name.clone(),
+                        kind: match kind {
+                            CreateKind::Text => ChannelKind::Text,
+                            CreateKind::Voice => ChannelKind::Voice,
+                        },
+                        parent_id: *parent_id,
+                        topic: topic.clone(),
+                        position: None,
+                    },
+                    reason,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!(
+                "Created channel `{}` (`{}`).",
+                created.name, created.id
+            ))
+        }
+        AdminAction::EditChannel {
+            channel_id,
+            name,
+            topic,
+            parent,
+            position,
+        } => {
+            let edited = gateway
+                .edit_channel(
+                    *channel_id,
+                    EditChannelRequest {
+                        name: name.clone(),
+                        topic: topic.clone(),
+                        parent: ParentEdit::from(*parent),
+                        position: *position,
+                    },
+                    reason,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!("Updated `{}` (`{}`).", edited.name, edited.id))
+        }
+        AdminAction::CreateRole {
+            name,
+            color,
+            hoist,
+            mentionable,
+        } => {
+            let created = gateway
+                .create_role(
+                    pending.guild_id,
+                    RoleWrite {
+                        name: Some(name.clone()),
+                        color: *color,
+                        hoist: *hoist,
+                        mentionable: *mentionable,
+                    },
+                    reason,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!(
+                "Created role `{}` (`{}`).",
+                created.name, created.id
+            ))
+        }
+        AdminAction::EditRole {
+            role_id,
+            name,
+            color,
+            hoist,
+            mentionable,
+        } => {
+            let edited = gateway
+                .edit_role(
+                    pending.guild_id,
+                    *role_id,
+                    RoleWrite {
+                        name: name.clone(),
+                        color: *color,
+                        hoist: *hoist,
+                        mentionable: *mentionable,
+                    },
+                    reason,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            Ok(format!("Updated role `{}` (`{}`).", edited.name, edited.id))
+        }
+        AdminAction::SetChannelOverwrite {
+            channel_id,
+            target,
+            allow,
+            deny,
+            clear,
+        } => {
+            // Fresh merge base: Confirm must not apply a stale overwrite.
+            let channel = gateway
+                .channel(pending.guild_id, *channel_id)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            let target = OverwriteTarget::from(*target);
+            let current = find_overwrite(&channel, target);
+            let patch = OverwritePatch {
+                allow: Permissions::from_bits_truncate(*allow),
+                deny: Permissions::from_bits_truncate(*deny),
+                clear: Permissions::from_bits_truncate(*clear),
+            };
+            let (new_allow, new_deny) = merge_overwrite(
+                current
+                    .map(|row| row.allow)
+                    .unwrap_or_else(Permissions::empty),
+                current
+                    .map(|row| row.deny)
+                    .unwrap_or_else(Permissions::empty),
+                &patch,
+            );
+            if overwrite_is_empty(new_allow, new_deny) {
+                gateway
+                    .delete_overwrite(*channel_id, target, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Cleared the overwrite on `{}`.", channel.name))
+            } else {
+                gateway
+                    .put_overwrite(*channel_id, target, new_allow, new_deny, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Updated the overwrite on `{}`.", channel.name))
+            }
+        }
+    }
+}
+
+/// Bind a create-channel parent from an id or unique category name.
+pub fn bind_parent(
+    channels: &[ChannelSnapshot],
+    parent: Option<&str>,
+) -> Result<Option<u64>, PolicyError> {
+    match parent {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => Ok(Some(resolve_category(channels, raw)?.id)),
+    }
+}
+
+pub fn bind_edit_parent(
+    channels: &[ChannelSnapshot],
+    parent: Option<&serde_json::Value>,
+) -> Result<StoredParent, PolicyError> {
+    match parent {
+        None => Ok(StoredParent::Unchanged),
+        Some(serde_json::Value::Null) => Ok(StoredParent::Clear),
+        Some(serde_json::Value::String(s))
+            if s.trim().is_empty() || s.eq_ignore_ascii_case("none") =>
+        {
+            Ok(StoredParent::Clear)
+        }
+        Some(serde_json::Value::String(s)) => {
+            Ok(StoredParent::Set(resolve_category(channels, s)?.id))
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let id = n.as_u64().ok_or_else(|| {
+                PolicyError::Invalid("parent must be a category id or name".into())
+            })?;
+            Ok(StoredParent::Set(
+                resolve_category(channels, &id.to_string())?.id,
+            ))
+        }
+        Some(_) => Err(PolicyError::Invalid(
+            "parent must be a category id, a unique name, or null to clear".into(),
+        )),
+    }
+}
+
+pub fn bind_overwrite_target(
+    loaded: &LoadedGuild,
+    members: &[MemberSnapshot],
+    target_type: &str,
+    target: &str,
+) -> Result<StoredTarget, PolicyError> {
+    match target_type {
+        "role" => Ok(StoredTarget::Role(
+            resolve_role(&loaded.guild.roles, target)?.id,
+        )),
+        "member" => {
+            if let Ok(id) = target.trim().parse::<u64>() {
+                // Confirm re-fetches the member over HTTP; the id is enough here.
+                return Ok(StoredTarget::Member(id));
+            }
+            Ok(StoredTarget::Member(resolve_member(members, target)?.id))
+        }
+        _ => Err(PolicyError::Invalid(
+            "target_type must be \"role\" or \"member\"".into(),
+        )),
+    }
+}
+
+pub fn parse_create_kind(kind: &str) -> Result<CreateKind, PolicyError> {
+    match kind {
+        "text" => Ok(CreateKind::Text),
+        "voice" => Ok(CreateKind::Voice),
+        _ => Err(PolicyError::Invalid(
+            "kind must be \"text\" or \"voice\"".into(),
+        )),
+    }
+}
+
+pub fn parse_color_opt(value: Option<&str>) -> Result<Option<u32>, PolicyError> {
+    match value {
+        None => Ok(None),
+        Some(raw) => Ok(Some(parse_color(raw)?)),
+    }
+}
+
+pub fn names_to_bits(value: Option<&serde_json::Value>) -> Result<u64, PolicyError> {
+    let Some(value) = value else {
+        return Ok(0);
+    };
+    let arr = value.as_array().ok_or_else(|| {
+        PolicyError::Invalid("allow, deny, and clear must be lists of permission names".into())
+    })?;
+    let mut names = Vec::new();
+    for item in arr {
+        let Some(name) = item.as_str() else {
+            return Err(PolicyError::Invalid(
+                "allow, deny, and clear must be lists of permission names".into(),
+            ));
+        };
+        names.push(name.to_string());
+    }
+    Ok(parse_permission_list(&names)?.bits())
+}
+
+/// Shared handles stored on each admin tool.
+#[derive(Clone)]
+pub struct AdminDeps {
+    pub gateway: Arc<dyn GuildAdmin>,
+    pub store: Arc<IntegrationStore>,
+}

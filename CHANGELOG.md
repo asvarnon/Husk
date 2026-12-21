@@ -29,6 +29,13 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   A webhook cannot run a write and is not sent to the LLM.
 
 ### Added
+- Native Discord server-management tools, opted in per guild with `/server-tools`
+  (`enable`, `disable`, `status`). Reads list channels, categories, roles, and
+  overwrites. Writes create or edit categories, channels, and roles, and patch
+  one channel overwrite, after the invoker clicks Confirm. Confirm re-validates
+  guild-level and channel-level permissions, role hierarchy, and the live
+  overwrite. Manage Channels and Manage Roles are optional bot permissions,
+  needed only when a server enables these tools.
 - `fetch_url` tool. The model can read a public http or https page as Markdown
   instead of relying on search snippets. HTML goes through readability
   extraction; plain text, Markdown, and JSON are returned directly. Private,

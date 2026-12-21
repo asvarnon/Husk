@@ -20,6 +20,69 @@ use crate::perms::ChannelView;
 pub use fetch_url::FetchUrlTool;
 pub use web_search::WebSearchTool;
 
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    use crate::discord_admin::AdminPending;
+    use crate::integrations::PendingRecord;
+
+    fn integration_action() -> PendingAction {
+        PendingAction::Integration(IntegrationPending {
+            integration_id: "raidhelper".into(),
+            op_name: "add_signup".into(),
+            guild_id: 1,
+            invoker_id: 7,
+            summary: "Sign you up".into(),
+            params: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn pending_action_serde_roundtrip_keeps_kind_tag() {
+        let action = integration_action();
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["kind"], "integration");
+        let back: PendingAction = serde_json::from_value(json).unwrap();
+        assert_eq!(back, action);
+
+        let admin = PendingAction::DiscordAdmin(AdminPending {
+            guild_id: 2,
+            invoker_id: 7,
+            summary: "Create category `Raids`.".into(),
+            action: crate::discord_admin::AdminAction::CreateCategory {
+                name: "Raids".into(),
+                position: None,
+            },
+        });
+        let json = serde_json::to_value(&admin).unwrap();
+        assert_eq!(json["kind"], "discord_admin");
+        let back: PendingAction = serde_json::from_value(json).unwrap();
+        assert_eq!(back, admin);
+    }
+
+    #[test]
+    fn pending_record_serializes_invoker_id_first_for_lua() {
+        let record = PendingRecord {
+            invoker_id: 42,
+            action: integration_action(),
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            json.starts_with("{\"invoker_id\":42"),
+            "Lua take_if_invoker matches the first invoker_id: {json}"
+        );
+        let re = regex::Regex::new(r#""invoker_id":(\d+)"#).unwrap();
+        let caps = re.captures(&json).unwrap();
+        assert_eq!(&caps[1], "42");
+    }
+
+    #[test]
+    fn legacy_pending_without_kind_does_not_parse() {
+        let legacy = r#"{"integration_id":"raidhelper","op_name":"add_signup","guild_id":1,"invoker_id":7,"summary":"Sign you up","params":{}}"#;
+        assert!(serde_json::from_str::<PendingAction>(legacy).is_err());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
@@ -28,16 +91,80 @@ pub enum Access {
     Admin,
 }
 
-/// A write the executor runs only after the invoker clicks Confirm.
-/// Parameters are already bound. Secrets are not stored here.
+/// Integration write waiting for Confirm. Parameters are already bound.
+/// Secrets are not stored here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingAction {
+pub struct IntegrationPending {
     pub integration_id: String,
     pub op_name: String,
     pub guild_id: u64,
     pub invoker_id: u64,
     pub summary: String,
     pub params: BTreeMap<String, serde_json::Value>,
+}
+
+/// A write the executor runs only after the invoker clicks Confirm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingAction {
+    Integration(IntegrationPending),
+    DiscordAdmin(crate::discord_admin::AdminPending),
+}
+
+impl PendingAction {
+    pub fn guild_id(&self) -> u64 {
+        match self {
+            PendingAction::Integration(action) => action.guild_id,
+            PendingAction::DiscordAdmin(action) => action.guild_id,
+        }
+    }
+
+    pub fn invoker_id(&self) -> u64 {
+        match self {
+            PendingAction::Integration(action) => action.invoker_id,
+            PendingAction::DiscordAdmin(action) => action.invoker_id,
+        }
+    }
+
+    pub fn summary(&self) -> &str {
+        match self {
+            PendingAction::Integration(action) => &action.summary,
+            PendingAction::DiscordAdmin(action) => &action.summary,
+        }
+    }
+}
+
+/// Per-request wrapper. `show` controls the schema only. `call` still checks.
+pub struct OfferedTool {
+    pub inner: Arc<dyn Tool>,
+    pub show: bool,
+}
+
+#[async_trait]
+impl Tool for OfferedTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn definition(&self) -> serde_json::Value {
+        self.inner.definition()
+    }
+
+    fn access(&self) -> Access {
+        self.inner.access()
+    }
+
+    fn required(&self) -> Permissions {
+        self.inner.required()
+    }
+
+    fn advertise(&self, _cx: &ToolContext) -> bool {
+        self.show
+    }
+
+    async fn call(&self, cx: &ToolContext, args: serde_json::Value) -> ToolOutcome {
+        self.inner.call(cx, args).await
+    }
 }
 
 pub enum ToolOutcome {

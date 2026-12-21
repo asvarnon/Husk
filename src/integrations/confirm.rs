@@ -173,6 +173,12 @@ pub fn cancel_id(token: &str) -> String {
     format!("husk:cancel:{token}")
 }
 
+/// Confirm and Cancel both refuse a click whose guild does not match the
+/// pending write, before the token is consumed.
+pub fn guild_matches(action_guild: u64, component_guild: Option<u64>) -> bool {
+    component_guild == Some(action_guild)
+}
+
 pub fn token_from_custom_id(custom_id: &str) -> Option<(&str, &str)> {
     let (kind, token) = custom_id.rsplit_once(':')?;
     let kind = kind.strip_prefix("husk:")?;
@@ -193,14 +199,14 @@ mod tests {
     fn record(invoker: u64) -> PendingRecord {
         PendingRecord {
             invoker_id: invoker,
-            action: PendingAction {
+            action: PendingAction::Integration(crate::tools::IntegrationPending {
                 integration_id: "raidhelper".into(),
                 op_name: "add_signup".into(),
                 guild_id: 1,
                 invoker_id: invoker,
                 summary: "Sign you up".into(),
                 params: BTreeMap::new(),
-            },
+            }),
         }
     }
 
@@ -244,5 +250,30 @@ mod tests {
         );
         assert!(token_from_custom_id("husk:confirm:short").is_none());
         assert!(token_from_custom_id("other:confirm:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none());
+    }
+
+    #[test]
+    fn guild_mismatch_is_rejected_for_confirm_and_cancel() {
+        assert!(guild_matches(1, Some(1)));
+        assert!(!guild_matches(1, Some(2)));
+        assert!(!guild_matches(1, None));
+        // Both Confirm branches and Cancel use this same check before any
+        // side effect or token consumption.
+        let integration = record(7);
+        assert!(!guild_matches(integration.action.guild_id(), Some(9)));
+        let admin = PendingRecord {
+            invoker_id: 7,
+            action: PendingAction::DiscordAdmin(crate::discord_admin::AdminPending {
+                guild_id: 1,
+                invoker_id: 7,
+                summary: "Create category `Raids`.".into(),
+                action: crate::discord_admin::AdminAction::CreateCategory {
+                    name: "Raids".into(),
+                    position: None,
+                },
+            }),
+        };
+        assert!(!guild_matches(admin.action.guild_id(), Some(9)));
+        assert!(guild_matches(admin.action.guild_id(), Some(1)));
     }
 }

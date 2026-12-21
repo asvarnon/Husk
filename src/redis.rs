@@ -109,6 +109,23 @@ impl RedisState {
             .await?;
         Ok(())
     }
+
+    /// Count one confirmed Discord admin write. 20 writes per 60 seconds per guild.
+    pub async fn admin_write_allowed(&mut self, guild_id: u64) -> Result<bool> {
+        let key = format!("husk:admin_rl:{guild_id}");
+        let count: u32 = redis::cmd("INCR")
+            .arg(&key)
+            .query_async(&mut self.conn)
+            .await?;
+        if count == 1 {
+            redis::cmd("EXPIRE")
+                .arg(&key)
+                .arg(crate::discord_admin::actions::ADMIN_WINDOW_SECS)
+                .query_async::<_, ()>(&mut self.conn)
+                .await?;
+        }
+        Ok(count <= crate::discord_admin::actions::ADMIN_WRITES_PER_WINDOW)
+    }
 }
 
 /// Parse a `"guild:thread"` idle-watch member back into ids.
