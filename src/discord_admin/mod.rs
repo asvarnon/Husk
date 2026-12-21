@@ -11,7 +11,10 @@ mod tools;
 
 #[cfg(test)]
 pub use actions::AdminAction;
-pub use actions::{execute_confirmed, AdminPending, RedisWriteLimit};
+pub use actions::{
+    execute_confirmed, execute_confirmed_batch, AdminBatchPending, AdminPending, RedisWriteLimit,
+    ADMIN_BATCH_MAX,
+};
 pub use gateway::{GuildAdmin, SerenityGuildAdmin};
 pub use tools::register_tools;
 

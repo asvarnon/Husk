@@ -569,7 +569,8 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
     };
 
     match &record.action {
-        crate::tools::PendingAction::DiscordAdmin(_) => {
+        crate::tools::PendingAction::DiscordAdmin(_)
+        | crate::tools::PendingAction::DiscordAdminBatch(_) => {
             confirm_discord_admin(ctx, data, component, token, user_id, guild_id.get()).await;
         }
         crate::tools::PendingAction::Integration(_) => {
@@ -602,24 +603,38 @@ async fn confirm_discord_admin(
             .await;
         return;
     };
-    let crate::tools::PendingAction::DiscordAdmin(pending) = record.action else {
-        return;
+    let actions = match record.action {
+        crate::tools::PendingAction::DiscordAdmin(pending) => vec![pending],
+        crate::tools::PendingAction::DiscordAdminBatch(batch) => batch.actions,
+        crate::tools::PendingAction::Integration(_) => return,
     };
     let gateway = crate::discord_admin::SerenityGuildAdmin::new(ctx.http.clone());
     let limit = crate::discord_admin::RedisWriteLimit {
         redis: data.redis.as_ref(),
     };
     let bot_id = ctx.cache.current_user().id.get();
-    let content = match crate::discord_admin::execute_confirmed(
-        &gateway,
-        data.store.as_ref(),
-        &limit,
-        &pending,
-        bot_id,
-        guild_id,
-    )
-    .await
-    {
+    let result = if let [pending] = actions.as_slice() {
+        crate::discord_admin::execute_confirmed(
+            &gateway,
+            data.store.as_ref(),
+            &limit,
+            pending,
+            bot_id,
+            guild_id,
+        )
+        .await
+    } else {
+        crate::discord_admin::execute_confirmed_batch(
+            &gateway,
+            data.store.as_ref(),
+            &limit,
+            &actions,
+            bot_id,
+            guild_id,
+        )
+        .await
+    };
+    let content = match result {
         Ok(text) => clip_discord(&text),
         Err(err) => clip_discord(&err.into_tool_text()),
     };
@@ -822,8 +837,12 @@ pub fn context_from_resolved(http: reqwest::Client, resolved: perms::ResolvedPer
 }
 
 pub fn confirm_message(summary: &str, token: &str) -> CreateMessage {
+    confirm_prompt(summary, token, false)
+}
+
+pub fn confirm_prompt(summary: &str, token: &str, batch: bool) -> CreateMessage {
     let confirm = CreateButton::new(confirm_id(token))
-        .label("Confirm")
+        .label(if batch { "Confirm all" } else { "Confirm" })
         .style(ButtonStyle::Success);
     let cancel = CreateButton::new(crate::integrations::cancel_id(token))
         .label("Cancel")

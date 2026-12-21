@@ -264,8 +264,8 @@ mod tests {
         let admin = PendingRecord {
             invoker_id: 7,
             action: PendingAction::DiscordAdmin(crate::discord_admin::AdminPending {
-                guild_id: 1,
                 invoker_id: 7,
+                guild_id: 1,
                 summary: "Create category `Raids`.".into(),
                 action: crate::discord_admin::AdminAction::CreateCategory {
                     name: "Raids".into(),
@@ -275,5 +275,65 @@ mod tests {
         };
         assert!(!guild_matches(admin.action.guild_id(), Some(9)));
         assert!(guild_matches(admin.action.guild_id(), Some(1)));
+
+        let batch = PendingRecord {
+            invoker_id: 7,
+            action: PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
+                invoker_id: 7,
+                guild_id: 1,
+                summary: "Confirm these server changes:\n1. Create category `Raids`.\n2. Create category `Ops`.".into(),
+                actions: vec![
+                    crate::discord_admin::AdminPending {
+                        invoker_id: 7,
+                        guild_id: 1,
+                        summary: "Create category `Raids`.".into(),
+                        action: crate::discord_admin::AdminAction::CreateCategory {
+                            name: "Raids".into(),
+                            position: None,
+                        },
+                    },
+                    crate::discord_admin::AdminPending {
+                        invoker_id: 7,
+                        guild_id: 1,
+                        summary: "Create category `Ops`.".into(),
+                        action: crate::discord_admin::AdminAction::CreateCategory {
+                            name: "Ops".into(),
+                            position: None,
+                        },
+                    },
+                ],
+            }),
+        };
+        assert_eq!(batch.invoker_id, 7);
+        assert_eq!(batch.action.invoker_id(), 7);
+        assert!(!guild_matches(batch.action.guild_id(), Some(9)));
+        assert!(guild_matches(batch.action.guild_id(), Some(1)));
+        assert!(!guild_matches(batch.action.guild_id(), None));
+    }
+
+    #[test]
+    fn batch_confirm_token_is_invoker_only_for_confirm_and_cancel() {
+        let book = TokenBook::new();
+        let now = Instant::now();
+        let record = PendingRecord {
+            invoker_id: 7,
+            action: PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
+                invoker_id: 7,
+                guild_id: 1,
+                summary: "Confirm these server changes:\n1. A\n2. B".into(),
+                actions: vec![],
+            }),
+        };
+        book.insert("batch", record, Duration::from_secs(300), now);
+        // A different user cannot consume the token on Confirm or Cancel.
+        assert_eq!(book.take_if_invoker("batch", 8, now), TakeResult::WrongUser);
+        match book.take_if_invoker("batch", 7, now) {
+            TakeResult::Taken(rec) => {
+                assert_eq!(rec.invoker_id, 7);
+                assert_eq!(rec.action.guild_id(), 1);
+            }
+            other => panic!("expected take, got {other:?}"),
+        }
+        assert_eq!(book.take_if_invoker("batch", 7, now), TakeResult::Missing);
     }
 }

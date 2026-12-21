@@ -29,6 +29,10 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   A webhook cannot run a write and is not sent to the LLM.
 
 ### Added
+- Discord server-management writes from one assistant turn can share a single
+  Confirm click. Related changes, such as two channel overwrites, are listed
+  together and applied in order after Confirm. A mid-batch failure stops the
+  rest and reports which steps already ran.
 - Native Discord server-management tools, opted in per guild with `/server-tools`
   (`enable`, `disable`, `status`). Reads list channels, categories, roles, and
   overwrites. Writes create or edit categories, channels, and roles, and patch

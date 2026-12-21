@@ -126,6 +126,13 @@ impl RedisState {
         }
         Ok(count <= crate::discord_admin::actions::ADMIN_WRITES_PER_WINDOW)
     }
+
+    /// Writes already counted in the current window. Missing keys are zero.
+    pub async fn admin_writes_used(&mut self, guild_id: u64) -> Result<u32> {
+        let key = format!("husk:admin_rl:{guild_id}");
+        let count: Option<u32> = self.conn.get(&key).await?;
+        Ok(count.unwrap_or(0))
+    }
 }
 
 /// Parse a `"guild:thread"` idle-watch member back into ids.
