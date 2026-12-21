@@ -511,17 +511,19 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
         }
     };
     let Some(record) = peeked else {
+        let expired = "That confirmation expired or was already used.";
         let _ = component
             .create_response(
                 ctx,
                 CreateInteractionResponse::UpdateMessage(
                     CreateInteractionResponseMessage::new()
-                        .content("That confirmation expired or was already used.")
+                        .content(expired)
                         .components(Vec::new())
                         .allowed_mentions(no_mentions()),
                 ),
             )
             .await;
+        record_history_outcome(data, component.channel_id.get(), None, expired).await;
         return;
     };
     if record.invoker_id != user_id {
@@ -558,6 +560,13 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
                 ),
             )
             .await;
+        record_history_outcome(
+            data,
+            component.channel_id.get(),
+            Some(record.action.summary()),
+            "Cancelled.",
+        )
+        .await;
         return;
     }
 
@@ -571,7 +580,16 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
     match &record.action {
         crate::tools::PendingAction::DiscordAdmin(_)
         | crate::tools::PendingAction::DiscordAdminBatch(_) => {
-            confirm_discord_admin(ctx, data, component, token, user_id, guild_id.get()).await;
+            confirm_discord_admin(
+                ctx,
+                data,
+                component,
+                token,
+                user_id,
+                guild_id.get(),
+                record.action.summary(),
+            )
+            .await;
         }
         crate::tools::PendingAction::Integration(_) => {
             confirm_integration(ctx, data, component, &record, token, user_id, guild_id).await;
@@ -586,6 +604,7 @@ async fn confirm_discord_admin(
     token: &str,
     user_id: u64,
     guild_id: u64,
+    summary: &str,
 ) {
     if let Err(err) = component.defer(ctx).await {
         tracing::warn!("confirm defer failed: {err}");
@@ -593,14 +612,16 @@ async fn confirm_discord_admin(
     }
     let taken = take(data, token, user_id).await;
     let TakeResult::Taken(record) = taken else {
+        let expired = "That confirmation expired or was already used.";
         let _ = component
             .edit_response(
                 ctx,
                 EditInteractionResponse::new()
-                    .content("That confirmation expired or was already used.")
+                    .content(expired)
                     .components(Vec::new()),
             )
             .await;
+        record_history_outcome(data, component.channel_id.get(), Some(summary), expired).await;
         return;
     };
     let actions = match record.action {
@@ -642,10 +663,11 @@ async fn confirm_discord_admin(
         .edit_response(
             ctx,
             EditInteractionResponse::new()
-                .content(content)
+                .content(&content)
                 .components(Vec::new()),
         )
         .await;
+    record_history_outcome(data, component.channel_id.get(), Some(summary), &content).await;
 }
 
 async fn confirm_integration(
@@ -700,14 +722,22 @@ async fn confirm_integration(
     }
     let taken = take(data, token, user_id).await;
     let TakeResult::Taken(record) = taken else {
+        let expired = "That confirmation expired or was already used.";
         let _ = component
             .edit_response(
                 ctx,
                 EditInteractionResponse::new()
-                    .content("That confirmation expired or was already used.")
+                    .content(expired)
                     .components(Vec::new()),
             )
             .await;
+        record_history_outcome(
+            data,
+            component.channel_id.get(),
+            Some(record.action.summary()),
+            expired,
+        )
+        .await;
         return;
     };
     let crate::tools::PendingAction::Integration(action) = record.action else {
@@ -745,10 +775,32 @@ async fn confirm_integration(
         .edit_response(
             ctx,
             EditInteractionResponse::new()
-                .content(content)
+                .content(&content)
                 .components(Vec::new()),
         )
         .await;
+    record_history_outcome(
+        data,
+        component.channel_id.get(),
+        Some(&action.summary),
+        &content,
+    )
+    .await;
+}
+
+async fn record_history_outcome(
+    data: &BotData,
+    thread_id: u64,
+    summary: Option<&str>,
+    outcome: &str,
+) {
+    let mut redis = data.redis.lock().await;
+    if let Err(err) = redis
+        .record_confirm_outcome(thread_id, summary, outcome)
+        .await
+    {
+        tracing::warn!("failed to update thread confirmation history: {err}");
+    }
 }
 
 async fn take(data: &BotData, token: &str, invoker: u64) -> TakeResult {

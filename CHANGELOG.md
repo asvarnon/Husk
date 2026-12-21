@@ -81,6 +81,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   OpenAI, …). Local runners ignore it. Sent on both chat and distillation.
 
 ### Fixed
+- Confirm-gated writes no longer store `"Waiting for confirmation: …"` in
+  thread history. That assistant text was copied by small local models on the
+  next turn, so Husk replied with a fake confirmation prompt and never attached
+  Confirm / Cancel buttons. History now records a non-copyable pending note,
+  rewrites leftover legacy waiting text, and replaces the pending turn with the
+  Confirm, Cancel, or expiry outcome. Tool-use guidance tells the model never
+  to write confirmation prompts and to emit every independent write call in the
+  same turn.
 - `discord_set_channel_overwrite` now advertises the allowed channel permission
   names as a JSON Schema `enum` on `allow`, `deny`, and `clear`, so small local
   models do not burn tool rounds guessing those names.
