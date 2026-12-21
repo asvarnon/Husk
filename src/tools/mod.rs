@@ -46,8 +46,8 @@ mod pending_tests {
         assert_eq!(back, action);
 
         let admin = PendingAction::DiscordAdmin(AdminPending {
-            guild_id: 2,
             invoker_id: 7,
+            guild_id: 2,
             channel_id: 50,
             perm_channel_id: 50,
             summary: "Create category `Raids`.".into(),
@@ -60,6 +60,44 @@ mod pending_tests {
         assert_eq!(json["kind"], "discord_admin");
         let back: PendingAction = serde_json::from_value(json).unwrap();
         assert_eq!(back, admin);
+
+        let batch = PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
+            invoker_id: 7,
+            guild_id: 2,
+            summary: "Confirm these server changes:\n1. Create category `Raids`.\n2. Create category `Ops`.".into(),
+            actions: vec![
+                AdminPending {
+                    invoker_id: 7,
+                    guild_id: 2,
+                    channel_id: 50,
+                    perm_channel_id: 50,
+                    summary: "Create category `Raids`.".into(),
+                    action: crate::discord_admin::AdminAction::CreateCategory {
+                        name: "Raids".into(),
+                        position: None,
+                    },
+                },
+                AdminPending {
+                    invoker_id: 7,
+                    guild_id: 2,
+                    channel_id: 50,
+                    perm_channel_id: 50,
+                    summary: "Create category `Ops`.".into(),
+                    action: crate::discord_admin::AdminAction::CreateCategory {
+                        name: "Ops".into(),
+                        position: None,
+                    },
+                },
+            ],
+        });
+        let json = serde_json::to_value(&batch).unwrap();
+        assert_eq!(json["kind"], "discord_admin_batch");
+        let back: PendingAction = serde_json::from_value(json).unwrap();
+        assert_eq!(back, batch);
+        assert_eq!(batch.guild_id(), 2);
+        assert_eq!(batch.invoker_id(), 7);
+        assert!(batch.is_batch());
+        assert!(!admin.is_batch());
     }
 
     #[test]
@@ -76,6 +114,38 @@ mod pending_tests {
         let re = regex::Regex::new(r#""invoker_id":(\d+)"#).unwrap();
         let caps = re.captures(&json).unwrap();
         assert_eq!(&caps[1], "42");
+
+        let batch = PendingRecord {
+            invoker_id: 42,
+            action: PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
+                invoker_id: 42,
+                guild_id: 1,
+                summary: "Confirm these server changes:\n1. A\n2. B".into(),
+                actions: vec![],
+            }),
+        };
+        let json = serde_json::to_string(&batch).unwrap();
+        assert!(
+            json.starts_with("{\"invoker_id\":42"),
+            "Lua take_if_invoker matches the first invoker_id: {json}"
+        );
+        let caps = re.captures(&json).unwrap();
+        assert_eq!(&caps[1], "42");
+    }
+
+    #[test]
+    fn admin_batch_pending_serializes_invoker_id_first() {
+        let batch = crate::discord_admin::AdminBatchPending {
+            invoker_id: 42,
+            guild_id: 1,
+            summary: "Confirm these server changes:\n1. A\n2. B".into(),
+            actions: vec![],
+        };
+        let json = serde_json::to_string(&batch).unwrap();
+        assert!(
+            json.starts_with("{\"invoker_id\":42"),
+            "AdminBatchPending keeps invoker_id first: {json}"
+        );
     }
 
     #[test]
@@ -111,6 +181,7 @@ pub struct IntegrationPending {
 pub enum PendingAction {
     Integration(IntegrationPending),
     DiscordAdmin(crate::discord_admin::AdminPending),
+    DiscordAdminBatch(crate::discord_admin::AdminBatchPending),
 }
 
 impl PendingAction {
@@ -118,6 +189,7 @@ impl PendingAction {
         match self {
             PendingAction::Integration(action) => action.guild_id,
             PendingAction::DiscordAdmin(action) => action.guild_id,
+            PendingAction::DiscordAdminBatch(action) => action.guild_id,
         }
     }
 
@@ -125,6 +197,7 @@ impl PendingAction {
         match self {
             PendingAction::Integration(action) => action.invoker_id,
             PendingAction::DiscordAdmin(action) => action.invoker_id,
+            PendingAction::DiscordAdminBatch(action) => action.invoker_id,
         }
     }
 
@@ -132,7 +205,12 @@ impl PendingAction {
         match self {
             PendingAction::Integration(action) => &action.summary,
             PendingAction::DiscordAdmin(action) => &action.summary,
+            PendingAction::DiscordAdminBatch(action) => &action.summary,
         }
+    }
+
+    pub fn is_batch(&self) -> bool {
+        matches!(self, PendingAction::DiscordAdminBatch(action) if action.actions.len() > 1)
     }
 }
 

@@ -24,11 +24,14 @@ use std::sync::Mutex;
 
 pub const ADMIN_WRITES_PER_WINDOW: u32 = 20;
 pub const ADMIN_WINDOW_SECS: u64 = 60;
+/// Cap on Confirm-gated Discord admin writes collected from one assistant turn.
+pub const ADMIN_BATCH_MAX: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminPending {
-    pub guild_id: u64,
+    /// First field so a nested payload still exposes `invoker_id` early.
     pub invoker_id: u64,
+    pub guild_id: u64,
     /// Conversation channel when the write was proposed. Confirm re-checks
     /// current-thread and current-channel delete guards against these ids.
     #[serde(default)]
@@ -37,6 +40,54 @@ pub struct AdminPending {
     pub perm_channel_id: u64,
     pub summary: String,
     pub action: AdminAction,
+}
+
+/// Several Discord admin writes waiting on one Confirm click.
+/// `invoker_id` is first so Redis Lua `take_if_invoker` stays valid if this
+/// record is ever stored at the top level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminBatchPending {
+    pub invoker_id: u64,
+    pub guild_id: u64,
+    pub summary: String,
+    pub actions: Vec<AdminPending>,
+}
+
+impl AdminBatchPending {
+    pub fn from_actions(actions: Vec<AdminPending>) -> Option<Self> {
+        let first = actions.first()?;
+        let invoker_id = first.invoker_id;
+        let guild_id = first.guild_id;
+        if actions
+            .iter()
+            .any(|action| action.invoker_id != invoker_id || action.guild_id != guild_id)
+        {
+            return None;
+        }
+        let summary = format_batch_summary(&actions);
+        Some(Self {
+            invoker_id,
+            guild_id,
+            summary,
+            actions,
+        })
+    }
+}
+
+/// Single-action plans keep the existing one-line summary. Multi-action plans
+/// list every step so the invoker can review them under one Confirm button.
+pub fn format_batch_summary(actions: &[AdminPending]) -> String {
+    match actions {
+        [] => String::new(),
+        [one] => one.summary.clone(),
+        many => {
+            let mut text = String::from("Confirm these server changes:\n");
+            for (index, action) in many.iter().enumerate() {
+                text.push_str(&format!("{}. {}\n", index + 1, action.summary.trim()));
+            }
+            text.trim_end().to_string()
+        }
+    }
 }
 
 /// Channel ids of the conversation that proposed a write.
@@ -416,8 +467,8 @@ pub async fn propose(
     }
     let summary = format_summary(&action, &loaded.channels, &loaded.guild, &threads);
     Ok(AdminPending {
-        guild_id,
         invoker_id,
+        guild_id,
         channel_id: scope.channel_id,
         perm_channel_id: scope.perm_channel_id,
         summary,
@@ -616,6 +667,10 @@ async fn revalidate(
 pub trait WriteLimit: Send + Sync {
     /// Count one confirmed write. `Ok(())` means the write may proceed.
     async fn count_write(&self, guild_id: u64) -> Result<(), String>;
+
+    /// Reject a multi-action Confirm before any step runs when the remaining
+    /// window cannot fit the whole batch. Does not consume slots.
+    async fn ensure_capacity(&self, guild_id: u64, needed: u32) -> Result<(), String>;
 }
 
 pub struct RedisWriteLimit<'a> {
@@ -634,13 +689,27 @@ impl WriteLimit for RedisWriteLimit<'_> {
                 if ok {
                     Ok(())
                 } else {
-                    Err(
-                        "this server has hit the Discord admin write limit; try again in a minute"
-                            .into(),
-                    )
+                    Err(rate_limit_message())
                 }
             })
     }
+
+    async fn ensure_capacity(&self, guild_id: u64, needed: u32) -> Result<(), String> {
+        let mut redis = self.redis.lock().await;
+        let used = redis
+            .admin_writes_used(guild_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if used.saturating_add(needed) > ADMIN_WRITES_PER_WINDOW {
+            Err(rate_limit_message())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn rate_limit_message() -> String {
+    "this server has hit the Discord admin write limit; try again in a minute".into()
 }
 
 #[cfg(test)]
@@ -667,7 +736,17 @@ impl WriteLimit for MemoryWriteLimit {
         let entry = counts.entry(guild_id).or_insert(0);
         *entry += 1;
         if *entry > self.max {
-            Err("this server has hit the Discord admin write limit; try again in a minute".into())
+            Err(rate_limit_message())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn ensure_capacity(&self, guild_id: u64, needed: u32) -> Result<(), String> {
+        let counts = self.counts.lock().expect("rate limit");
+        let used = counts.get(&guild_id).copied().unwrap_or(0);
+        if used.saturating_add(needed) > self.max {
+            Err(rate_limit_message())
         } else {
             Ok(())
         }
@@ -675,6 +754,85 @@ impl WriteLimit for MemoryWriteLimit {
 }
 
 pub async fn execute_confirmed(
+    gateway: &dyn GuildAdmin,
+    store: &IntegrationStore,
+    limit: &dyn WriteLimit,
+    pending: &AdminPending,
+    bot_id: u64,
+    component_guild: u64,
+) -> Result<String, PolicyError> {
+    execute_confirmed_batch(
+        gateway,
+        store,
+        limit,
+        std::slice::from_ref(pending),
+        bot_id,
+        component_guild,
+    )
+    .await
+}
+
+/// Apply a Confirm plan in order. Each step re-checks opt-in, guild, live
+/// Discord permissions, and the per-guild write limit. A multi-action plan is
+/// refused up front when the remaining rate-limit window cannot fit every step.
+/// If a later step fails, earlier steps stay applied and the report names both.
+pub async fn execute_confirmed_batch(
+    gateway: &dyn GuildAdmin,
+    store: &IntegrationStore,
+    limit: &dyn WriteLimit,
+    actions: &[AdminPending],
+    bot_id: u64,
+    component_guild: u64,
+) -> Result<String, PolicyError> {
+    let Some(first) = actions.first() else {
+        return Err(PolicyError::Invalid("no server changes to apply".into()));
+    };
+    if actions
+        .iter()
+        .any(|action| action.guild_id != first.guild_id || action.invoker_id != first.invoker_id)
+    {
+        return Err(PolicyError::Denied(
+            "that confirmation mixes servers or invokers".into(),
+        ));
+    }
+    if first.guild_id != component_guild {
+        return Err(PolicyError::Denied(
+            "that confirmation belongs to a different server".into(),
+        ));
+    }
+    if actions.len() > 1 {
+        limit
+            .ensure_capacity(first.guild_id, actions.len() as u32)
+            .await
+            .map_err(PolicyError::Denied)?;
+    }
+
+    let mut applied = Vec::new();
+    for (index, pending) in actions.iter().enumerate() {
+        match execute_one(gateway, store, limit, pending, bot_id, component_guild).await {
+            Ok(result) => applied.push(result),
+            Err(err) => {
+                if applied.is_empty() {
+                    return Err(err);
+                }
+                return Ok(format_partial_batch(
+                    &applied,
+                    index + 1,
+                    pending,
+                    &err,
+                    &actions[index + 1..],
+                ));
+            }
+        }
+    }
+    if applied.len() == 1 {
+        Ok(applied.pop().expect("one applied step"))
+    } else {
+        Ok(format_completed_batch(&applied))
+    }
+}
+
+async fn execute_one(
     gateway: &dyn GuildAdmin,
     store: &IntegrationStore,
     limit: &dyn WriteLimit,
@@ -717,6 +875,47 @@ pub async fn execute_confirmed(
         "applied Discord admin change"
     );
     Ok(result)
+}
+
+fn format_completed_batch(applied: &[String]) -> String {
+    let mut text = format!("Applied {} server changes:\n", applied.len());
+    for (index, result) in applied.iter().enumerate() {
+        text.push_str(&format!("{}. {}\n", index + 1, result.trim()));
+    }
+    text.trim_end().to_string()
+}
+
+fn format_partial_batch(
+    applied: &[String],
+    failed_step: usize,
+    failed: &AdminPending,
+    err: &PolicyError,
+    remaining: &[AdminPending],
+) -> String {
+    let mut text = String::from("Stopped after a failure. Some changes were already applied.\n");
+    text.push_str("Applied:\n");
+    for (index, result) in applied.iter().enumerate() {
+        text.push_str(&format!("{}. {}\n", index + 1, result.trim()));
+    }
+    text.push_str(&format!(
+        "Failed step {failed_step} ({}): {}\n",
+        failed.summary.trim(),
+        err.clone().into_tool_text()
+    ));
+    if remaining.is_empty() {
+        text.push_str("No later steps were attempted.");
+    } else {
+        text.push_str("Not applied:\n");
+        for (offset, action) in remaining.iter().enumerate() {
+            text.push_str(&format!(
+                "{}. {}\n",
+                failed_step + 1 + offset,
+                action.summary.trim()
+            ));
+        }
+        text = text.trim_end().to_string();
+    }
+    text
 }
 
 async fn apply(

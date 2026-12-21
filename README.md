@@ -16,7 +16,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
 - **Integrations.** Built-in TOML manifests (Raid-Helper first). A guild turns one on with `/integrate`. Secrets are stored per guild, encrypted. Optional inbound webhooks post a fixed notice; they never reach the model.
-- **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels, roles, and threads, and propose channel, category, role, overwrite, and cleanup deletes. Writes wait for Confirm.
+- **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels, roles, and threads, and propose channel, category, role, overwrite, and cleanup deletes. Writes wait for Confirm. Related writes from the same turn share one Confirm button.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
 ## How memory works

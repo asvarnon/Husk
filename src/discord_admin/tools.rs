@@ -1044,8 +1044,8 @@ mod tests {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
         let pending = AdminPending {
-            guild_id: 1,
             invoker_id: 7,
+            guild_id: 1,
             channel_id: 50,
             perm_channel_id: 50,
             summary: "Create category `Raids`.".into(),
@@ -1167,6 +1167,236 @@ mod tests {
             ToolOutcome::Result(text) => assert!(text.contains("private threads"), "{text}"),
             ToolOutcome::NeedsConfirmation(_) => panic!("private thread asked for confirm"),
         }
+    }
+
+    fn category_pending(name: &str) -> AdminPending {
+        AdminPending {
+            invoker_id: 7,
+            guild_id: 1,
+            channel_id: 50,
+            perm_channel_id: 50,
+            summary: format!("Create category `{name}`."),
+            action: AdminAction::CreateCategory {
+                name: name.into(),
+                position: None,
+            },
+        }
+    }
+
+    fn thread_pending(thread_id: u64, name: &str) -> AdminPending {
+        AdminPending {
+            invoker_id: 7,
+            guild_id: 1,
+            channel_id: 50,
+            perm_channel_id: 50,
+            summary: format!("Delete thread `{name}` (`{thread_id}`)."),
+            action: AdminAction::DeleteThread { thread_id },
+        }
+    }
+
+    #[test]
+    fn batch_summary_numbers_every_planned_action() {
+        let one = category_pending("Raids");
+        assert_eq!(
+            crate::discord_admin::actions::format_batch_summary(std::slice::from_ref(&one)),
+            "Create category `Raids`."
+        );
+        let many = [category_pending("Raids"), category_pending("Ops")];
+        let summary = crate::discord_admin::actions::format_batch_summary(&many);
+        assert_eq!(
+            summary,
+            "Confirm these server changes:\n1. Create category `Raids`.\n2. Create category `Ops`."
+        );
+        let batch = crate::discord_admin::AdminBatchPending::from_actions(many.to_vec()).unwrap();
+        assert_eq!(batch.invoker_id, 7);
+        assert_eq!(batch.summary, summary);
+    }
+
+    #[tokio::test]
+    async fn single_action_confirm_still_applies() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let pending = category_pending("Raids");
+        let limit = MemoryWriteLimit::new(20);
+        let msg = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
+            .await
+            .unwrap();
+        assert!(msg.contains("Raids"), "{msg}");
+        assert!(!msg.contains("Applied 1"), "{msg}");
+        assert!(gateway
+            .snapshot_channels()
+            .iter()
+            .any(|c| c.name == "Raids" && c.kind == ChannelKind::Category));
+    }
+
+    #[tokio::test]
+    async fn sequential_batch_applies_every_step() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [category_pending("Raids"), category_pending("Ops")];
+        let limit = MemoryWriteLimit::new(20);
+        let msg = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("Applied 2 server changes"), "{msg}");
+        assert!(msg.contains("1. "), "{msg}");
+        assert!(msg.contains("2. "), "{msg}");
+        let names: Vec<_> = gateway
+            .snapshot_channels()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "Raids"), "{names:?}");
+        assert!(names.iter().any(|n| n == "Ops"), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn mid_batch_failure_stops_and_reports_partial_progress() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [
+            category_pending("Raids"),
+            AdminPending {
+                invoker_id: 7,
+                guild_id: 1,
+                channel_id: 50,
+                perm_channel_id: 50,
+                summary: "Edit `missing`.".into(),
+                action: AdminAction::EditChannel {
+                    channel_id: 999,
+                    name: Some("gone".into()),
+                    topic: None,
+                    parent: crate::discord_admin::actions::StoredParent::Unchanged,
+                    position: None,
+                },
+            },
+            category_pending("Ops"),
+        ];
+        let limit = MemoryWriteLimit::new(20);
+        let msg = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("Stopped after a failure"), "{msg}");
+        assert!(msg.contains("Applied:"), "{msg}");
+        assert!(msg.contains("Raids"), "{msg}");
+        assert!(msg.contains("Failed step 2"), "{msg}");
+        assert!(msg.contains("Not applied:"), "{msg}");
+        assert!(msg.contains("Ops"), "{msg}");
+        let names: Vec<_> = gateway
+            .snapshot_channels()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "Raids"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "Ops"), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_rate_limit_rejects_the_whole_plan() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [category_pending("Raids"), category_pending("Ops")];
+        let limit = MemoryWriteLimit::new(1);
+        let err = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.into_tool_text().contains("write limit"));
+        let names: Vec<_> = gateway
+            .snapshot_channels()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "Raids" || n == "Ops"),
+            "{names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_confirm_rechecks_guild_and_opt_in() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [category_pending("Raids"), category_pending("Ops")];
+        let limit = MemoryWriteLimit::new(20);
+        let err = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            99,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.into_tool_text().contains("different server"));
+
+        store.set_discord_admin(1, false).await.unwrap();
+        let err = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.into_tool_text().contains("not enabled"));
+        assert!(gateway
+            .snapshot_channels()
+            .iter()
+            .all(|c| c.name != "Raids" && c.name != "Ops"));
+    }
+
+    #[tokio::test]
+    async fn batch_delete_threads_applies_every_step() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [
+            thread_pending(81, "old-thread"),
+            thread_pending(82, "archived-old"),
+        ];
+        let limit = MemoryWriteLimit::new(20);
+        let msg = crate::discord_admin::execute_confirmed_batch(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(msg.contains("Applied 2 server changes"), "{msg}");
+        let remaining: Vec<_> = gateway
+            .snapshot_threads()
+            .into_iter()
+            .map(|thread| thread.id)
+            .collect();
+        assert!(!remaining.contains(&81), "{remaining:?}");
+        assert!(!remaining.contains(&82), "{remaining:?}");
+        assert!(remaining.contains(&80), "{remaining:?}");
     }
 
     fn thread_cx() -> ToolContext {
@@ -1476,8 +1706,8 @@ mod tests {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
         let pending = AdminPending {
-            guild_id: 1,
             invoker_id: 7,
+            guild_id: 1,
             channel_id: 81,
             perm_channel_id: 50,
             summary: "Delete thread `old-thread`.".into(),

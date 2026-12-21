@@ -12,6 +12,9 @@ pub enum ChatOutput {
     Confirm(PendingAction),
 }
 
+/// Cap on Confirm-gated Discord admin writes collected from one assistant turn.
+const MAX_ADMIN_BATCH: usize = crate::discord_admin::ADMIN_BATCH_MAX;
+
 // Circuit breaker on the tool-calling cycle: each iteration is one model round-trip, looping
 // only when the model requests tools (it reads the results next round). A model that never
 // settles on a final answer — endlessly calling tools — would otherwise loop forever, so cap
@@ -90,7 +93,7 @@ struct Choice {
 
 /// Appended after PERSONA and runtime context when any tools are advertised.
 /// Kept out of PERSONA so the configured voice stays intact.
-const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, or signups), call the matching tool directly. Husk automatically handles user confirmation with a Discord Confirm button. Never ask for confirmation in plain text instead of calling the tool, and never claim a server change succeeded unless a tool call actually ran and reported it.";
+const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, or signups), call the matching tool directly. Husk automatically handles user confirmation with a Discord Confirm button. Never ask for confirmation in plain text instead of calling the tool, and never claim a server change succeeded unless a tool call actually ran and reported it. When the user asks for multiple related server changes at once (for example two channel overwrites), emit all matching tool calls in the same turn so Husk can present them together under one Confirm button.";
 
 fn build_messages(
     history: &[StoredMessage],
@@ -302,6 +305,9 @@ pub async fn run_chat(
             "LLM requested tool calls"
         );
 
+        let mut slots = Vec::new();
+        let mut held_admin: Vec<HeldAdminWrite> = Vec::new();
+        let mut saw_error = false;
         for call in tool_calls {
             tracing::debug!(
                 tool_call_id = %call.id,
@@ -311,7 +317,8 @@ pub async fn run_chat(
             let args = match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                 Ok(value) => value,
                 Err(_) => {
-                    messages.push(tool_message(
+                    saw_error = true;
+                    slots.push(tool_message(
                         &call.id,
                         &format!(
                             "error: tool '{}' arguments were not valid JSON",
@@ -323,13 +330,74 @@ pub async fn run_chat(
             };
             match tools.dispatch(tool_cx, &call.function.name, args).await {
                 ToolOutcome::Result(text) => {
-                    messages.push(tool_message(&call.id, &text));
+                    if unresolved_tool_error(&text) {
+                        saw_error = true;
+                    }
+                    slots.push(tool_message(&call.id, &text));
+                }
+                ToolOutcome::NeedsConfirmation(PendingAction::DiscordAdmin(pending)) => {
+                    if held_admin.len() >= MAX_ADMIN_BATCH {
+                        saw_error = true;
+                        slots.push(tool_message(
+                            &call.id,
+                            &format!(
+                                "error: at most {MAX_ADMIN_BATCH} server changes can be confirmed at once"
+                            ),
+                        ));
+                    } else if held_admin.iter().any(|held| {
+                        held.pending.guild_id != pending.guild_id
+                            || held.pending.invoker_id != pending.invoker_id
+                    }) {
+                        saw_error = true;
+                        slots.push(tool_message(
+                            &call.id,
+                            "error: batched server changes must belong to the same server and invoker",
+                        ));
+                    } else {
+                        held_admin.push(HeldAdminWrite {
+                            call_id: call.id.clone(),
+                            pending,
+                        });
+                        slots.push(tool_message(
+                            &call.id,
+                            "pending: this server change is valid and will be included if every tool call in this turn succeeds",
+                        ));
+                    }
                 }
                 ToolOutcome::NeedsConfirmation(action) => {
-                    return Ok(ChatOutput::Confirm(action));
+                    // Integration writes still stop the turn on their own Confirm.
+                    // If Discord admin writes were already collected, keep going so
+                    // the model can separate the two kinds of confirmation.
+                    if held_admin.is_empty() && !saw_error {
+                        return Ok(ChatOutput::Confirm(action));
+                    }
+                    saw_error = true;
+                    slots.push(tool_message(
+                        &call.id,
+                        "error: confirm Discord server changes separately from other writes",
+                    ));
                 }
             }
         }
+
+        if !held_admin.is_empty() && !saw_error {
+            let actions: Vec<_> = held_admin.into_iter().map(|held| held.pending).collect();
+            return Ok(ChatOutput::Confirm(confirm_admin_actions(actions)));
+        }
+        if !held_admin.is_empty() {
+            for held in &held_admin {
+                if let Some(slot) = slots
+                    .iter_mut()
+                    .find(|message| message.tool_call_id.as_deref() == Some(held.call_id.as_str()))
+                {
+                    slot.content = Some(
+                        "error: this write was not queued because another tool call in this turn failed. Fix the failed call, then emit the write tools again."
+                            .into(),
+                    );
+                }
+            }
+        }
+        messages.extend(slots);
         // Falls through to the next loop iteration so the model can use the tool results.
     }
 
@@ -343,6 +411,26 @@ fn tool_message(id: &str, content: &str) -> ChatMessage {
         tool_calls: None,
         tool_call_id: Some(id.to_string()),
         reasoning_content: None,
+    }
+}
+
+struct HeldAdminWrite {
+    call_id: String,
+    pending: crate::discord_admin::AdminPending,
+}
+
+fn unresolved_tool_error(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("error:") || trimmed.starts_with("denied:")
+}
+
+fn confirm_admin_actions(actions: Vec<crate::discord_admin::AdminPending>) -> PendingAction {
+    if actions.len() == 1 {
+        PendingAction::DiscordAdmin(actions.into_iter().next().expect("one admin write"))
+    } else {
+        let batch = crate::discord_admin::AdminBatchPending::from_actions(actions)
+            .expect("held admin writes share guild and invoker");
+        PendingAction::DiscordAdminBatch(batch)
     }
 }
 
@@ -402,24 +490,98 @@ mod tests {
     }
 
     fn tool_reply(name: &str, args: serde_json::Value) -> String {
+        tool_reply_calls(&[("c1", name, args)])
+    }
+
+    fn tool_reply_calls(calls: &[(&str, &str, serde_json::Value)]) -> String {
+        let tool_calls: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|(id, name, args)| {
+                serde_json::json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": serde_json::to_string(args).unwrap()
+                    }
+                })
+            })
+            .collect();
         serde_json::json!({
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {
                     "role": "assistant",
                     "content": null,
-                    "tool_calls": [{
-                        "id": "c1",
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": serde_json::to_string(&args).unwrap()
-                        }
-                    }]
+                    "tool_calls": tool_calls
                 }
             }]
         })
         .to_string()
+    }
+
+    struct ConfirmWrite;
+
+    #[async_trait]
+    impl crate::tools::Tool for ConfirmWrite {
+        fn name(&self) -> &str {
+            "confirm_write"
+        }
+        fn definition(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "confirm_write",
+                    "description": "confirm write",
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": true}
+                }
+            })
+        }
+        async fn call(&self, _cx: &ToolContext, args: serde_json::Value) -> ToolOutcome {
+            if args.get("fail").and_then(|v| v.as_bool()) == Some(true) {
+                return ToolOutcome::Result("error: name is required".into());
+            }
+            let label = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("change");
+            ToolOutcome::NeedsConfirmation(PendingAction::DiscordAdmin(
+                crate::discord_admin::AdminPending {
+                    invoker_id: 7,
+                    guild_id: 1,
+                    channel_id: 50,
+                    perm_channel_id: 50,
+                    summary: format!("Create category `{label}`."),
+                    action: crate::discord_admin::AdminAction::CreateCategory {
+                        name: label.into(),
+                        position: None,
+                    },
+                },
+            ))
+        }
+    }
+
+    async fn chat_once(tools: &ToolSet, responses: Vec<String>) -> ChatOutput {
+        let cx = ToolContext::bare(reqwest::Client::new());
+        let history = [StoredMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            name: None,
+        }];
+        let base = serve(responses).await;
+        run_chat(
+            &reqwest::Client::new(),
+            &base,
+            "m",
+            &history,
+            "persona",
+            tools,
+            &cx,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -450,6 +612,11 @@ mod tests {
             with_text.contains("never claim a server change succeeded"),
             "{with_text}"
         );
+        assert!(
+            with_text.contains("multiple related server changes"),
+            "{with_text}"
+        );
+        assert!(with_text.contains("one Confirm button"), "{with_text}");
         assert!(!without_text.contains("Tool use:"), "{without_text}");
         assert!(
             !without_text.contains("Never ask for confirmation in plain text"),
@@ -514,6 +681,133 @@ mod tests {
         match out {
             ChatOutput::Reply(text) => assert_eq!(text, "recovered"),
             ChatOutput::Confirm(_) => panic!("unknown tool asked for confirm"),
+        }
+    }
+
+    #[tokio::test]
+    async fn single_admin_write_still_asks_for_one_confirm() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite));
+        let out = chat_once(
+            &tools,
+            vec![tool_reply(
+                "confirm_write",
+                serde_json::json!({"name": "Raids"}),
+            )],
+        )
+        .await;
+        match out {
+            ChatOutput::Confirm(PendingAction::DiscordAdmin(pending)) => {
+                assert_eq!(pending.summary, "Create category `Raids`.");
+                assert!(!pending.summary.contains("1. "));
+            }
+            ChatOutput::Confirm(other) => {
+                panic!("expected single admin confirm, got {:?}", other.summary())
+            }
+            ChatOutput::Reply(text) => panic!("expected confirm, got {text}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_admin_writes_in_one_turn_are_batched() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite));
+        let out = chat_once(
+            &tools,
+            vec![tool_reply_calls(&[
+                ("c1", "confirm_write", serde_json::json!({"name": "Raids"})),
+                ("c2", "confirm_write", serde_json::json!({"name": "Ops"})),
+            ])],
+        )
+        .await;
+        match out {
+            ChatOutput::Confirm(PendingAction::DiscordAdminBatch(batch)) => {
+                assert_eq!(batch.actions.len(), 2);
+                assert_eq!(batch.invoker_id, 7);
+                assert_eq!(batch.guild_id, 1);
+                assert!(batch.summary.contains("1. Create category `Raids`."));
+                assert!(batch.summary.contains("2. Create category `Ops`."));
+            }
+            ChatOutput::Confirm(other) => panic!("expected batch confirm, got {}", other.summary()),
+            ChatOutput::Reply(text) => panic!("expected confirm, got {text}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_and_admin_writes_in_one_turn_still_confirm_when_valid() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        tools.push(Arc::new(ConfirmWrite));
+        let out = chat_once(
+            &tools,
+            vec![tool_reply_calls(&[
+                ("c1", "echo", serde_json::json!({"n": 1})),
+                ("c2", "confirm_write", serde_json::json!({"name": "Raids"})),
+                ("c3", "confirm_write", serde_json::json!({"name": "Ops"})),
+            ])],
+        )
+        .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        match out {
+            ChatOutput::Confirm(PendingAction::DiscordAdminBatch(batch)) => {
+                assert_eq!(batch.actions.len(), 2);
+            }
+            ChatOutput::Confirm(other) => panic!("expected batch confirm, got {}", other.summary()),
+            ChatOutput::Reply(text) => panic!("expected confirm, got {text}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_error_returns_to_the_model_before_confirm() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite));
+        let out = chat_once(
+            &tools,
+            vec![
+                tool_reply_calls(&[
+                    ("c1", "confirm_write", serde_json::json!({"name": "Raids"})),
+                    ("c2", "confirm_write", serde_json::json!({"fail": true})),
+                ]),
+                r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixed"}}]}"#
+                    .into(),
+            ],
+        )
+        .await;
+        match out {
+            ChatOutput::Reply(text) => assert_eq!(text, "fixed"),
+            ChatOutput::Confirm(_) => panic!("invalid write still asked for confirm"),
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_batch_is_capped_and_does_not_confirm_overflow() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite));
+        let calls: Vec<(String, serde_json::Value)> = (0..11)
+            .map(|i| {
+                (
+                    format!("c{i}"),
+                    serde_json::json!({"name": format!("Cat{i}")}),
+                )
+            })
+            .collect();
+        let call_refs: Vec<(&str, &str, serde_json::Value)> = calls
+            .iter()
+            .map(|(id, args)| (id.as_str(), "confirm_write", args.clone()))
+            .collect();
+        let out = chat_once(
+            &tools,
+            vec![
+                tool_reply_calls(&call_refs),
+                r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"split the plan"}}]}"#
+                    .into(),
+            ],
+        )
+        .await;
+        match out {
+            ChatOutput::Reply(text) => assert_eq!(text, "split the plan"),
+            ChatOutput::Confirm(_) => panic!("overflow batch asked for confirm"),
         }
     }
 }

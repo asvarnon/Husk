@@ -268,6 +268,7 @@ impl Handler {
             ChatOutput::Confirm(action) => {
                 let token = integrations::new_token();
                 let summary = action.summary().to_string();
+                let batch = action.is_batch();
                 let record = integrations::PendingRecord {
                     invoker_id: action.invoker_id(),
                     action,
@@ -280,12 +281,12 @@ impl Handler {
                     .insert(&token, &record)
                     .await?;
                 }
-                thread_channel_id
-                    .send_message(
-                        &ctx.http,
-                        integrations::command::confirm_message(&summary, &token),
-                    )
-                    .await?;
+                let prompt = if batch {
+                    integrations::command::confirm_prompt(&summary, &token, true)
+                } else {
+                    integrations::command::confirm_message(&summary, &token)
+                };
+                thread_channel_id.send_message(&ctx.http, prompt).await?;
                 format!("Waiting for confirmation: {summary}")
             }
         };
