@@ -340,6 +340,17 @@ impl ToolSet {
             .collect()
     }
 
+    /// True when this turn is offering a tool that changes Discord or an integration.
+    pub fn advertises_write(&self, cx: &ToolContext) -> bool {
+        self.tools.iter().any(|tool| {
+            tool.advertise(cx)
+                && matches!(
+                    tool.access(),
+                    Access::WriteSelf | Access::WriteOthers | Access::Admin
+                )
+        })
+    }
+
     pub async fn dispatch(
         &self,
         cx: &ToolContext,

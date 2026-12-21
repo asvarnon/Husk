@@ -19,6 +19,21 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   reached.
 
 ### Fixed
+- Confirmed, canceled, and expired Discord button outcomes are stored as
+  system event logs instead of assistant replies. Chat load and distillation
+  rewrite legacy assistant turns that say `Applied N server changes:`, so a
+  small local model no longer copies that line and skips the write tools. A
+  reply that claims a batch was applied, or asks for chat confirmation while
+  write tools are available, is retried once and is not posted if it still
+  makes that claim. The Discord Confirm button is unchanged: writes still run
+  only after that click.
+- Thinking-mode replies with empty message content and a reasoning trace are
+  retried once for a visible answer or tool call. The reasoning text is not
+  sent to Discord or back to the model. `<think>` blocks are stripped from
+  replies.
+- Multi-stage server setup guidance tells the model to call write tools for
+  the current stage immediately, then name the stage that remains. It must not
+  write a bulleted plan or ask "Ready to apply these changes?".
 - On turn 1 of a channel mention, Discord admin tools now treat the newly
   created conversation thread as the current thread. `discord_list_threads`
   marks it `is_current_thread`, and `discord_archive_thread` refuses to

@@ -1008,7 +1008,7 @@ fn optional_u16(args: &Value, name: &str) -> Result<Option<u16>, PolicyError> {
 
 /// Action-first wording for Confirm-gated writes. Passive "must Confirm" text
 /// led small models to ask in chat and skip the tool call.
-const WRITE_ACTION_HINT: &str = "Call this tool immediately when the user asks to make this change. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first.";
+const WRITE_ACTION_HINT: &str = "Call this tool immediately when the user asks to make this change. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first. For a multi-stage setup, call this tool for the current stage now instead of listing later stages and asking the user to confirm in chat.";
 
 fn write_description(action: &str) -> String {
     format!("{action} {WRITE_ACTION_HINT}")
@@ -1592,6 +1592,11 @@ mod tests {
                 );
                 assert!(
                     description.contains("do not ask for confirmation in chat first"),
+                    "{}: {description}",
+                    kind.name()
+                );
+                assert!(
+                    description.contains("current stage"),
                     "{}: {description}",
                     kind.name()
                 );
