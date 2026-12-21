@@ -15,9 +15,9 @@ use super::policy::{
     check_overwrite_escalation, check_overwrite_lockout, check_topic_allowed, find_overwrite,
     merge_overwrite, moderate_permission, overwrite_is_empty, parse_color, parse_permission_list,
     permission_names, refuse_current_channel, refuse_current_thread, require_category_parent,
-    require_hierarchy, require_member_hierarchy, resolve_category, resolve_role, validate_name,
-    Actor, ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch,
-    OverwriteTarget, PolicyError, ThreadSnapshot,
+    require_hierarchy, resolve_category, resolve_role, validate_name, Actor, ChannelKind,
+    ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget, PolicyError,
+    ThreadSnapshot,
 };
 use crate::integrations::IntegrationStore;
 use async_trait::async_trait;
@@ -247,13 +247,15 @@ impl From<StoredParent> for ParentEdit {
     }
 }
 
-/// Code-generated Confirm text. Channel and role names are included as plain
-/// labels; Discord mention syntax is not emitted.
+/// Code-generated Confirm text. Channel, role, and member names are included as
+/// plain labels; Discord mention syntax and raw snowflake IDs are not emitted
+/// for people or roles.
 pub fn format_summary(
     action: &AdminAction,
     channels: &[ChannelSnapshot],
     guild: &GuildSnapshot,
     threads: &[ThreadSnapshot],
+    members: &[MemberSnapshot],
 ) -> String {
     match action {
         AdminAction::CreateCategory { name, position } => match position {
@@ -381,8 +383,8 @@ pub fn format_summary(
                 StoredTarget::Role(id) => guild
                     .role(*id)
                     .map(|r| format!("role `{}`", r.name))
-                    .unwrap_or_else(|| format!("role {id}")),
-                StoredTarget::Member(id) => format!("member {id}"),
+                    .unwrap_or_else(|| "that role".into()),
+                StoredTarget::Member(id) => format!("member {}", member_label(members, *id)),
             };
             let allow_n = permission_names(Permissions::from_bits_truncate(*allow));
             let deny_n = permission_names(Permissions::from_bits_truncate(*deny));
@@ -448,7 +450,10 @@ pub fn format_summary(
             let verb = if *add { "Add" } else { "Remove" };
             let prep = if *add { "to" } else { "from" };
             with_reason(
-                format!("{verb} role `{role}` {prep} member {member_id}."),
+                format!(
+                    "{verb} role `{role}` {prep} member {}.",
+                    member_label(members, *member_id)
+                ),
                 reason.as_deref(),
             )
         }
@@ -459,19 +464,18 @@ pub fn format_summary(
             delete_message_seconds,
             reason,
         } => {
+            let who = member_label(members, *member_id);
             let text = match action {
                 ModerateKind::Timeout => match duration_minutes {
-                    Some(0) | None => format!("Clear timeout on member {member_id}."),
+                    Some(0) | None => format!("Clear timeout on member {who}."),
                     Some(minutes) => {
-                        format!("Timeout member {member_id} for {minutes} minutes.")
+                        format!("Timeout member {who} for {minutes} minutes.")
                     }
                 },
-                ModerateKind::Kick => format!("Kick member {member_id}."),
+                ModerateKind::Kick => format!("Kick member {who}."),
                 ModerateKind::Ban => {
                     let seconds = delete_message_seconds.unwrap_or(0);
-                    format!(
-                        "Ban member {member_id} and delete {seconds} seconds of their messages."
-                    )
+                    format!("Ban member {who} and delete {seconds} seconds of their messages.")
                 }
             };
             with_reason(text, reason.as_deref())
@@ -546,6 +550,47 @@ fn join_or_none(names: &[String]) -> String {
     }
 }
 
+fn member_label(members: &[MemberSnapshot], id: u64) -> String {
+    members
+        .iter()
+        .find(|member| member.id == id)
+        .map(|member| format!("`{}`", member.display_name()))
+        .unwrap_or_else(|| "that member".into())
+}
+
+fn role_label(guild: &GuildSnapshot, id: u64) -> String {
+    guild
+        .role(id)
+        .map(|role| format!("`{}`", role.name))
+        .unwrap_or_else(|| "that role".into())
+}
+
+fn action_member_ids(action: &AdminAction) -> Vec<u64> {
+    match action {
+        AdminAction::SetChannelOverwrite {
+            target: StoredTarget::Member(id),
+            ..
+        }
+        | AdminAction::MemberRole { member_id: id, .. }
+        | AdminAction::ModerateMember { member_id: id, .. } => vec![*id],
+        _ => Vec::new(),
+    }
+}
+
+async fn load_members_for(
+    gateway: &dyn GuildAdmin,
+    guild_id: u64,
+    action: &AdminAction,
+) -> Vec<MemberSnapshot> {
+    let mut members = Vec::new();
+    for id in action_member_ids(action) {
+        if let Ok(member) = gateway.member(guild_id, id).await {
+            members.push(member);
+        }
+    }
+    members
+}
+
 pub struct LoadedGuild {
     pub guild: GuildSnapshot,
     pub channels: Vec<ChannelSnapshot>,
@@ -614,7 +659,8 @@ pub async fn propose(
             }
         }
     }
-    let summary = format_summary(&action, &loaded.channels, &loaded.guild, &threads);
+    let members = load_members_for(gateway, guild_id, &action).await;
+    let summary = format_summary(&action, &loaded.channels, &loaded.guild, &threads, &members);
     Ok(AdminPending {
         invoker_id,
         guild_id,
@@ -740,13 +786,15 @@ async fn revalidate(
                     }
                 }
                 OverwriteTarget::Member(user_id) => {
-                    let member = gateway
+                    // Channel overwrites are not moderation. Discord allows a
+                    // Manage Roles overwrite for any guild member, including
+                    // the owner and members above the bot in the role list.
+                    gateway
                         .member(loaded.guild.id, user_id)
                         .await
                         .map_err(|_| {
                             PolicyError::Invalid("that member is not in this server".into())
                         })?;
-                    require_member_hierarchy(&invoker, &bot, &member)?;
                 }
             }
             let patch = OverwritePatch {
@@ -1156,7 +1204,6 @@ async fn execute_one(
     tracing::info!(
         guild_id = pending.guild_id,
         invoker_id = pending.invoker_id,
-        action = pending.summary.as_str(),
         "applied Discord admin change"
     );
     Ok(result)
@@ -1206,7 +1253,7 @@ fn format_partial_batch(
 async fn apply(
     gateway: &dyn GuildAdmin,
     pending: &AdminPending,
-    _loaded: &LoadedGuild,
+    loaded: &LoadedGuild,
     reason: &str,
 ) -> Result<String, PolicyError> {
     match &pending.action {
@@ -1422,18 +1469,20 @@ async fn apply(
             role_id,
             ..
         } => {
+            let role = role_label(&loaded.guild, *role_id);
+            let member = member_result_label(gateway, pending.guild_id, *member_id).await;
             if *add {
                 gateway
                     .add_member_role(pending.guild_id, *member_id, *role_id, reason)
                     .await
                     .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                Ok(format!("Added role {role_id} to member {member_id}."))
+                Ok(format!("Added role {role} to {member}."))
             } else {
                 gateway
                     .remove_member_role(pending.guild_id, *member_id, *role_id, reason)
                     .await
                     .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                Ok(format!("Removed role {role_id} from member {member_id}."))
+                Ok(format!("Removed role {role} from {member}."))
             }
         }
         AdminAction::ModerateMember {
@@ -1442,45 +1491,48 @@ async fn apply(
             duration_minutes,
             delete_message_seconds,
             ..
-        } => match action {
-            ModerateKind::Timeout => {
-                let until = match duration_minutes.unwrap_or(0) {
-                    0 => None,
-                    minutes => Some(chrono::Utc::now().timestamp() + i64::from(minutes) * 60),
-                };
-                gateway
-                    .timeout_member(pending.guild_id, *member_id, until, reason)
-                    .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                if until.is_none() {
-                    Ok(format!("Cleared the timeout on member {member_id}."))
-                } else {
-                    Ok(format!(
-                        "Timed out member {member_id} for {} minutes.",
-                        duration_minutes.unwrap_or(0)
-                    ))
+        } => {
+            let member = member_result_label(gateway, pending.guild_id, *member_id).await;
+            match action {
+                ModerateKind::Timeout => {
+                    let until = match duration_minutes.unwrap_or(0) {
+                        0 => None,
+                        minutes => Some(chrono::Utc::now().timestamp() + i64::from(minutes) * 60),
+                    };
+                    gateway
+                        .timeout_member(pending.guild_id, *member_id, until, reason)
+                        .await
+                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    if until.is_none() {
+                        Ok(format!("Cleared the timeout on {member}."))
+                    } else {
+                        Ok(format!(
+                            "Timed out {member} for {} minutes.",
+                            duration_minutes.unwrap_or(0)
+                        ))
+                    }
+                }
+                ModerateKind::Kick => {
+                    gateway
+                        .kick_member(pending.guild_id, *member_id, reason)
+                        .await
+                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    Ok(format!("Kicked {member}."))
+                }
+                ModerateKind::Ban => {
+                    gateway
+                        .ban_member(
+                            pending.guild_id,
+                            *member_id,
+                            delete_message_seconds.unwrap_or(0),
+                            reason,
+                        )
+                        .await
+                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    Ok(format!("Banned {member}."))
                 }
             }
-            ModerateKind::Kick => {
-                gateway
-                    .kick_member(pending.guild_id, *member_id, reason)
-                    .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                Ok(format!("Kicked member {member_id}."))
-            }
-            ModerateKind::Ban => {
-                gateway
-                    .ban_member(
-                        pending.guild_id,
-                        *member_id,
-                        delete_message_seconds.unwrap_or(0),
-                        reason,
-                    )
-                    .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                Ok(format!("Banned member {member_id}."))
-            }
-        },
+        }
         AdminAction::ManageMessages {
             action,
             channel_id,
@@ -1547,6 +1599,14 @@ async fn apply(
             }
         }
     }
+}
+
+async fn member_result_label(gateway: &dyn GuildAdmin, guild_id: u64, member_id: u64) -> String {
+    gateway
+        .member(guild_id, member_id)
+        .await
+        .map(|member| format!("`{}`", member.display_name()))
+        .unwrap_or_else(|_| "that member".into())
 }
 
 fn action_reason(action: &AdminAction) -> Option<&str> {
@@ -1620,7 +1680,7 @@ pub async fn bind_overwrite_target(
             resolve_role(&loaded.guild.roles, target)?.id,
         )),
         "member" => Ok(StoredTarget::Member(
-            resolve_member_query(gateway, loaded.guild.id, target)
+            resolve_member_query(gateway, loaded.guild.id, loaded.invoker.id, target)
                 .await?
                 .id,
         )),
@@ -1671,4 +1731,87 @@ pub fn names_to_bits(value: Option<&serde_json::Value>) -> Result<u64, PolicyErr
 pub struct AdminDeps {
     pub gateway: Arc<dyn GuildAdmin>,
     pub store: Arc<IntegrationStore>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discord_admin::policy::{ChannelKind, RoleSnapshot};
+
+    fn guild() -> GuildSnapshot {
+        GuildSnapshot {
+            id: 1,
+            owner_id: 99,
+            roles: vec![RoleSnapshot {
+                id: 15,
+                name: "Lab Tester".into(),
+                position: 1,
+                permissions: Permissions::empty(),
+                color: 0,
+                hoist: false,
+                mentionable: false,
+                managed: false,
+                tags_present: false,
+            }],
+        }
+    }
+
+    fn member() -> MemberSnapshot {
+        MemberSnapshot {
+            id: 8,
+            username: "poptart".into(),
+            global_name: Some("ChivalrousPoptart".into()),
+            nick: Some("ChivalrousPoptart".into()),
+            roles: vec![],
+            is_bot: false,
+        }
+    }
+
+    #[test]
+    fn summaries_use_role_and_member_display_names() {
+        let channels = vec![ChannelSnapshot {
+            id: 50,
+            guild_id: 1,
+            name: "bot-experiments".into(),
+            kind: ChannelKind::Text,
+            parent_id: None,
+            position: 0,
+            topic: None,
+            overwrites: vec![],
+        }];
+        let members = vec![member()];
+        let role_summary = format_summary(
+            &AdminAction::MemberRole {
+                add: true,
+                member_id: 8,
+                role_id: 15,
+                reason: None,
+            },
+            &channels,
+            &guild(),
+            &[],
+            &members,
+        );
+        assert!(role_summary.contains("Lab Tester"));
+        assert!(role_summary.contains("ChivalrousPoptart"));
+        assert!(!role_summary.contains("member 8"));
+        assert!(!role_summary.contains("role 15"));
+
+        let overwrite = format_summary(
+            &AdminAction::SetChannelOverwrite {
+                channel_id: 50,
+                target: StoredTarget::Member(8),
+                allow: Permissions::MANAGE_MESSAGES.bits(),
+                deny: 0,
+                clear: 0,
+            },
+            &channels,
+            &guild(),
+            &[],
+            &members,
+        );
+        assert!(overwrite.contains("ChivalrousPoptart"));
+        assert!(!overwrite.contains("member 8"));
+        assert!(!overwrite.contains("<@"));
+    }
 }

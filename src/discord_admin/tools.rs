@@ -703,9 +703,13 @@ async fn bind_action(
                     ))
                 }
             };
-            let member =
-                resolve_member_query(gateway, loaded.guild.id, required_str(args, "member")?)
-                    .await?;
+            let member = resolve_member_query(
+                gateway,
+                loaded.guild.id,
+                loaded.invoker.id,
+                required_str(args, "member")?,
+            )
+            .await?;
             let role =
                 super::policy::resolve_role(&loaded.guild.roles, required_str(args, "role")?)?;
             Ok(AdminAction::MemberRole {
@@ -726,9 +730,13 @@ async fn bind_action(
                     ))
                 }
             };
-            let member =
-                resolve_member_query(gateway, loaded.guild.id, required_str(args, "member")?)
-                    .await?;
+            let member = resolve_member_query(
+                gateway,
+                loaded.guild.id,
+                loaded.invoker.id,
+                required_str(args, "member")?,
+            )
+            .await?;
             Ok(AdminAction::ModerateMember {
                 action,
                 member_id: member.id,
@@ -1018,7 +1026,7 @@ fn definition(kind: AdminToolKind) -> Value {
                 json!({
                     "channel": {"type": "string"},
                     "target_type": {"type": "string", "enum": ["role", "member"]},
-                    "target": {"type": "string", "description": "Role or member id, or unique name"},
+                    "target": {"type": "string", "description": "Role or member id, unique name, mention, or me/myself/self/i for the invoker"},
                     "allow": permission_list.clone(),
                     "deny": permission_list.clone(),
                     "clear": permission_list
@@ -1077,11 +1085,11 @@ fn definition(kind: AdminToolKind) -> Value {
         ),
         AdminToolKind::MemberRole => (
             write_description(
-                "Add or remove one role on a member. member accepts a user id, mention, server nick, global display name, or username. Cannot change @everyone, managed roles, or a role at or above your highest role or the bot's highest role.",
+                "Add or remove one role on a member. member accepts a user id, mention, me/myself/self/i for the invoker, server nick, global display name, or username. Cannot change @everyone, managed roles, or a role at or above your highest role or the bot's highest role.",
             ),
             json!({
                 "action": {"type": "string", "enum": ["add", "remove"]},
-                "member": {"type": "string", "description": "User id, mention, nick, global display name, or username"},
+                "member": {"type": "string", "description": "User id, mention, me/myself/self/i, nick, global display name, or username"},
                 "role": {"type": "string", "description": "Role id or unique name"},
                 "reason": {"type": "string"}
             }),
@@ -1093,7 +1101,7 @@ fn definition(kind: AdminToolKind) -> Value {
             ),
             json!({
                 "action": {"type": "string", "enum": ["timeout", "kick", "ban"]},
-                "member": {"type": "string", "description": "User id, mention, nick, global display name, or username"},
+                "member": {"type": "string", "description": "User id, mention, me/myself/self/i, nick, global display name, or username"},
                 "duration_minutes": {"type": "integer", "description": "Timeout only: 1-40320, or 0 to clear"},
                 "delete_message_seconds": {"type": "integer", "description": "Ban only: 0-604800"},
                 "reason": {"type": "string"}
@@ -2378,6 +2386,8 @@ mod tests {
             )
             .await,
         );
+        assert!(pending.summary.contains("Amazing Grace"));
+        assert!(!pending.summary.contains("member 8"));
         confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         let channel = gateway
             .snapshot_channels()
@@ -2422,8 +2432,14 @@ mod tests {
                 )
                 .await,
         );
-        assert!(pending.summary.contains("Temp"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(pending.summary.contains("Temp"));
+        assert!(pending.summary.contains("Amazing Grace"));
+        assert!(!pending.summary.contains("member 8"));
+        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains("Temp"));
+        assert!(applied.contains("Amazing Grace"));
+        assert!(!applied.contains("role 15"));
+        assert!(!applied.contains("member 8"));
         let grace = gateway
             .snapshot_members()
             .into_iter()
@@ -2446,8 +2462,11 @@ mod tests {
                 )
                 .await,
         );
-        assert!(pending.summary.contains("Kick"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(pending.summary.contains("Kick"));
+        assert!(pending.summary.contains("Amazing Grace"));
+        let kicked = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(kicked.contains("Amazing Grace"));
+        assert!(!kicked.contains("member 8"));
         assert!(gateway
             .snapshot_members()
             .iter()
@@ -2467,6 +2486,27 @@ mod tests {
                 .await,
         );
         assert!(text.contains("yourself"), "{text}");
+        let text = result_text(
+            moderate
+                .call(&cx(), json!({"action": "kick", "member": "me"}))
+                .await,
+        );
+        assert!(text.contains("yourself"));
+        let text = result_text(
+            moderate
+                .call(&cx(), json!({"action": "ban", "member": "myself"}))
+                .await,
+        );
+        assert!(text.contains("yourself"));
+        let text = result_text(
+            moderate
+                .call(
+                    &cx(),
+                    json!({"action": "timeout", "member": "i", "duration_minutes": 5}),
+                )
+                .await,
+        );
+        assert!(text.contains("yourself"));
         let text = result_text(
             moderate
                 .call(&cx(), json!({"action": "ban", "member": "<@2>"}))
@@ -2576,5 +2616,149 @@ mod tests {
             text.contains("highest role") || text.contains("above"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn member_overwrite_allows_owner_and_manage_messages() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let set = tool(
+            AdminToolKind::SetChannelOverwrite,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pending = pending_of(
+            set.call(
+                &cx(),
+                json!({
+                    "channel": "general",
+                    "target_type": "member",
+                    "target": "<@99>",
+                    "allow": ["MANAGE_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        assert!(pending.summary.contains("owner"));
+        assert!(pending.summary.contains("MANAGE_MESSAGES"));
+        assert!(!pending.summary.contains("member 99"));
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let channel = gateway
+            .snapshot_channels()
+            .into_iter()
+            .find(|channel| channel.id == 50)
+            .unwrap();
+        assert!(channel.overwrites.iter().any(|row| {
+            row.target == OverwriteTarget::Member(99)
+                && row.allow.contains(Permissions::MANAGE_MESSAGES)
+        }));
+
+        let pending = pending_of(
+            set.call(
+                &cx(),
+                json!({
+                    "channel": "general",
+                    "target_type": "member",
+                    "target": "chief",
+                    "allow": ["MANAGE_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        assert!(pending.summary.contains("chief"));
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+    }
+
+    #[tokio::test]
+    async fn one_hour_single_use_invite_is_accepted() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let invites = tool(AdminToolKind::ManageInvite, gateway.clone(), store.clone());
+        let pending = pending_of(
+            invites
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "create",
+                        "channel": "general",
+                        "max_age_secs": 3600,
+                        "max_uses": 1
+                    }),
+                )
+                .await,
+        );
+        assert!(pending.summary.contains("general"));
+        assert!(pending.summary.contains("3600"));
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let created = gateway
+            .snapshot_invites()
+            .into_iter()
+            .find(|invite| invite.max_age_secs == 3600 && invite.max_uses == 1);
+        assert!(created.is_some(), "expected a 1-hour single-use invite");
+    }
+
+    #[tokio::test]
+    async fn self_reference_resolves_member_role_and_overwrite_without_listing() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway.refuse_member_listing();
+
+        let roles = tool(AdminToolKind::MemberRole, gateway.clone(), store.clone());
+        let pending = pending_of(
+            roles
+                .call(
+                    &cx(),
+                    json!({"action": "add", "member": "me", "role": "Temp"}),
+                )
+                .await,
+        );
+        match &pending.action {
+            crate::discord_admin::AdminAction::MemberRole { member_id, .. } => {
+                assert_eq!(*member_id, 7);
+            }
+            other => panic!("expected member role action, got {other:?}"),
+        }
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let ada = gateway
+            .snapshot_members()
+            .into_iter()
+            .find(|member| member.id == 7)
+            .unwrap();
+        assert!(ada.roles.contains(&15));
+
+        let set = tool(
+            AdminToolKind::SetChannelOverwrite,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pending = pending_of(
+            set.call(
+                &cx(),
+                json!({
+                    "channel": "general",
+                    "target_type": "member",
+                    "target": "myself",
+                    "allow": ["MANAGE_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        match &pending.action {
+            crate::discord_admin::AdminAction::SetChannelOverwrite {
+                target: crate::discord_admin::actions::StoredTarget::Member(id),
+                ..
+            } => assert_eq!(*id, 7),
+            other => panic!("expected member overwrite, got {other:?}"),
+        }
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let channel = gateway
+            .snapshot_channels()
+            .into_iter()
+            .find(|channel| channel.id == 50)
+            .unwrap();
+        assert!(channel.overwrites.iter().any(|row| {
+            row.target == OverwriteTarget::Member(7)
+                && row.allow.contains(Permissions::MANAGE_MESSAGES)
+        }));
     }
 }

@@ -442,6 +442,9 @@ pub fn require_hierarchy(
     Ok(())
 }
 
+/// Kick, ban, timeout, and similar moderation. Channel permission overwrites
+/// must not use this check: Discord allows overwrites for the owner and for
+/// members whose roles sit above the bot.
 pub fn require_member_hierarchy(
     invoker: &Actor<'_>,
     bot: &Actor<'_>,
