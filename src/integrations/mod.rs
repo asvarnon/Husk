@@ -19,7 +19,7 @@ pub use store::{parse_secrets_key, IntegrationStore};
 pub use tool::{ManifestTool, OfferedTool};
 pub use validate::load_builtin;
 
-use crate::tools::{ToolContext, ToolSet, WebSearchTool};
+use crate::tools::{FetchUrlTool, ToolContext, ToolSet, WebSearchTool};
 use std::sync::Arc;
 
 /// Tools for one turn. Manifest tools the invoker cannot use are still present
@@ -27,6 +27,7 @@ use std::sync::Arc;
 pub async fn tools_for(
     cx: &ToolContext,
     searxng_url: Option<&str>,
+    fetch_tool: Arc<FetchUrlTool>,
     manifests: &[Arc<Manifest>],
     executor: &Arc<Executor>,
     store: &Arc<IntegrationStore>,
@@ -37,6 +38,7 @@ pub async fn tools_for(
             base_url: url.to_string(),
         }));
     }
+    tools.push(fetch_tool);
     for manifest in manifests {
         for op_name in manifest.ops.keys() {
             let inner = Arc::new(ManifestTool {

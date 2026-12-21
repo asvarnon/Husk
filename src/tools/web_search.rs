@@ -19,7 +19,7 @@ impl Tool for WebSearchTool {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the web for current information",
+                "description": "Search the web for current information. Results are short snippets. To read a result page, call fetch_url with its URL.",
                 "parameters": {
                     "type": "object",
                     "properties": {
