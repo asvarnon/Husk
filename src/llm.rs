@@ -103,7 +103,7 @@ const FORCE_ANSWER_GUIDANCE: &str = "Final reply: tools are unavailable on this 
 const EMPTY_SANITIZED_REPLY: &str =
     "I could not complete that request. Please try again with a simpler instruction.";
 
-/// One retry when thinking mode returns a trace and no visible answer.
+/// One retry per tool-calling phase when thinking mode returns a trace and no visible answer.
 const EMPTY_REASONING_NUDGE: &str = "Your previous response had no visible reply. Hidden reasoning is not shown to the user and was discarded. Respond now with the tool calls this step needs, or with a short final answer in the message content. Do not leave the content empty.";
 
 const EMPTY_REASONING_NUDGE_FORCED: &str = "Your previous response had no visible reply. Hidden reasoning is not shown to the user and was discarded. Tools are unavailable on this turn. Put the final answer in the message content now. Do not leave the content empty.";
@@ -197,7 +197,13 @@ pub async fn run_chat(
     );
 
     let writes_advertised = tools.advertises_write(tool_cx);
+    // One empty-reasoning retry per tool-calling phase. A later round that
+    // executes tools starts a new phase, so the budget resets. Retries still
+    // consume the round counter, and MAX_TOOL_ROUNDS bounds the turn.
     let mut reasoning_retried = false;
+    // Request-scoped: sent on the retry, then dropped so `messages` stays clean
+    // and later phases cannot accumulate duplicate nudge user turns.
+    let mut pending_reasoning_nudge: Option<&str> = None;
     let mut reply_guard_retried = false;
     // A guard retry must still be allowed to call tools, even when it lands on the last round.
     let mut suppress_force = false;
@@ -214,6 +220,9 @@ pub async fn run_chat(
             !suppress_force && round + 1 == MAX_TOOL_ROUNDS && !advertised.is_empty();
         suppress_force = false;
         let mut round_messages = messages.clone();
+        if let Some(nudge) = pending_reasoning_nudge.take() {
+            push_user_nudge(&mut round_messages, nudge);
+        }
         if force_answer {
             round_messages.push(ChatMessage {
                 role: "user".to_string(),
@@ -280,8 +289,8 @@ pub async fn run_chat(
             // Guard an empty final answer. Returning it would POST an empty Discord message —
             // "Cannot send an empty message". Thinking-mode models (Qwen3.5 with reasoning on)
             // sometimes stop with empty `content` and the answer only in `reasoning_content`.
-            // Retry once for a visible answer or tool call. Never send the trace to Discord and
-            // never put it back into the next request.
+            // Retry once per phase for a visible answer or tool call. Never send the trace to
+            // Discord and never put it back into the next request.
             if content.trim().is_empty() && tool_calls.is_empty() {
                 let reasoning_chars = assistant_msg
                     .reasoning_content
@@ -295,12 +304,11 @@ pub async fn run_chat(
                         reasoning_chars,
                         "empty content with hidden reasoning; retrying once for a visible answer"
                     );
-                    let nudge = if force_answer {
+                    pending_reasoning_nudge = Some(if force_answer {
                         EMPTY_REASONING_NUDGE_FORCED
                     } else {
                         EMPTY_REASONING_NUDGE
-                    };
-                    push_user_nudge(&mut messages, nudge);
+                    });
                     if round >= MAX_TOOL_ROUNDS {
                         round = MAX_TOOL_ROUNDS - 1;
                     }
@@ -506,6 +514,9 @@ pub async fn run_chat(
             }
         }
         messages.extend(slots);
+        // Tool results are forward progress. The next model round is a new phase
+        // and gets its own single empty-reasoning retry.
+        reasoning_retried = false;
         // Falls through to the next loop iteration so the model can use the tool results.
     }
 
@@ -1956,6 +1967,80 @@ mod tests {
         assert!(err.to_string().contains("empty response"), "{err}");
         assert_eq!(bodies.len(), 2);
         assert!(!bodies[1].contains("SECRET_REASONING_MARKER"));
+    }
+
+    #[tokio::test]
+    async fn empty_reasoning_retry_resets_after_tool_calls() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply_reasoning("", "SECRET_REASONING_MARKER phase one", "reasoning_content"),
+                tool_reply("echo", serde_json::json!({"n": 1})),
+                text_reply_reasoning("", "SECRET_REASONING_MARKER phase two", "reasoning_content"),
+                text_reply("Search finished."),
+            ],
+        )
+        .await;
+        match out.expect("a later phase should get its own empty-reasoning retry") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, "Search finished.");
+                assert!(!text.contains("SECRET_REASONING_MARKER"));
+            }
+            ChatOutput::Confirm(_) => panic!("reset retry asked for confirm"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            bodies.len(),
+            4,
+            "each empty-reasoning phase retries once, then the tool result round continues"
+        );
+        assert!(bodies[1].contains("no visible reply"));
+        assert!(
+            !bodies[2].contains("no visible reply"),
+            "the empty-reasoning nudge must stay on the retry request"
+        );
+        assert!(bodies[3].contains("no visible reply"));
+        assert_eq!(
+            bodies[3].matches("no visible reply").count(),
+            1,
+            "retry nudges must not accumulate across phases"
+        );
+        assert!(!bodies[1].contains("SECRET_REASONING_MARKER"));
+        assert!(!bodies[2].contains("SECRET_REASONING_MARKER"));
+        assert!(!bodies[3].contains("SECRET_REASONING_MARKER"));
+    }
+
+    #[tokio::test]
+    async fn consecutive_empty_reasoning_after_tools_still_fails() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                tool_reply("echo", serde_json::json!({"n": 1})),
+                text_reply_reasoning("", "SECRET_REASONING_MARKER", "reasoning_content"),
+                text_reply_reasoning("", "SECRET_REASONING_MARKER", "reasoning_content"),
+            ],
+        )
+        .await;
+        let err = match out {
+            Err(err) => err,
+            Ok(ChatOutput::Reply(text)) => panic!("expected an error, got {text}"),
+            Ok(ChatOutput::Confirm(_)) => panic!("expected an error, got confirm"),
+        };
+        assert!(err.to_string().contains("empty response"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            bodies.len(),
+            3,
+            "two consecutive empty-reasoning replies in the same phase must not loop"
+        );
+        assert!(bodies[2].contains("no visible reply"));
+        assert!(!bodies[2].contains("SECRET_REASONING_MARKER"));
     }
 
     #[tokio::test]
