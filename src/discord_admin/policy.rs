@@ -13,6 +13,7 @@ pub enum ChannelKind {
     Category,
     Text,
     Voice,
+    Stage,
     Other,
 }
 
@@ -22,12 +23,17 @@ impl ChannelKind {
             ChannelKind::Category => "category",
             ChannelKind::Text => "text",
             ChannelKind::Voice => "voice",
+            ChannelKind::Stage => "stage",
             ChannelKind::Other => "other",
         }
     }
 
     pub fn is_text(self) -> bool {
         matches!(self, ChannelKind::Text)
+    }
+
+    pub fn is_voice_or_stage(self) -> bool {
+        matches!(self, ChannelKind::Voice | ChannelKind::Stage)
     }
 }
 
@@ -333,6 +339,26 @@ fn perm_label(needed: Permissions) -> &'static str {
         "Read Message History"
     } else if needed == (Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY) {
         "View Channel and Read Message History"
+    } else if needed == Permissions::SEND_MESSAGES {
+        "Send Messages"
+    } else if needed == Permissions::SEND_MESSAGES_IN_THREADS {
+        "Send Messages in Threads"
+    } else if needed == Permissions::SEND_POLLS {
+        "Send Polls"
+    } else if needed == (Permissions::SEND_MESSAGES | Permissions::SEND_POLLS) {
+        "Send Messages and Send Polls"
+    } else if needed == (Permissions::SEND_MESSAGES_IN_THREADS | Permissions::SEND_POLLS) {
+        "Send Messages in Threads and Send Polls"
+    } else if needed == (Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
+        "View Channel and Send Messages"
+    } else if needed == (Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS) {
+        "View Channel and Send Messages in Threads"
+    } else if needed == Permissions::CREATE_PUBLIC_THREADS {
+        "Create Public Threads"
+    } else if needed == Permissions::CREATE_PRIVATE_THREADS {
+        "Create Private Threads"
+    } else if needed == Permissions::MANAGE_EVENTS {
+        "Manage Events"
     } else {
         "the required permission"
     }
@@ -766,11 +792,30 @@ where
     }
 }
 
+/// Strip Discord `<#id>` mentions and a leading `#` so channel lookup accepts
+/// ids, mentions, and names.
+pub fn normalize_channel_query(query: &str) -> &str {
+    let trimmed = query.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<#")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        return inner.trim();
+    }
+    trimmed.strip_prefix('#').unwrap_or(trimmed).trim()
+}
+
 pub fn resolve_channel<'a>(
     channels: &'a [ChannelSnapshot],
     query: &str,
 ) -> Result<&'a ChannelSnapshot, PolicyError> {
-    resolve_named(channels, query, |c| c.id, |c| c.name.as_str(), "channel")
+    resolve_named(
+        channels,
+        normalize_channel_query(query),
+        |c| c.id,
+        |c| c.name.as_str(),
+        "channel",
+    )
 }
 
 pub fn resolve_category<'a>(
@@ -803,14 +848,16 @@ pub fn resolve_thread<'a>(
     if trimmed.is_empty() {
         return Err(PolicyError::Invalid("thread is required".into()));
     }
-    if let Ok(id) = trimmed.parse::<u64>() {
+    let normalized = normalize_channel_query(trimmed);
+    if let Ok(id) = normalized.parse::<u64>() {
         return public
             .iter()
             .copied()
             .find(|thread| thread.id == id)
             .ok_or_else(|| PolicyError::Invalid(format!("no thread with id {id} in this server")));
     }
-    let needle = trimmed.to_ascii_lowercase();
+    let needle = normalized.to_ascii_lowercase();
+    let trimmed = normalized;
     let matches: Vec<&ThreadSnapshot> = public
         .iter()
         .copied()
@@ -918,6 +965,127 @@ pub fn validate_name(name: &str, kind: &str) -> Result<String, PolicyError> {
         )));
     }
     Ok(trimmed.to_string())
+}
+
+pub const DISCORD_MESSAGE_MAX_CHARS: usize = 2000;
+pub const POLL_QUESTION_MAX_CHARS: usize = 300;
+pub const POLL_ANSWER_MAX_CHARS: usize = 55;
+pub const POLL_ANSWER_MIN: usize = 2;
+pub const POLL_ANSWER_MAX: usize = 10;
+pub const POLL_DURATION_MIN_HOURS: u16 = 1;
+pub const POLL_DURATION_MAX_HOURS: u16 = 768;
+pub const POLL_DURATION_DEFAULT_HOURS: u16 = 24;
+pub const EVENT_DESCRIPTION_MAX_CHARS: usize = 1000;
+pub const EVENT_LOCATION_MAX_CHARS: usize = 100;
+
+pub fn validate_message_content(content: &str) -> Result<String, PolicyError> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(PolicyError::Invalid("content must not be empty".into()));
+    }
+    if trimmed.chars().count() > DISCORD_MESSAGE_MAX_CHARS {
+        return Err(PolicyError::Invalid(format!(
+            "content must be at most {DISCORD_MESSAGE_MAX_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_optional_message_content(
+    content: Option<&str>,
+) -> Result<Option<String>, PolicyError> {
+    match content.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) => Ok(Some(validate_message_content(value)?)),
+    }
+}
+
+pub fn validate_poll_question(question: &str) -> Result<String, PolicyError> {
+    let trimmed = question.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > POLL_QUESTION_MAX_CHARS {
+        return Err(PolicyError::Invalid(format!(
+            "poll_question must be 1 to {POLL_QUESTION_MAX_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_poll_answers(answers: &[String]) -> Result<Vec<String>, PolicyError> {
+    if answers.len() < POLL_ANSWER_MIN || answers.len() > POLL_ANSWER_MAX {
+        return Err(PolicyError::Invalid(format!(
+            "poll_answers must contain {POLL_ANSWER_MIN} to {POLL_ANSWER_MAX} options"
+        )));
+    }
+    let mut cleaned = Vec::with_capacity(answers.len());
+    for answer in answers {
+        let trimmed = answer.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > POLL_ANSWER_MAX_CHARS {
+            return Err(PolicyError::Invalid(format!(
+                "each poll answer must be 1 to {POLL_ANSWER_MAX_CHARS} characters"
+            )));
+        }
+        cleaned.push(trimmed.to_string());
+    }
+    Ok(cleaned)
+}
+
+pub fn validate_poll_duration_hours(hours: Option<u16>) -> Result<u16, PolicyError> {
+    let hours = hours.unwrap_or(POLL_DURATION_DEFAULT_HOURS);
+    if !(POLL_DURATION_MIN_HOURS..=POLL_DURATION_MAX_HOURS).contains(&hours) {
+        return Err(PolicyError::Invalid(format!(
+            "poll_duration_hours must be between {POLL_DURATION_MIN_HOURS} and {POLL_DURATION_MAX_HOURS}"
+        )));
+    }
+    Ok(hours)
+}
+
+pub fn parse_event_timestamp(raw: &str, field: &str) -> Result<String, PolicyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PolicyError::Invalid(format!(
+            "{field} must be an ISO-8601 / RFC3339 timestamp"
+        )));
+    }
+    serenity::all::Timestamp::parse(trimmed)
+        .map_err(|_| {
+            PolicyError::Invalid(format!("{field} must be an ISO-8601 / RFC3339 timestamp"))
+        })?
+        .to_rfc3339()
+        .ok_or_else(|| {
+            PolicyError::Invalid(format!("{field} must be an ISO-8601 / RFC3339 timestamp"))
+        })
+}
+
+pub fn validate_event_description(description: &str) -> Result<String, PolicyError> {
+    let trimmed = description.trim();
+    if trimmed.chars().count() > EVENT_DESCRIPTION_MAX_CHARS {
+        return Err(PolicyError::Invalid(format!(
+            "description must be at most {EVENT_DESCRIPTION_MAX_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_event_location(location: &str) -> Result<String, PolicyError> {
+    let trimmed = location.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > EVENT_LOCATION_MAX_CHARS {
+        return Err(PolicyError::Invalid(format!(
+            "location must be 1 to {EVENT_LOCATION_MAX_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn parse_auto_archive_minutes(minutes: Option<u16>) -> Result<u16, PolicyError> {
+    match minutes.unwrap_or(1440) {
+        60 | 1440 | 4320 | 10080 => Ok(minutes.unwrap_or(1440)),
+        _ => Err(PolicyError::Invalid(
+            "auto_archive_duration_minutes must be 60, 1440, 4320, or 10080".into(),
+        )),
+    }
 }
 
 /// Strip control characters and cap so Serenity's percent-encoded
@@ -1413,6 +1581,35 @@ mod tests {
         assert!(text.contains("several"));
         assert!(text.contains('1') && text.contains('2'));
         assert_eq!(resolve_channel(&channels, "1").unwrap().id, 1);
+        assert_eq!(resolve_channel(&channels, "<#1>").unwrap().id, 1);
+        let mut named = channels.clone();
+        named.push(ChannelSnapshot {
+            id: 3,
+            guild_id: 1,
+            name: "staff".into(),
+            kind: ChannelKind::Text,
+            parent_id: None,
+            position: 2,
+            topic: None,
+            overwrites: vec![],
+        });
+        assert_eq!(resolve_channel(&named, "#staff").unwrap().id, 3);
+    }
+
+    #[test]
+    fn message_poll_and_event_validators_enforce_discord_limits() {
+        assert!(validate_message_content("hello").is_ok());
+        assert!(validate_message_content("").is_err());
+        assert!(validate_message_content(&"x".repeat(2001)).is_err());
+        assert!(validate_poll_answers(&["a".into(), "b".into()]).is_ok());
+        assert!(validate_poll_answers(&["only".into()]).is_err());
+        assert_eq!(validate_poll_duration_hours(None).unwrap(), 24);
+        assert!(validate_poll_duration_hours(Some(0)).is_err());
+        assert!(parse_event_timestamp("2026-12-25T18:00:00Z", "start_time").is_ok());
+        let err = parse_event_timestamp("tomorrow", "start_time").unwrap_err();
+        assert!(err.into_tool_text().contains("RFC3339"));
+        assert_eq!(parse_auto_archive_minutes(None).unwrap(), 1440);
+        assert!(parse_auto_archive_minutes(Some(30)).is_err());
     }
 
     #[test]

@@ -16,7 +16,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
 - **Integrations.** Built-in TOML manifests (Raid-Helper first). A guild turns one on with `/integrate`. Secrets are stored per guild, encrypted. Optional inbound webhooks post a fixed notice; they never reach the model.
-- **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels, roles, threads, members, messages, and invites, and propose channel, role, overwrite, moderation, invite, and cleanup edits. Writes wait for Confirm. Related writes from the same turn share one Confirm button.
+- **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels, roles, threads, members, messages, invites, and scheduled events, and propose channel, role, overwrite, moderation, invite, cleanup, announcement, poll, event, and thread edits. Writes wait for Confirm. Related writes from the same turn share one Confirm button.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
 ## How memory works
@@ -194,7 +194,7 @@ setup. Leave `SEARXNG_URL` unset and the bot starts normally with web search dis
 
 Invite the bot with the permissions in [Discord setup](#discord-setup): **View Channels**, **Send Messages**, **Create Public Threads**, **Send Messages in Threads**, **Read Message History**, **Manage Threads**, and **Use Application Commands**. Integration tools are offered only when both the invoker and the bot have the bits that operation requires (View Channel for reads; View Channel and Send Messages to sign up).
 
-**Manage Channels** and **Manage Roles** are optional. Add them only if a server enables `/server-tools`. Thread cleanup also needs **Manage Threads**. Member moderation needs **Timeout Members**, **Kick Members**, and **Ban Members**. Message cleanup needs **Manage Messages**. Invites need **Create Instant Invite**, and listing or deleting invites needs **Manage Server**. Without those bits the matching tools are refused even after the guild opts in.
+**Manage Channels** and **Manage Roles** are optional. Add them only if a server enables `/server-tools`. Thread cleanup also needs **Manage Threads**. Member moderation needs **Timeout Members**, **Kick Members**, and **Ban Members**. Message cleanup needs **Manage Messages**. Invites need **Create Instant Invite**, and listing or deleting invites needs **Manage Server**. Cross-channel posts need **Send Messages**, and native polls also need **Send Polls**. Creating threads needs **Create Public Threads** or **Create Private Threads**, plus **Send Messages in Threads** when the tool posts an opening message. Scheduled-event writes need **Manage Events**. Without those bits the matching tools are refused even after the guild opts in.
 
 ### Testing slash commands locally
 
@@ -258,16 +258,19 @@ Off by default. A Manage Server member runs `/server-tools` in the guild (not in
 
 When enabled, the model may call:
 
-- `discord_list_channels`, `discord_list_roles`, `discord_list_threads`, `discord_list_members`, `discord_list_messages`, and `discord_list_invites` (reads)
+- `discord_list_channels`, `discord_list_roles`, `discord_list_threads`, `discord_list_members`, `discord_list_messages`, `discord_list_invites`, and `discord_list_events` (reads)
 - `discord_create_category`, `discord_create_channel`, `discord_edit_channel`
 - `discord_create_role`, `discord_edit_role`, `discord_member_role`
 - `discord_set_channel_overwrite`
 - `discord_moderate_member`, `discord_manage_messages`, `discord_manage_invite`
+- `discord_send_message`, `discord_create_thread`, `discord_manage_event`
 - `discord_archive_thread`, `discord_delete_channel`, `discord_delete_role`
 
 Member arguments accept a user ID, `<@id>` / `<@!id>` mention, server nickname, global display name, or username. Ambiguous names return the candidate list instead of guessing. Name lookup and `discord_list_members` need **Server Members Intent** in the Developer Portal; ID and mention lookups do not. Husk does not request that intent at gateway login.
 
 `discord_list_threads` returns active public threads by default. Pass `include_archived: true` only to inspect archived threads. `parent_channel` accepts a channel or category name or id. Thread cleanup archives with `discord_archive_thread`; permanent thread deletion stays a manual Discord action. Archiving fires the same thread-archive path as `/remember` and idle auto-archive, so Husk distills any new messages into long-term memory without a second archive step.
+
+`discord_send_message` posts into a text channel or active public thread resolved by id, `<#id>` mention, `#name`, or unique name. It accepts `content`, a native Discord poll (`poll_question`, `poll_answers`, optional `poll_duration_hours` and `poll_allow_multiselect`), or both. `discord_manage_messages` can also `edit` a message the bot authored. `discord_create_thread` opens a public or private thread and can post an opening message. `discord_list_events` lists upcoming and active scheduled events. `discord_manage_event` creates, edits, or deletes them: pass `channel` for a voice or stage event, or `location` and `end_time` for an external event.
 
 Writes post a Confirm button that only the person who asked can press. Confirm re-checks the opt-in flag, guild and channel permissions, role hierarchy, and the current overwrite before applying. Channel and role deletes, kicks, and bans are permanent. The bot refuses to archive the current thread, delete the current channel or parent channel, `@everyone`, managed roles, and roles at or above the invoker or the bot. Moderation cannot target the invoker, the bot, the owner, or a member at or above the invoker or the bot. These tools still do not manage webhooks. Channel overwrite `MANAGE_ROLES` is Discord's Manage Permissions bit. At most 10 Discord server changes can share one Confirm.
 

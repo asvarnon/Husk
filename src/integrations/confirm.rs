@@ -28,7 +28,7 @@ pub struct PendingRecord {
 pub enum TakeResult {
     Missing,
     WrongUser,
-    Taken(PendingRecord),
+    Taken(Box<PendingRecord>),
 }
 
 #[cfg(test)]
@@ -77,7 +77,7 @@ impl TokenBook {
             return TakeResult::WrongUser;
         }
         let entry = entries.remove(token).expect("just checked");
-        TakeResult::Taken(entry.record)
+        TakeResult::Taken(Box::new(entry.record))
     }
 }
 
@@ -154,7 +154,7 @@ impl RedisPending<'_> {
             .strip_prefix("ok:")
             .ok_or_else(|| anyhow::anyhow!("unexpected pending script result"))?;
         let record: PendingRecord = serde_json::from_str(json)?;
-        Ok(TakeResult::Taken(record))
+        Ok(TakeResult::Taken(Box::new(record)))
     }
 }
 

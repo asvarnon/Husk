@@ -10,9 +10,11 @@ use super::policy::{
 };
 use async_trait::async_trait;
 use serenity::all::{
-    Channel, ChannelId, ChannelType, CreateChannel, CreateInvite, EditChannel, EditMember,
-    EditRole, EditThread, GuildChannel, GuildId, Http, MessageId, PermissionOverwriteType, RoleId,
-    TargetId, Timestamp, UserId,
+    AutoArchiveDuration, Channel, ChannelId, ChannelType, CreateAllowedMentions, CreateChannel,
+    CreateInvite, CreateMessage, CreatePoll, CreatePollAnswer, CreateScheduledEvent, CreateThread,
+    EditChannel, EditMember, EditMessage, EditRole, EditScheduledEvent, EditThread, GuildChannel,
+    GuildId, Http, MessageId, PermissionOverwriteType, RoleId, ScheduledEventId,
+    ScheduledEventStatus, ScheduledEventType, TargetId, Timestamp, UserId,
 };
 use serenity::http::{LightMethod, Request, Route};
 use std::sync::Arc;
@@ -123,6 +125,64 @@ pub struct CreateInviteRequest {
     pub max_age_secs: Option<u32>,
     pub max_uses: Option<u8>,
     pub temporary: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollWrite {
+    pub question: String,
+    pub answers: Vec<String>,
+    pub duration_hours: u16,
+    pub allow_multiselect: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledEventSnapshot {
+    pub id: u64,
+    pub guild_id: u64,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub kind: String,
+    pub scheduled_start_time: String,
+    pub scheduled_end_time: Option<String>,
+    pub channel_id: Option<u64>,
+    pub location: Option<String>,
+    pub user_count: Option<u64>,
+}
+
+impl ScheduledEventSnapshot {
+    pub fn is_upcoming_or_active(&self) -> bool {
+        matches!(self.status.as_str(), "scheduled" | "active")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateEventRequest {
+    pub name: String,
+    pub start_time: String,
+    pub end_time: Option<String>,
+    pub channel_id: Option<u64>,
+    pub stage: bool,
+    pub location: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EditEventRequest {
+    pub name: Option<String>,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub channel_id: Option<u64>,
+    pub stage: Option<bool>,
+    pub location: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateThreadRequest {
+    pub name: String,
+    pub private: bool,
+    pub auto_archive_minutes: u16,
 }
 
 #[async_trait]
@@ -294,6 +354,62 @@ pub trait GuildAdmin: Send + Sync {
     ) -> Result<InviteSnapshot, GatewayError>;
 
     async fn delete_invite(&self, code: &str, reason: &str) -> Result<(), GatewayError>;
+
+    async fn send_message(
+        &self,
+        channel_id: u64,
+        content: Option<&str>,
+        poll: Option<&PollWrite>,
+        bot_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError>;
+
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        content: &str,
+    ) -> Result<MessageSnapshot, GatewayError>;
+
+    async fn scheduled_events(
+        &self,
+        guild_id: u64,
+    ) -> Result<Vec<ScheduledEventSnapshot>, GatewayError>;
+
+    async fn scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+    ) -> Result<ScheduledEventSnapshot, GatewayError>;
+
+    async fn create_scheduled_event(
+        &self,
+        guild_id: u64,
+        req: CreateEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError>;
+
+    async fn edit_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        req: EditEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError>;
+
+    async fn delete_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError>;
+
+    async fn create_thread(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        req: CreateThreadRequest,
+        reason: &str,
+    ) -> Result<ThreadSnapshot, GatewayError>;
 }
 
 pub struct SerenityGuildAdmin {
@@ -804,6 +920,181 @@ impl GuildAdmin for SerenityGuildAdmin {
         self.http.delete_invite(code, Some(reason)).await?;
         Ok(())
     }
+
+    async fn send_message(
+        &self,
+        channel_id: u64,
+        content: Option<&str>,
+        poll: Option<&PollWrite>,
+        _bot_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        let mut builder = CreateMessage::new().allowed_mentions(announcement_mentions());
+        if let Some(content) = content {
+            builder = builder.content(content);
+        }
+        if let Some(poll) = poll {
+            builder = builder.poll(poll_builder(poll));
+        }
+        let message = self
+            .http
+            .send_message(ChannelId::new(channel_id), Vec::new(), &builder)
+            .await?;
+        Ok(message_from_serenity(&message))
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        content: &str,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        let builder = EditMessage::new()
+            .content(content)
+            .allowed_mentions(announcement_mentions());
+        let message = self
+            .http
+            .edit_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                &builder,
+                Vec::new(),
+            )
+            .await?;
+        Ok(message_from_serenity(&message))
+    }
+
+    async fn scheduled_events(
+        &self,
+        guild_id: u64,
+    ) -> Result<Vec<ScheduledEventSnapshot>, GatewayError> {
+        let events = self
+            .http
+            .get_scheduled_events(GuildId::new(guild_id), true)
+            .await?;
+        Ok(events.iter().map(event_from_serenity).collect())
+    }
+
+    async fn scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        let event = self
+            .http
+            .get_scheduled_event(
+                GuildId::new(guild_id),
+                ScheduledEventId::new(event_id),
+                true,
+            )
+            .await?;
+        Ok(event_from_serenity(&event))
+    }
+
+    async fn create_scheduled_event(
+        &self,
+        guild_id: u64,
+        req: CreateEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        let start = parse_timestamp(&req.start_time)?;
+        let kind = event_kind(req.channel_id, req.stage);
+        let mut builder =
+            CreateScheduledEvent::new(kind, &req.name, start).audit_log_reason(reason);
+        if let Some(channel_id) = req.channel_id {
+            builder = builder.channel_id(ChannelId::new(channel_id));
+        }
+        if let Some(end) = req.end_time.as_deref() {
+            builder = builder.end_time(parse_timestamp(end)?);
+        }
+        if let Some(location) = req.location.as_deref() {
+            builder = builder.location(location);
+        }
+        if let Some(description) = req.description.as_deref() {
+            builder = builder.description(description);
+        }
+        let created = self
+            .http
+            .create_scheduled_event(GuildId::new(guild_id), &builder, Some(reason))
+            .await?;
+        Ok(event_from_serenity(&created))
+    }
+
+    async fn edit_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        req: EditEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        let mut builder = EditScheduledEvent::new().audit_log_reason(reason);
+        if let Some(name) = req.name.as_deref() {
+            builder = builder.name(name);
+        }
+        if let Some(start) = req.start_time.as_deref() {
+            builder = builder.start_time(parse_timestamp(start)?);
+        }
+        if let Some(end) = req.end_time.as_deref() {
+            builder = builder.end_time(parse_timestamp(end)?);
+        }
+        if let Some(channel_id) = req.channel_id {
+            builder = builder
+                .kind(event_kind(Some(channel_id), req.stage.unwrap_or(false)))
+                .channel_id(ChannelId::new(channel_id));
+        } else if req.location.is_some() {
+            builder = builder.kind(ScheduledEventType::External);
+        }
+        if let Some(location) = req.location.as_deref() {
+            builder = builder.location(location);
+        }
+        if let Some(description) = req.description.as_deref() {
+            builder = builder.description(description);
+        }
+        let edited = self
+            .http
+            .edit_scheduled_event(
+                GuildId::new(guild_id),
+                ScheduledEventId::new(event_id),
+                &builder,
+                Some(reason),
+            )
+            .await?;
+        Ok(event_from_serenity(&edited))
+    }
+
+    async fn delete_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        _reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.http
+            .delete_scheduled_event(GuildId::new(guild_id), ScheduledEventId::new(event_id))
+            .await?;
+        Ok(())
+    }
+
+    async fn create_thread(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        req: CreateThreadRequest,
+        reason: &str,
+    ) -> Result<ThreadSnapshot, GatewayError> {
+        let builder = CreateThread::new(&req.name)
+            .kind(if req.private {
+                ChannelType::PrivateThread
+            } else {
+                ChannelType::PublicThread
+            })
+            .auto_archive_duration(auto_archive_duration(req.auto_archive_minutes))
+            .audit_log_reason(reason);
+        let created = self
+            .http
+            .create_thread(ChannelId::new(channel_id), &builder, Some(reason))
+            .await?;
+        thread_from_serenity(&created, guild_id)
+            .ok_or_else(|| GatewayError("Discord did not return the created thread".into()))
+    }
 }
 
 fn overwrite_ids(target: OverwriteTarget) -> (TargetId, u8) {
@@ -813,10 +1104,101 @@ fn overwrite_ids(target: OverwriteTarget) -> (TargetId, u8) {
     }
 }
 
+fn announcement_mentions() -> CreateAllowedMentions {
+    CreateAllowedMentions::new()
+        .everyone(false)
+        .all_users(false)
+        .all_roles(false)
+}
+
+fn poll_builder(poll: &PollWrite) -> CreatePoll<serenity::builder::create_poll::Ready> {
+    let answers = poll
+        .answers
+        .iter()
+        .map(|answer| CreatePollAnswer::new().text(answer))
+        .collect();
+    let mut builder = CreatePoll::new()
+        .question(&poll.question)
+        .answers(answers)
+        .duration(std::time::Duration::from_secs(
+            u64::from(poll.duration_hours) * 3600,
+        ));
+    if poll.allow_multiselect {
+        builder = builder.allow_multiselect();
+    }
+    builder
+}
+
+fn parse_timestamp(raw: &str) -> Result<Timestamp, GatewayError> {
+    Timestamp::parse(raw).map_err(|err| GatewayError(format!("invalid timestamp: {err}")))
+}
+
+fn timestamp_rfc3339(stamp: Timestamp) -> String {
+    stamp
+        .to_rfc3339()
+        .unwrap_or_else(|| stamp.unix_timestamp().to_string())
+}
+
+fn event_kind(channel_id: Option<u64>, stage: bool) -> ScheduledEventType {
+    match (channel_id, stage) {
+        (Some(_), true) => ScheduledEventType::StageInstance,
+        (Some(_), false) => ScheduledEventType::Voice,
+        (None, _) => ScheduledEventType::External,
+    }
+}
+
+fn auto_archive_duration(minutes: u16) -> AutoArchiveDuration {
+    match minutes {
+        60 => AutoArchiveDuration::OneHour,
+        4320 => AutoArchiveDuration::ThreeDays,
+        10080 => AutoArchiveDuration::OneWeek,
+        _ => AutoArchiveDuration::OneDay,
+    }
+}
+
+fn event_status_name(status: ScheduledEventStatus) -> &'static str {
+    match status {
+        ScheduledEventStatus::Scheduled => "scheduled",
+        ScheduledEventStatus::Active => "active",
+        ScheduledEventStatus::Completed => "completed",
+        ScheduledEventStatus::Canceled => "canceled",
+        _ => "unknown",
+    }
+}
+
+fn event_kind_name(kind: ScheduledEventType) -> &'static str {
+    match kind {
+        ScheduledEventType::Voice => "voice",
+        ScheduledEventType::StageInstance => "stage",
+        ScheduledEventType::External => "external",
+        _ => "unknown",
+    }
+}
+
+fn event_from_serenity(event: &serenity::all::ScheduledEvent) -> ScheduledEventSnapshot {
+    ScheduledEventSnapshot {
+        id: event.id.get(),
+        guild_id: event.guild_id.get(),
+        name: event.name.clone(),
+        description: event.description.clone(),
+        status: event_status_name(event.status).into(),
+        kind: event_kind_name(event.kind).into(),
+        scheduled_start_time: timestamp_rfc3339(event.start_time),
+        scheduled_end_time: event.end_time.map(timestamp_rfc3339),
+        channel_id: event.channel_id.map(|id| id.get()),
+        location: event
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.location.clone()),
+        user_count: event.user_count,
+    }
+}
+
 fn channel_type(kind: ChannelKind) -> ChannelType {
     match kind {
         ChannelKind::Category => ChannelType::Category,
         ChannelKind::Voice => ChannelType::Voice,
+        ChannelKind::Stage => ChannelType::Stage,
         ChannelKind::Text | ChannelKind::Other => ChannelType::Text,
     }
 }
@@ -964,6 +1346,7 @@ fn kind_from_serenity(kind: ChannelType) -> ChannelKind {
         ChannelType::Category => ChannelKind::Category,
         ChannelType::Text | ChannelType::News => ChannelKind::Text,
         ChannelType::Voice => ChannelKind::Voice,
+        ChannelType::Stage => ChannelKind::Stage,
         _ => ChannelKind::Other,
     }
 }
@@ -1058,6 +1441,7 @@ struct MemoryState {
     threads: Vec<ThreadSnapshot>,
     messages: Vec<MessageSnapshot>,
     invites: Vec<InviteSnapshot>,
+    events: Vec<ScheduledEventSnapshot>,
     refuse_member_listing: bool,
     last_reason: Option<String>,
     next_id: u64,
@@ -1090,6 +1474,7 @@ impl MemoryGuildAdmin {
                 threads: Vec::new(),
                 messages: Vec::new(),
                 invites: Vec::new(),
+                events: Vec::new(),
                 refuse_member_listing: false,
                 last_reason: None,
                 next_id,
@@ -1141,6 +1526,19 @@ impl MemoryGuildAdmin {
         self
     }
 
+    pub fn with_events(self, events: Vec<ScheduledEventSnapshot>) -> Self {
+        {
+            let mut state = self.inner.lock().expect("memory guild");
+            if let Some(max_id) = events.iter().map(|event| event.id).max() {
+                if max_id >= state.next_id {
+                    state.next_id = max_id + 1;
+                }
+            }
+            state.events = events;
+        }
+        self
+    }
+
     pub fn refuse_member_listing(&self) {
         self.inner
             .lock()
@@ -1158,6 +1556,10 @@ impl MemoryGuildAdmin {
 
     pub fn snapshot_invites(&self) -> Vec<InviteSnapshot> {
         self.inner.lock().expect("memory guild").invites.clone()
+    }
+
+    pub fn snapshot_events(&self) -> Vec<ScheduledEventSnapshot> {
+        self.inner.lock().expect("memory guild").events.clone()
     }
 
     fn remember_reason(state: &mut MemoryState, reason: &str) {
@@ -1746,5 +2148,227 @@ impl GuildAdmin for MemoryGuildAdmin {
             return Err(GatewayError("invite not found".into()));
         }
         Ok(())
+    }
+
+    async fn send_message(
+        &self,
+        channel_id: u64,
+        content: Option<&str>,
+        poll: Option<&PollWrite>,
+        bot_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        let known = state
+            .channels
+            .iter()
+            .any(|channel| channel.id == channel_id)
+            || state.threads.iter().any(|thread| thread.id == channel_id);
+        if !known {
+            return Err(GatewayError("channel not found".into()));
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let mut body = content.unwrap_or("").to_string();
+        if let Some(poll) = poll {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&poll.question);
+        }
+        let message = MessageSnapshot {
+            id,
+            channel_id,
+            author_id: bot_id,
+            author_username: "husk".into(),
+            author_display_name: "husk".into(),
+            timestamp: "2026-12-22T00:00:00Z".into(),
+            pinned: false,
+            content: body,
+        };
+        state.messages.push(message.clone());
+        Ok(message)
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        content: &str,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        let message = state
+            .messages
+            .iter_mut()
+            .find(|message| message.channel_id == channel_id && message.id == message_id)
+            .ok_or_else(|| GatewayError("message not found".into()))?;
+        message.content = content.to_string();
+        Ok(message.clone())
+    }
+
+    async fn scheduled_events(
+        &self,
+        guild_id: u64,
+    ) -> Result<Vec<ScheduledEventSnapshot>, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        Ok(state.events.clone())
+    }
+
+    async fn scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        let state = self.inner.lock().expect("memory guild");
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        state
+            .events
+            .iter()
+            .find(|event| event.id == event_id)
+            .cloned()
+            .ok_or_else(|| GatewayError("event not found".into()))
+    }
+
+    async fn create_scheduled_event(
+        &self,
+        guild_id: u64,
+        req: CreateEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let event = ScheduledEventSnapshot {
+            id,
+            guild_id,
+            name: req.name,
+            description: req.description,
+            status: "scheduled".into(),
+            kind: if req.channel_id.is_some() {
+                if req.stage {
+                    "stage".into()
+                } else {
+                    "voice".into()
+                }
+            } else {
+                "external".into()
+            },
+            scheduled_start_time: req.start_time,
+            scheduled_end_time: req.end_time,
+            channel_id: req.channel_id,
+            location: req.location,
+            user_count: Some(0),
+        };
+        state.events.push(event.clone());
+        Ok(event)
+    }
+
+    async fn edit_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        req: EditEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let event = state
+            .events
+            .iter_mut()
+            .find(|event| event.id == event_id)
+            .ok_or_else(|| GatewayError("event not found".into()))?;
+        if let Some(name) = req.name {
+            event.name = name;
+        }
+        if let Some(start) = req.start_time {
+            event.scheduled_start_time = start;
+        }
+        if let Some(end) = req.end_time {
+            event.scheduled_end_time = Some(end);
+        }
+        if let Some(channel_id) = req.channel_id {
+            event.channel_id = Some(channel_id);
+            event.kind = if req.stage.unwrap_or(false) {
+                "stage".into()
+            } else {
+                "voice".into()
+            };
+            event.location = None;
+        }
+        if let Some(location) = req.location {
+            event.location = Some(location);
+            if req.channel_id.is_none() {
+                event.channel_id = None;
+                event.kind = "external".into();
+            }
+        }
+        if let Some(description) = req.description {
+            event.description = Some(description);
+        }
+        Ok(event.clone())
+    }
+
+    async fn delete_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        let before = state.events.len();
+        state.events.retain(|event| event.id != event_id);
+        if state.events.len() == before {
+            return Err(GatewayError("event not found".into()));
+        }
+        Ok(())
+    }
+
+    async fn create_thread(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        req: CreateThreadRequest,
+        reason: &str,
+    ) -> Result<ThreadSnapshot, GatewayError> {
+        let mut state = self.inner.lock().expect("memory guild");
+        Self::remember_reason(&mut state, reason);
+        if state.guild.id != guild_id {
+            return Err(GatewayError("unknown guild".into()));
+        }
+        if !state
+            .channels
+            .iter()
+            .any(|channel| channel.id == channel_id && channel.kind == ChannelKind::Text)
+        {
+            return Err(GatewayError("channel not found".into()));
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let thread = ThreadSnapshot {
+            id,
+            guild_id,
+            name: req.name,
+            parent_id: Some(channel_id),
+            archived: false,
+            locked: false,
+            private: req.private,
+        };
+        state.threads.push(thread.clone());
+        Ok(thread)
     }
 }

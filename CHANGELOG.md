@@ -6,6 +6,16 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ## [Unreleased]
 
+### Added
+- Discord server tools can post announcements and native polls with
+  `discord_send_message`, edit the bot's own messages with
+  `discord_manage_messages` `edit`, list scheduled events with
+  `discord_list_events`, create or edit or delete those events with
+  `discord_manage_event`, and open threads with `discord_create_thread`.
+  Writes stay Confirm-gated, re-check invoker and bot permissions, and share
+  the existing batched Confirm button. Channel arguments accept an id,
+  `<#id>` mention, `#name`, or unique name.
+
 ### Changed
 - Thread cleanup now archives with `discord_archive_thread` instead of
   deleting. Permanent thread deletion stays a manual Discord action.

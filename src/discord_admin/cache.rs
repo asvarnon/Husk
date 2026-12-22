@@ -5,8 +5,9 @@
 //! snapshot instead of repeating Discord HTTP.
 
 use super::gateway::{
-    CreateChannelRequest, CreateInviteRequest, EditChannelRequest, GatewayError, GuildAdmin,
-    InviteSnapshot, MessageSnapshot, RoleWrite,
+    CreateChannelRequest, CreateEventRequest, CreateInviteRequest, CreateThreadRequest,
+    EditChannelRequest, EditEventRequest, GatewayError, GuildAdmin, InviteSnapshot,
+    MessageSnapshot, PollWrite, RoleWrite, ScheduledEventSnapshot,
 };
 use super::policy::{
     ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwriteTarget, RoleSnapshot, ThreadSnapshot,
@@ -416,5 +417,92 @@ impl GuildAdmin for CachingGuildAdmin {
 
     async fn delete_invite(&self, code: &str, reason: &str) -> Result<(), GatewayError> {
         self.inner.delete_invite(code, reason).await
+    }
+
+    async fn send_message(
+        &self,
+        channel_id: u64,
+        content: Option<&str>,
+        poll: Option<&PollWrite>,
+        bot_id: u64,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        self.inner
+            .send_message(channel_id, content, poll, bot_id)
+            .await
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        content: &str,
+    ) -> Result<MessageSnapshot, GatewayError> {
+        self.inner
+            .edit_message(channel_id, message_id, content)
+            .await
+    }
+
+    async fn scheduled_events(
+        &self,
+        guild_id: u64,
+    ) -> Result<Vec<ScheduledEventSnapshot>, GatewayError> {
+        self.inner.scheduled_events(guild_id).await
+    }
+
+    async fn scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        self.inner.scheduled_event(guild_id, event_id).await
+    }
+
+    async fn create_scheduled_event(
+        &self,
+        guild_id: u64,
+        req: CreateEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        self.inner
+            .create_scheduled_event(guild_id, req, reason)
+            .await
+    }
+
+    async fn edit_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        req: EditEventRequest,
+        reason: &str,
+    ) -> Result<ScheduledEventSnapshot, GatewayError> {
+        self.inner
+            .edit_scheduled_event(guild_id, event_id, req, reason)
+            .await
+    }
+
+    async fn delete_scheduled_event(
+        &self,
+        guild_id: u64,
+        event_id: u64,
+        reason: &str,
+    ) -> Result<(), GatewayError> {
+        self.inner
+            .delete_scheduled_event(guild_id, event_id, reason)
+            .await
+    }
+
+    async fn create_thread(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        req: CreateThreadRequest,
+        reason: &str,
+    ) -> Result<ThreadSnapshot, GatewayError> {
+        let thread = self
+            .inner
+            .create_thread(guild_id, channel_id, req, reason)
+            .await?;
+        self.invalidate_threads(guild_id);
+        Ok(thread)
     }
 }
