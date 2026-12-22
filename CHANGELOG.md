@@ -17,6 +17,13 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   `<#id>` mention, `#name`, or unique name.
 
 ### Changed
+- Hidden `/server-tools` capabilities now add a system-prompt note that names
+  the tool, the missing Discord permission, and whether the bot or the user
+  lacks it. Channel-level permission failures and Discord 403 Missing
+  Permissions errors use the same human-readable permission names. Scheduled
+  event Confirm previews, Applied summaries, and `discord_list_events` show
+  start and end times as Discord `<t:unix:F>` timestamps so each viewer sees
+  local time. ISO-8601 values stay available for event edits.
 - Thread cleanup now archives with `discord_archive_thread` instead of
   deleting. Permanent thread deletion stays a manual Discord action.
   `discord_list_threads` lists active public threads by default and fetches

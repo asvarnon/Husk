@@ -3,6 +3,7 @@
 //! Summaries are generated from the bound action. Model-written summary text is
 //! never stored or shown. Confirm re-fetches Discord state and re-runs policy.
 
+use super::gateway::GatewayError;
 use super::gateway::{
     CreateChannelRequest, CreateEventRequest, CreateInviteRequest, CreateThreadRequest,
     EditChannelRequest, EditEventRequest, GuildAdmin, ParentEdit, PollWrite, RoleWrite,
@@ -11,14 +12,15 @@ use super::members::resolve_member_query;
 use super::policy::{
     audit_log_reason, authorize_channel_action, authorize_delete_role, authorize_edit_role,
     authorize_guild_action, authorize_invite_delete, authorize_member_role,
-    authorize_moderate_member, cap_audit_reason, check_category_has_no_parent,
-    check_overwrite_escalation, check_overwrite_lockout, check_topic_allowed, find_overwrite,
-    merge_overwrite, moderate_permission, overwrite_is_empty, parse_color, parse_permission_list,
-    permission_names, refuse_current_channel, refuse_current_thread, require_category_parent,
-    require_hierarchy, resolve_category, resolve_role, validate_event_description,
-    validate_event_location, validate_message_content, validate_name, validate_poll_answers,
-    validate_poll_duration_hours, validate_poll_question, Actor, ChannelKind, ChannelSnapshot,
-    GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget, PolicyError, ThreadSnapshot,
+    authorize_moderate_member, bot_missing_from_discord, cap_audit_reason,
+    check_category_has_no_parent, check_overwrite_escalation, check_overwrite_lockout,
+    check_topic_allowed, discord_timestamp_f, find_overwrite, format_event_window, merge_overwrite,
+    moderate_permission, overwrite_is_empty, parse_color, parse_permission_list, permission_names,
+    refuse_current_channel, refuse_current_thread, require_category_parent, require_hierarchy,
+    resolve_category, resolve_role, validate_event_description, validate_event_location,
+    validate_message_content, validate_name, validate_poll_answers, validate_poll_duration_hours,
+    validate_poll_question, Actor, ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot,
+    OverwritePatch, OverwriteTarget, PolicyError, ThreadSnapshot,
 };
 use crate::integrations::IntegrationStore;
 use async_trait::async_trait;
@@ -604,10 +606,13 @@ pub fn format_summary(
                 let mut text = format!(
                     "Create event `{}` starting {}",
                     name.as_deref().unwrap_or("event"),
-                    start_time.as_deref().unwrap_or("the given time")
+                    start_time
+                        .as_deref()
+                        .map(discord_timestamp_f)
+                        .unwrap_or_else(|| "the given time".into())
                 );
                 if let Some(end) = end_time {
-                    text.push_str(&format!(", ending {end}"));
+                    text.push_str(&format!(", ending {}", discord_timestamp_f(end)));
                 }
                 if let Some(channel_id) = channel_id {
                     let channel = channels
@@ -629,10 +634,10 @@ pub fn format_summary(
                 let label = name.as_deref().unwrap_or("event");
                 let mut parts = vec![format!("Edit event `{label}`")];
                 if let Some(start) = start_time {
-                    parts.push(format!("start {start}"));
+                    parts.push(format!("start {}", discord_timestamp_f(start)));
                 }
                 if let Some(end) = end_time {
-                    parts.push(format!("end {end}"));
+                    parts.push(format!("end {}", discord_timestamp_f(end)));
                 }
                 if let Some(channel_id) = channel_id {
                     let channel = channels
@@ -738,6 +743,37 @@ fn destination_label(channels: &[ChannelSnapshot], threads: &[ThreadSnapshot], i
                 .map(|thread| thread.name.clone())
         })
         .unwrap_or_else(|| "channel".into())
+}
+
+fn format_event_applied(
+    verb: &str,
+    name: &str,
+    id: u64,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> String {
+    let when = format_event_window(start, end);
+    if when.is_empty() {
+        format!("{verb} event `{name}` (`{id}`).")
+    } else {
+        format!("{verb} event `{name}` (`{id}`) {when}.")
+    }
+}
+
+fn map_gateway_error(err: GatewayError, needed: Permissions, channel: Option<&str>) -> PolicyError {
+    if err.is_missing_permissions() {
+        bot_missing_from_discord(needed, channel)
+    } else {
+        PolicyError::Denied(err.to_string())
+    }
+}
+
+fn loaded_channel_name(loaded: &LoadedGuild, channel_id: u64) -> Option<&str> {
+    loaded
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+        .map(|channel| channel.name.as_str())
 }
 
 fn preview_text(content: &str, max_chars: usize) -> String {
@@ -1761,7 +1797,7 @@ async fn apply(
                     reason,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| map_gateway_error(e, Permissions::MANAGE_CHANNELS, None))?;
             Ok(format!(
                 "Created category `{}` (`{}`).",
                 created.name, created.id
@@ -1789,7 +1825,7 @@ async fn apply(
                     reason,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| map_gateway_error(e, Permissions::MANAGE_CHANNELS, None))?;
             Ok(format!(
                 "Created channel `{}` (`{}`).",
                 created.name, created.id
@@ -1814,7 +1850,13 @@ async fn apply(
                     reason,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| {
+                    map_gateway_error(
+                        e,
+                        Permissions::MANAGE_CHANNELS,
+                        loaded_channel_name(loaded, *channel_id),
+                    )
+                })?;
             Ok(format!("Updated `{}` (`{}`).", edited.name, edited.id))
         }
         AdminAction::CreateRole {
@@ -1835,7 +1877,7 @@ async fn apply(
                     reason,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
             Ok(format!(
                 "Created role `{}` (`{}`).",
                 created.name, created.id
@@ -1861,7 +1903,7 @@ async fn apply(
                     reason,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
             Ok(format!("Updated role `{}` (`{}`).", edited.name, edited.id))
         }
         AdminAction::SetChannelOverwrite {
@@ -1875,7 +1917,13 @@ async fn apply(
             let channel = gateway
                 .channel(pending.guild_id, *channel_id)
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| {
+                    map_gateway_error(
+                        e,
+                        Permissions::MANAGE_ROLES,
+                        loaded_channel_name(loaded, *channel_id),
+                    )
+                })?;
             let target = OverwriteTarget::from(*target);
             let current = find_overwrite(&channel, target);
             let patch = OverwritePatch {
@@ -1896,13 +1944,17 @@ async fn apply(
                 gateway
                     .delete_overwrite(*channel_id, target, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    .map_err(|e| {
+                        map_gateway_error(e, Permissions::MANAGE_ROLES, Some(&channel.name))
+                    })?;
                 Ok(format!("Cleared the overwrite on `{}`.", channel.name))
             } else {
                 gateway
                     .put_overwrite(*channel_id, target, new_allow, new_deny, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    .map_err(|e| {
+                        map_gateway_error(e, Permissions::MANAGE_ROLES, Some(&channel.name))
+                    })?;
                 Ok(format!("Updated the overwrite on `{}`.", channel.name))
             }
         }
@@ -1910,7 +1962,7 @@ async fn apply(
             let thread = gateway
                 .archive_thread(pending.guild_id, *thread_id, reason)
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| map_gateway_error(e, Permissions::MANAGE_THREADS, None))?;
             Ok(format!(
                 "Archived thread `{}` (`{}`).",
                 thread.name, thread.id
@@ -1920,11 +1972,19 @@ async fn apply(
             let channel = gateway
                 .channel(pending.guild_id, *channel_id)
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| {
+                    map_gateway_error(
+                        e,
+                        Permissions::MANAGE_CHANNELS,
+                        loaded_channel_name(loaded, *channel_id),
+                    )
+                })?;
             gateway
                 .delete_channel(*channel_id, reason)
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| {
+                    map_gateway_error(e, Permissions::MANAGE_CHANNELS, Some(&channel.name))
+                })?;
             Ok(format!(
                 "Deleted {} `{}` (`{}`).",
                 if channel.kind == ChannelKind::Category {
@@ -1946,7 +2006,7 @@ async fn apply(
             gateway
                 .delete_role(pending.guild_id, *role_id, reason)
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
             Ok(format!("Deleted role `{name}` (`{role_id}`)."))
         }
         AdminAction::MemberRole {
@@ -1961,13 +2021,13 @@ async fn apply(
                 gateway
                     .add_member_role(pending.guild_id, *member_id, *role_id, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
                 Ok(format!("Added role {role} to {member}."))
             } else {
                 gateway
                     .remove_member_role(pending.guild_id, *member_id, *role_id, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
                 Ok(format!("Removed role {role} from {member}."))
             }
         }
@@ -1988,7 +2048,7 @@ async fn apply(
                     gateway
                         .timeout_member(pending.guild_id, *member_id, until, reason)
                         .await
-                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                        .map_err(|e| map_gateway_error(e, Permissions::MODERATE_MEMBERS, None))?;
                     if until.is_none() {
                         Ok(format!("Cleared the timeout on {member}."))
                     } else {
@@ -2002,7 +2062,7 @@ async fn apply(
                     gateway
                         .kick_member(pending.guild_id, *member_id, reason)
                         .await
-                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                        .map_err(|e| map_gateway_error(e, Permissions::KICK_MEMBERS, None))?;
                     Ok(format!("Kicked {member}."))
                 }
                 ModerateKind::Ban => {
@@ -2014,7 +2074,7 @@ async fn apply(
                             reason,
                         )
                         .await
-                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                        .map_err(|e| map_gateway_error(e, Permissions::BAN_MEMBERS, None))?;
                     Ok(format!("Banned {member}."))
                 }
             }
@@ -2026,19 +2086,26 @@ async fn apply(
             content,
             ..
         } => {
+            let channel_name = loaded_channel_name(loaded, *channel_id);
             match action {
                 MessageKind::Pin => gateway
                     .pin_message(*channel_id, *message_id, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?,
+                    .map_err(|e| {
+                        map_gateway_error(e, Permissions::MANAGE_MESSAGES, channel_name)
+                    })?,
                 MessageKind::Unpin => gateway
                     .unpin_message(*channel_id, *message_id, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?,
+                    .map_err(|e| {
+                        map_gateway_error(e, Permissions::MANAGE_MESSAGES, channel_name)
+                    })?,
                 MessageKind::Delete => gateway
                     .delete_message(*channel_id, *message_id, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?,
+                    .map_err(|e| {
+                        map_gateway_error(e, Permissions::MANAGE_MESSAGES, channel_name)
+                    })?,
                 MessageKind::Edit => {
                     let content = content.as_deref().ok_or_else(|| {
                         PolicyError::Invalid("content is required when action is \"edit\"".into())
@@ -2046,7 +2113,13 @@ async fn apply(
                     gateway
                         .edit_message(*channel_id, *message_id, content)
                         .await
-                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                        .map_err(|e| {
+                            map_gateway_error(
+                                e,
+                                Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                                channel_name,
+                            )
+                        })?;
                 }
             }
             let verb = match action {
@@ -2072,7 +2145,17 @@ async fn apply(
                     loaded.bot.id,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| {
+                    let mut needed = if loaded_channel_name(loaded, *channel_id).is_some() {
+                        Permissions::SEND_MESSAGES
+                    } else {
+                        Permissions::SEND_MESSAGES_IN_THREADS
+                    };
+                    if poll.is_some() {
+                        needed |= Permissions::SEND_POLLS;
+                    }
+                    map_gateway_error(e, needed, loaded_channel_name(loaded, *channel_id))
+                })?;
             let dest = destination_label(&loaded.channels, &[], *channel_id);
             let dest = if dest == "channel" {
                 gateway
@@ -2124,10 +2207,13 @@ async fn apply(
                         reason,
                     )
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                Ok(format!(
-                    "Created event `{}` (`{}`).",
-                    created.name, created.id
+                    .map_err(|e| map_gateway_error(e, Permissions::MANAGE_EVENTS, None))?;
+                Ok(format_event_applied(
+                    "Created",
+                    &created.name,
+                    created.id,
+                    Some(created.scheduled_start_time.as_str()),
+                    created.scheduled_end_time.as_deref(),
                 ))
             }
             EventKind::Edit => {
@@ -2157,10 +2243,13 @@ async fn apply(
                         reason,
                     )
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
-                Ok(format!(
-                    "Updated event `{}` (`{}`).",
-                    edited.name, edited.id
+                    .map_err(|e| map_gateway_error(e, Permissions::MANAGE_EVENTS, None))?;
+                Ok(format_event_applied(
+                    "Updated",
+                    &edited.name,
+                    edited.id,
+                    Some(edited.scheduled_start_time.as_str()),
+                    edited.scheduled_end_time.as_deref(),
                 ))
             }
             EventKind::Delete => {
@@ -2171,7 +2260,7 @@ async fn apply(
                 gateway
                     .delete_scheduled_event(pending.guild_id, event_id, reason)
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    .map_err(|e| map_gateway_error(e, Permissions::MANAGE_EVENTS, None))?;
                 Ok(format!("Deleted event `{label}` (`{event_id}`)."))
             }
         },
@@ -2194,16 +2283,30 @@ async fn apply(
                     reason,
                 )
                 .await
-                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                .map_err(|e| {
+                    let needed = if *private {
+                        Permissions::CREATE_PRIVATE_THREADS
+                    } else {
+                        Permissions::CREATE_PUBLIC_THREADS
+                    };
+                    map_gateway_error(e, needed, loaded_channel_name(loaded, *channel_id))
+                })?;
             if let Some(message) = initial_message {
                 gateway
                     .send_message(thread.id, Some(message), None, loaded.bot.id)
                     .await
                     .map_err(|e| {
-                        PolicyError::Denied(format!(
-                            "created thread `{}` (`{}`) but could not post the initial message: {e}",
-                            thread.name, thread.id
-                        ))
+                        if e.is_missing_permissions() {
+                            bot_missing_from_discord(
+                                Permissions::SEND_MESSAGES_IN_THREADS,
+                                loaded_channel_name(loaded, *channel_id),
+                            )
+                        } else {
+                            PolicyError::Denied(format!(
+                                "created thread `{}` (`{}`) but could not post the initial message: {e}",
+                                thread.name, thread.id
+                            ))
+                        }
                     })?;
             }
             Ok(format!(
@@ -2235,17 +2338,26 @@ async fn apply(
                         reason,
                     )
                     .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                    .map_err(|e| {
+                        map_gateway_error(
+                            e,
+                            Permissions::CREATE_INSTANT_INVITE,
+                            loaded_channel_name(loaded, channel_id),
+                        )
+                    })?;
                 Ok(format!(
                     "Created invite `{}` (https://discord.gg/{}).",
                     invite.code, invite.code
                 ))
             } else {
                 let code = code.as_deref().unwrap_or("");
-                gateway
-                    .delete_invite(code, reason)
-                    .await
-                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                gateway.delete_invite(code, reason).await.map_err(|e| {
+                    map_gateway_error(
+                        e,
+                        Permissions::MANAGE_GUILD | Permissions::MANAGE_CHANNELS,
+                        None,
+                    )
+                })?;
                 Ok(format!("Deleted invite `{code}`."))
             }
         }

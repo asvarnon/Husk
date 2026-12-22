@@ -282,85 +282,166 @@ impl PolicyError {
     }
 }
 
-pub fn require_guild_perm(
-    actor: &Actor<'_>,
-    needed: Permissions,
-    who: &str,
-) -> Result<(), PolicyError> {
-    if actor.guild_permissions().contains(needed) {
-        Ok(())
-    } else {
-        Err(PolicyError::Denied(format!(
-            "{who} is missing {} at the guild level",
-            perm_label(needed)
-        )))
+/// Human-readable Discord permission names, matching the labels in Discord's UI.
+const PERMISSION_LABELS: &[(Permissions, &str)] = &[
+    (Permissions::CREATE_INSTANT_INVITE, "Create Instant Invite"),
+    (Permissions::KICK_MEMBERS, "Kick Members"),
+    (Permissions::BAN_MEMBERS, "Ban Members"),
+    (Permissions::ADMINISTRATOR, "Administrator"),
+    (Permissions::MANAGE_CHANNELS, "Manage Channels"),
+    (Permissions::MANAGE_GUILD, "Manage Server"),
+    (Permissions::ADD_REACTIONS, "Add Reactions"),
+    (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
+    (Permissions::VIEW_CHANNEL, "View Channel"),
+    (Permissions::SEND_MESSAGES, "Send Messages"),
+    (Permissions::SEND_TTS_MESSAGES, "Send TTS Messages"),
+    (Permissions::MANAGE_MESSAGES, "Manage Messages"),
+    (Permissions::EMBED_LINKS, "Embed Links"),
+    (Permissions::ATTACH_FILES, "Attach Files"),
+    (Permissions::READ_MESSAGE_HISTORY, "Read Message History"),
+    (Permissions::MENTION_EVERYONE, "Mention @everyone"),
+    (Permissions::USE_EXTERNAL_EMOJIS, "Use External Emoji"),
+    (Permissions::VIEW_GUILD_INSIGHTS, "View Server Insights"),
+    (Permissions::CONNECT, "Connect"),
+    (Permissions::SPEAK, "Speak"),
+    (Permissions::MUTE_MEMBERS, "Mute Members"),
+    (Permissions::DEAFEN_MEMBERS, "Deafen Members"),
+    (Permissions::MOVE_MEMBERS, "Move Members"),
+    (Permissions::USE_VAD, "Use Voice Activity"),
+    (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
+    (Permissions::STREAM, "Video"),
+    (Permissions::MANAGE_ROLES, "Manage Roles"),
+    (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
+    (Permissions::MANAGE_GUILD_EXPRESSIONS, "Manage Expressions"),
+    (
+        Permissions::USE_APPLICATION_COMMANDS,
+        "Use Application Commands",
+    ),
+    (Permissions::REQUEST_TO_SPEAK, "Request to Speak"),
+    (Permissions::MANAGE_EVENTS, "Manage Events"),
+    (Permissions::MANAGE_THREADS, "Manage Threads"),
+    (Permissions::CREATE_PUBLIC_THREADS, "Create Public Threads"),
+    (
+        Permissions::CREATE_PRIVATE_THREADS,
+        "Create Private Threads",
+    ),
+    (Permissions::USE_EXTERNAL_STICKERS, "Use External Stickers"),
+    (
+        Permissions::SEND_MESSAGES_IN_THREADS,
+        "Send Messages in Threads",
+    ),
+    (Permissions::USE_EMBEDDED_ACTIVITIES, "Use Activities"),
+    (Permissions::MODERATE_MEMBERS, "Moderate Members"),
+    (Permissions::USE_SOUNDBOARD, "Use Soundboard"),
+    (Permissions::CREATE_EVENTS, "Create Events"),
+    (Permissions::USE_EXTERNAL_SOUNDS, "Use External Sounds"),
+    (Permissions::SEND_VOICE_MESSAGES, "Send Voice Messages"),
+    (Permissions::SEND_POLLS, "Send Polls"),
+    (Permissions::USE_EXTERNAL_APPS, "Use External Apps"),
+];
+
+/// Discord UI names for every bit set in `needed`, joined for an error or prompt.
+pub fn permission_label(needed: Permissions) -> String {
+    let names: Vec<&str> = PERMISSION_LABELS
+        .iter()
+        .filter(|(bit, _)| needed.contains(*bit))
+        .map(|(_, name)| *name)
+        .collect();
+    join_permission_names(&names)
+}
+
+fn join_permission_names(names: &[&str]) -> String {
+    match names {
+        [] => "the required permission".into(),
+        [one] => (*one).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        many => {
+            let (last, rest) = many.split_last().expect("three or more names");
+            format!("{}, and {last}", rest.join(", "))
+        }
     }
 }
 
-pub fn require_channel_perm(
+pub fn missing_guild_permission_text(who: &str, needed: Permissions) -> String {
+    format!(
+        "{who} is missing {} at the guild level",
+        permission_label(needed)
+    )
+}
+
+pub fn missing_channel_permission_text(who: &str, needed: Permissions, channel: &str) -> String {
+    format!(
+        "{who} is missing {} in #{channel}",
+        permission_label(needed)
+    )
+}
+
+/// Discord refused the bot's HTTP call with Missing Permissions.
+pub fn bot_missing_from_discord(needed: Permissions, channel: Option<&str>) -> PolicyError {
+    match channel {
+        Some(name) => PolicyError::Denied(missing_channel_permission_text("the bot", needed, name)),
+        None => PolicyError::Denied(missing_guild_permission_text("the bot", needed)),
+    }
+}
+
+/// Discord `<t:unix:F>` so each viewer sees the event in their own local time.
+pub fn discord_timestamp_f(rfc3339: &str) -> String {
+    match serenity::all::Timestamp::parse(rfc3339.trim()) {
+        Ok(stamp) => format!("<t:{}:F>", stamp.unix_timestamp()),
+        Err(_) => rfc3339.to_string(),
+    }
+}
+
+pub fn format_event_window(start: Option<&str>, end: Option<&str>) -> String {
+    match (start, end) {
+        (Some(start), Some(end)) => format!(
+            "{} to {}",
+            discord_timestamp_f(start),
+            discord_timestamp_f(end)
+        ),
+        (Some(start), None) => discord_timestamp_f(start),
+        (None, Some(end)) => format!("ending {}", discord_timestamp_f(end)),
+        (None, None) => String::new(),
+    }
+}
+
+fn actor_holds_guild(actor: &Actor<'_>, needed: Permissions, owner_bypasses: bool) -> bool {
+    (owner_bypasses && actor.is_owner()) || actor.guild_permissions().contains(needed)
+}
+
+fn actor_holds_channel(
     actor: &Actor<'_>,
     channel: &ChannelSnapshot,
     needed: Permissions,
-    who: &str,
-) -> Result<(), PolicyError> {
-    if actor.channel_permissions(channel).contains(needed) {
-        Ok(())
-    } else {
-        Err(PolicyError::Denied(format!(
-            "{who} is missing {} in #{}",
-            perm_label(needed),
-            channel.name
-        )))
-    }
+    owner_bypasses: bool,
+) -> bool {
+    (owner_bypasses && actor.is_owner()) || actor.channel_permissions(channel).contains(needed)
 }
 
-fn perm_label(needed: Permissions) -> &'static str {
-    if needed == Permissions::MANAGE_CHANNELS {
-        "Manage Channels"
-    } else if needed == Permissions::MANAGE_ROLES {
-        "Manage Roles"
-    } else if needed == Permissions::MANAGE_THREADS {
-        "Manage Threads"
-    } else if needed == Permissions::MANAGE_GUILD {
-        "Manage Server"
-    } else if needed == Permissions::MANAGE_MESSAGES {
-        "Manage Messages"
-    } else if needed == Permissions::MODERATE_MEMBERS {
-        "Timeout Members"
-    } else if needed == Permissions::KICK_MEMBERS {
-        "Kick Members"
-    } else if needed == Permissions::BAN_MEMBERS {
-        "Ban Members"
-    } else if needed == Permissions::CREATE_INSTANT_INVITE {
-        "Create Invite"
-    } else if needed == Permissions::VIEW_CHANNEL {
-        "View Channel"
-    } else if needed == Permissions::READ_MESSAGE_HISTORY {
-        "Read Message History"
-    } else if needed == (Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY) {
-        "View Channel and Read Message History"
-    } else if needed == Permissions::SEND_MESSAGES {
-        "Send Messages"
-    } else if needed == Permissions::SEND_MESSAGES_IN_THREADS {
-        "Send Messages in Threads"
-    } else if needed == Permissions::SEND_POLLS {
-        "Send Polls"
-    } else if needed == (Permissions::SEND_MESSAGES | Permissions::SEND_POLLS) {
-        "Send Messages and Send Polls"
-    } else if needed == (Permissions::SEND_MESSAGES_IN_THREADS | Permissions::SEND_POLLS) {
-        "Send Messages in Threads and Send Polls"
-    } else if needed == (Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
-        "View Channel and Send Messages"
-    } else if needed == (Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS) {
-        "View Channel and Send Messages in Threads"
-    } else if needed == Permissions::CREATE_PUBLIC_THREADS {
-        "Create Public Threads"
-    } else if needed == Permissions::CREATE_PRIVATE_THREADS {
-        "Create Private Threads"
-    } else if needed == Permissions::MANAGE_EVENTS {
-        "Manage Events"
-    } else {
-        "the required permission"
+fn missing_party_text(
+    user_ok: bool,
+    bot_ok: bool,
+    needed: Permissions,
+    channel: Option<&str>,
+) -> Option<String> {
+    let label = |who: &str| match channel {
+        Some(name) => missing_channel_permission_text(who, needed, name),
+        None => missing_guild_permission_text(who, needed),
+    };
+    match (user_ok, bot_ok) {
+        (true, true) => None,
+        (false, true) => Some(label("the user")),
+        (true, false) => Some(label("the bot")),
+        (false, false) => Some(match channel {
+            Some(name) => format!(
+                "the user and the bot are missing {} in #{name}",
+                permission_label(needed)
+            ),
+            None => format!(
+                "the user and the bot are missing {} at the guild level",
+                permission_label(needed)
+            ),
+        }),
     }
 }
 
@@ -371,10 +452,12 @@ pub fn authorize_guild_action(
     bot: &Actor<'_>,
     needed: Permissions,
 ) -> Result<(), PolicyError> {
-    if !invoker.is_owner() {
-        require_guild_perm(invoker, needed, "you")?;
+    let user_ok = actor_holds_guild(invoker, needed, true);
+    let bot_ok = actor_holds_guild(bot, needed, false);
+    match missing_party_text(user_ok, bot_ok, needed, None) {
+        None => Ok(()),
+        Some(text) => Err(PolicyError::Denied(text)),
     }
-    require_guild_perm(bot, needed, "the bot")
 }
 
 pub fn authorize_channel_action(
@@ -388,10 +471,12 @@ pub fn authorize_channel_action(
             "that channel is not in this server".into(),
         ));
     }
-    if !invoker.is_owner() {
-        require_channel_perm(invoker, channel, needed, "you")?;
+    let user_ok = actor_holds_channel(invoker, channel, needed, true);
+    let bot_ok = actor_holds_channel(bot, channel, needed, false);
+    match missing_party_text(user_ok, bot_ok, needed, Some(&channel.name)) {
+        None => Ok(()),
+        Some(text) => Err(PolicyError::Denied(text)),
     }
-    require_channel_perm(bot, channel, needed, "the bot")
 }
 
 pub fn is_everyone(guild_id: u64, role_id: u64) -> bool {
@@ -521,15 +606,26 @@ pub fn authorize_invite_delete(invoker: &Actor<'_>, bot: &Actor<'_>) -> Result<(
         let perms = actor.guild_permissions();
         perms.contains(Permissions::MANAGE_GUILD) || perms.contains(Permissions::MANAGE_CHANNELS)
     };
-    if !invoker.is_owner() && !held(invoker) {
-        return Err(PolicyError::Denied(
-            "you are missing Manage Server or Manage Channels at the guild level".into(),
-        ));
-    }
-    if !held(bot) {
-        return Err(PolicyError::Denied(
-            "the bot is missing Manage Server or Manage Channels at the guild level".into(),
-        ));
+    let user_ok = invoker.is_owner() || held(invoker);
+    let bot_ok = held(bot);
+    match (user_ok, bot_ok) {
+        (true, true) => {}
+        (false, true) => {
+            return Err(PolicyError::Denied(
+                "the user is missing Manage Server or Manage Channels at the guild level".into(),
+            ));
+        }
+        (true, false) => {
+            return Err(PolicyError::Denied(
+                "the bot is missing Manage Server or Manage Channels at the guild level".into(),
+            ));
+        }
+        (false, false) => {
+            return Err(PolicyError::Denied(
+                "the user and the bot are missing Manage Server or Manage Channels at the guild level"
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1610,6 +1706,210 @@ mod tests {
         assert!(err.into_tool_text().contains("RFC3339"));
         assert_eq!(parse_auto_archive_minutes(None).unwrap(), 1440);
         assert!(parse_auto_archive_minutes(Some(30)).is_err());
+    }
+
+    #[test]
+    fn permission_label_uses_discord_ui_names() {
+        assert_eq!(
+            permission_label(Permissions::MANAGE_EVENTS),
+            "Manage Events"
+        );
+        assert_eq!(permission_label(Permissions::MANAGE_ROLES), "Manage Roles");
+        assert_eq!(
+            permission_label(Permissions::MANAGE_CHANNELS),
+            "Manage Channels"
+        );
+        assert_eq!(
+            permission_label(Permissions::SEND_MESSAGES),
+            "Send Messages"
+        );
+        assert_eq!(permission_label(Permissions::SEND_POLLS), "Send Polls");
+        assert_eq!(
+            permission_label(Permissions::MANAGE_MESSAGES),
+            "Manage Messages"
+        );
+        assert_eq!(
+            permission_label(Permissions::CREATE_PUBLIC_THREADS),
+            "Create Public Threads"
+        );
+        assert_eq!(
+            permission_label(Permissions::CREATE_PRIVATE_THREADS),
+            "Create Private Threads"
+        );
+        assert_eq!(
+            permission_label(Permissions::CREATE_INSTANT_INVITE),
+            "Create Instant Invite"
+        );
+        assert_eq!(
+            permission_label(Permissions::MODERATE_MEMBERS),
+            "Moderate Members"
+        );
+        assert_eq!(permission_label(Permissions::KICK_MEMBERS), "Kick Members");
+        assert_eq!(permission_label(Permissions::BAN_MEMBERS), "Ban Members");
+        assert_eq!(
+            permission_label(Permissions::MANAGE_THREADS),
+            "Manage Threads"
+        );
+        assert_eq!(permission_label(Permissions::VIEW_CHANNEL), "View Channel");
+        assert_eq!(
+            permission_label(Permissions::SEND_MESSAGES | Permissions::SEND_POLLS),
+            "Send Messages and Send Polls"
+        );
+        assert_eq!(
+            permission_label(
+                Permissions::VIEW_CHANNEL
+                    | Permissions::SEND_MESSAGES
+                    | Permissions::READ_MESSAGE_HISTORY
+            ),
+            "View Channel, Send Messages, and Read Message History"
+        );
+    }
+
+    #[test]
+    fn channel_permission_errors_name_who_is_missing_bits() {
+        let g = guild();
+        let invoker_m = member(7, vec![]);
+        let bot_m = member(2, vec![12]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &bot_m,
+        };
+        let ch = channel(vec![]);
+        let err = authorize_channel_action(&invoker, &bot, &ch, Permissions::MANAGE_CHANNELS)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("the user is missing Manage Channels in #general"),
+            "{err}"
+        );
+        assert!(!err.contains("the bot is missing"), "{err}");
+
+        let invoker_m = member(7, vec![10]);
+        let weak_bot = member(2, vec![]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &weak_bot,
+        };
+        let err = authorize_channel_action(&invoker, &bot, &ch, Permissions::MANAGE_CHANNELS)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("the bot is missing Manage Channels in #general"),
+            "{err}"
+        );
+
+        let invoker_m = member(7, vec![]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let err = authorize_channel_action(&invoker, &bot, &ch, Permissions::MANAGE_CHANNELS)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("the user and the bot are missing Manage Channels in #general"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn guild_permission_errors_name_who_is_missing_bits() {
+        let g = guild();
+        let invoker_m = member(7, vec![]);
+        let bot_m = member(2, vec![12]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &bot_m,
+        };
+        let err = authorize_guild_action(&invoker, &bot, Permissions::MANAGE_ROLES)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("the user is missing Manage Roles at the guild level"),
+            "{err}"
+        );
+
+        let invoker_m = member(7, vec![10]);
+        let weak_bot = member(2, vec![]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let bot = Actor {
+            guild: &g,
+            member: &weak_bot,
+        };
+        let err = authorize_guild_action(&invoker, &bot, Permissions::MANAGE_ROLES)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("the bot is missing Manage Roles at the guild level"),
+            "{err}"
+        );
+
+        let invoker_m = member(7, vec![]);
+        let invoker = Actor {
+            guild: &g,
+            member: &invoker_m,
+        };
+        let err = authorize_guild_action(&invoker, &bot, Permissions::MANAGE_EVENTS)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("the user and the bot are missing Manage Events at the guild level"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn discord_event_timestamps_use_local_time_markup() {
+        let start = discord_timestamp_f("2026-12-25T18:00:00Z");
+        let end = discord_timestamp_f("2026-12-25T21:00:00Z");
+        assert!(start.starts_with("<t:"), "{start}");
+        assert!(start.ends_with(":F>"), "{start}");
+        assert!(!start.contains('T'), "{start}");
+        let window =
+            format_event_window(Some("2026-12-25T18:00:00Z"), Some("2026-12-25T21:00:00Z"));
+        assert_eq!(window, format!("{start} to {end}"));
+        assert_eq!(
+            format_event_window(Some("2026-12-25T18:00:00Z"), None),
+            start
+        );
+        assert_eq!(
+            format_event_window(None, Some("2026-12-25T21:00:00Z")),
+            format!("ending {end}")
+        );
+        let unix = serenity::all::Timestamp::parse("2026-12-25T18:00:00Z")
+            .unwrap()
+            .unix_timestamp();
+        assert_eq!(start, format!("<t:{unix}:F>"));
+    }
+
+    #[test]
+    fn discord_403_maps_to_bot_missing_named_permissions() {
+        let err =
+            bot_missing_from_discord(Permissions::SEND_MESSAGES, Some("general")).into_tool_text();
+        assert!(
+            err.contains("the bot is missing Send Messages in #general"),
+            "{err}"
+        );
+        let err = bot_missing_from_discord(Permissions::MANAGE_EVENTS, None).into_tool_text();
+        assert!(
+            err.contains("the bot is missing Manage Events at the guild level"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -317,11 +317,23 @@ pub trait Tool: Send + Sync {
 
 pub struct ToolSet {
     tools: Vec<Arc<dyn Tool>>,
+    extra_guidance: Option<String>,
 }
 
 impl ToolSet {
     pub fn new() -> Self {
-        Self { tools: Vec::new() }
+        Self {
+            tools: Vec::new(),
+            extra_guidance: None,
+        }
+    }
+
+    pub fn set_extra_guidance(&mut self, text: String) {
+        self.extra_guidance = Some(text);
+    }
+
+    pub fn extra_guidance(&self) -> Option<&str> {
+        self.extra_guidance.as_deref()
     }
 
     pub fn push(&mut self, tool: Arc<dyn Tool>) {
