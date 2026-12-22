@@ -6,13 +6,14 @@ use super::actions::{
     parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, ConversationScope,
     CreateKind, EventKind, MessageKind, ModerateKind, StoredPoll,
 };
-use super::gateway::ScheduledEventSnapshot;
+use super::gateway::{GatewayError, ScheduledEventSnapshot};
 use super::members::{members_intent_error, resolve_member_query};
 use super::policy::{
-    channel_permission_names, parse_auto_archive_minutes, parse_event_timestamp, permission_names,
-    validate_event_description, validate_event_location, validate_message_content,
-    validate_optional_message_content, validate_poll_answers, validate_poll_duration_hours,
-    validate_poll_question, PolicyError,
+    authorize_channel_action, bot_missing_from_discord, channel_permission_names,
+    discord_timestamp_f, parse_auto_archive_minutes, parse_event_timestamp, permission_label,
+    permission_names, validate_event_description, validate_event_location,
+    validate_message_content, validate_optional_message_content, validate_poll_answers,
+    validate_poll_duration_hours, validate_poll_question, PolicyError,
 };
 use crate::integrations::label_untrusted;
 use crate::perms::{effective_permissions, satisfies};
@@ -169,6 +170,68 @@ impl AdminToolKind {
                 Permissions::CREATE_PUBLIC_THREADS | Permissions::CREATE_PRIVATE_THREADS,
             ),
             _ => satisfies(effective, self.required()),
+        }
+    }
+
+    fn capability(self) -> &'static str {
+        match self {
+            AdminToolKind::ListChannels => "list channels",
+            AdminToolKind::ListRoles => "list roles",
+            AdminToolKind::ListThreads => "list threads",
+            AdminToolKind::CreateCategory => "create categories",
+            AdminToolKind::CreateChannel => "create channels",
+            AdminToolKind::EditChannel => "edit channels",
+            AdminToolKind::CreateRole => "create roles",
+            AdminToolKind::EditRole => "edit roles",
+            AdminToolKind::SetChannelOverwrite => "set channel permission overwrites",
+            AdminToolKind::ArchiveThread => "archive threads",
+            AdminToolKind::DeleteChannel => "delete channels",
+            AdminToolKind::DeleteRole => "delete roles",
+            AdminToolKind::ListMembers => "list members",
+            AdminToolKind::ListMessages => "list messages",
+            AdminToolKind::ListInvites => "list invites",
+            AdminToolKind::MemberRole => "assign or remove roles",
+            AdminToolKind::ModerateMember => "timeout, kick, or ban members",
+            AdminToolKind::ManageMessages => "manage messages",
+            AdminToolKind::ManageInvite => "create or delete invites",
+            AdminToolKind::SendMessage => "post messages or polls",
+            AdminToolKind::ListEvents => "list scheduled events",
+            AdminToolKind::ManageEvent => "schedule events",
+            AdminToolKind::CreateThread => "create threads",
+        }
+    }
+
+    /// Bits that can satisfy advertisement. OR-gated tools list every alternative.
+    fn advertisement_bits(self) -> Permissions {
+        match self {
+            AdminToolKind::ModerateMember => {
+                Permissions::MODERATE_MEMBERS | Permissions::KICK_MEMBERS | Permissions::BAN_MEMBERS
+            }
+            AdminToolKind::ManageInvite => {
+                Permissions::CREATE_INSTANT_INVITE
+                    | Permissions::MANAGE_GUILD
+                    | Permissions::MANAGE_CHANNELS
+            }
+            AdminToolKind::ManageMessages => {
+                Permissions::MANAGE_MESSAGES
+                    | Permissions::SEND_MESSAGES
+                    | Permissions::SEND_MESSAGES_IN_THREADS
+            }
+            AdminToolKind::SendMessage => {
+                Permissions::SEND_MESSAGES | Permissions::SEND_MESSAGES_IN_THREADS
+            }
+            AdminToolKind::CreateThread => {
+                Permissions::CREATE_PUBLIC_THREADS | Permissions::CREATE_PRIVATE_THREADS
+            }
+            _ => self.required(),
+        }
+    }
+
+    fn missing_advertisement_bits(self, held: Permissions) -> Permissions {
+        if self.advertised(held) {
+            Permissions::empty()
+        } else {
+            self.advertisement_bits() & !held
         }
     }
 }
@@ -365,29 +428,48 @@ impl DiscordAdminTool {
         guild_id: u64,
         args: Value,
     ) -> Result<ToolOutcome, PolicyError> {
-        let channels = self
-            .deps
-            .gateway
-            .channels(guild_id)
-            .await
-            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let loaded = load_guild(
+            self.deps.gateway.as_ref(),
+            guild_id,
+            cx.invoker_id.get(),
+            cx.bot_id.get(),
+        )
+        .await?;
+        let invoker = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.invoker,
+        };
+        let bot = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.bot,
+        };
+        let channels = loaded.channels.clone();
         let parent_filter = match optional_query(&args, "parent_channel")? {
             None => None,
             Some(query) => Some(resolve_thread_parent_filter(&channels, query)?),
         };
+        if let Some(filter) = parent_filter {
+            let parent_id = match filter {
+                ThreadParentFilter::Channel(id) | ThreadParentFilter::Category(id) => id,
+            };
+            if let Some(parent) = channels.iter().find(|channel| channel.id == parent_id) {
+                authorize_channel_action(&invoker, &bot, parent, Permissions::VIEW_CHANNEL)?;
+            }
+        }
         let include_archived = optional_bool(&args, "include_archived")?.unwrap_or(false);
         let threads = self
             .deps
             .gateway
             .threads(guild_id, include_archived)
             .await
-            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            .map_err(|e| map_channel_read_error(e, Permissions::VIEW_CHANNEL, None))?;
         let current = cx.channel_id.get();
         let rows: Vec<Value> = threads
             .into_iter()
             .filter(|thread| !thread.private)
             .filter(|thread| include_archived || !thread.archived)
             .filter(|thread| thread_matches_parent(thread, &channels, parent_filter))
+            .filter(|thread| thread_parent_visible(&invoker, &bot, thread, &channels))
             .map(|thread| {
                 let parent_name = thread.parent_id.and_then(|id| {
                     channels
@@ -496,7 +578,13 @@ impl DiscordAdminTool {
             .gateway
             .messages(channel.id, limit, pinned_only)
             .await
-            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            .map_err(|e| {
+                map_channel_read_error(
+                    e,
+                    Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY,
+                    Some(&channel.name),
+                )
+            })?;
         let rows: Vec<Value> = messages
             .into_iter()
             .map(|message| {
@@ -592,7 +680,7 @@ impl DiscordAdminTool {
             .gateway
             .scheduled_events(guild_id)
             .await
-            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            .map_err(|e| map_channel_read_error(e, Permissions::VIEW_CHANNEL, None))?;
         let rows: Vec<Value> = events
             .into_iter()
             .filter(ScheduledEventSnapshot::is_upcoming_or_active)
@@ -604,6 +692,11 @@ impl DiscordAdminTool {
                     "status": event.status,
                     "scheduled_start_time": event.scheduled_start_time,
                     "scheduled_end_time": event.scheduled_end_time,
+                    "start": discord_timestamp_f(&event.scheduled_start_time),
+                    "end": event
+                        .scheduled_end_time
+                        .as_deref()
+                        .map(discord_timestamp_f),
                     "location": location,
                     "description": event.description,
                     "user_count": event.user_count,
@@ -1006,6 +1099,33 @@ fn strip_parent_query(query: &str) -> &str {
         }
     }
     trimmed
+}
+
+fn map_channel_read_error(
+    err: GatewayError,
+    needed: Permissions,
+    channel: Option<&str>,
+) -> PolicyError {
+    if err.is_missing_permissions() {
+        bot_missing_from_discord(needed, channel)
+    } else {
+        PolicyError::Denied(err.to_string())
+    }
+}
+
+fn thread_parent_visible(
+    invoker: &super::policy::Actor<'_>,
+    bot: &super::policy::Actor<'_>,
+    thread: &super::policy::ThreadSnapshot,
+    channels: &[super::policy::ChannelSnapshot],
+) -> bool {
+    let Some(parent_id) = thread.parent_id else {
+        return false;
+    };
+    let Some(parent) = channels.iter().find(|channel| channel.id == parent_id) else {
+        return false;
+    };
+    authorize_channel_action(invoker, bot, parent, Permissions::VIEW_CHANNEL).is_ok()
 }
 
 fn thread_matches_parent(
@@ -1646,13 +1766,13 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["channel"]),
         ),
         AdminToolKind::ListEvents => (
-            "List upcoming and active scheduled events in this server. Read-only.".into(),
+            "List upcoming and active scheduled events in this server. Read-only. Each event includes ISO-8601 scheduled_start_time and scheduled_end_time for edits, plus start and end as Discord <t:UNIX_SECONDS:F> timestamps. When you reply in Discord, copy the <t:UNIX_SECONDS:F> values so each viewer sees their own local time. Do not echo raw ISO T-format timestamps to users.".into(),
             json!({}),
             json!([]),
         ),
         AdminToolKind::ManageEvent => (
             write_description(
-                "Create, edit, or delete a scheduled event. create needs name and start_time. Pass channel for a voice or stage event, or location and end_time for an external event. event accepts an id or unique name.",
+                "Create, edit, or delete a scheduled event. create needs name and start_time. Pass channel for a voice or stage event, or location and end_time for an external event. event accepts an id or unique name. Pass start_time and end_time as ISO-8601 / RFC3339. Confirm previews and Applied results use Discord <t:UNIX_SECONDS:F> timestamps; keep those tokens if you mention the times.",
             ),
             json!({
                 "action": {"type": "string", "enum": ["create", "edit", "delete"]},
@@ -1715,6 +1835,69 @@ pub async fn register_tools(
             inner,
             show,
         }));
+    }
+    if let Some(note) = unavailable_server_tools_note(cx, deps.store.as_ref()).await {
+        tools.set_extra_guidance(note);
+    }
+}
+
+/// Prompt note for `/server-tools` capabilities hidden because a Discord
+/// permission is missing. `None` when every tool is available, the guild has
+/// not opted in, or this turn cannot use server tools.
+pub async fn unavailable_server_tools_note(
+    cx: &ToolContext,
+    store: &crate::integrations::IntegrationStore,
+) -> Option<String> {
+    let guild = cx.guild_id.map(|g| g.get())?;
+    if cx.private_thread {
+        return None;
+    }
+    if !store.discord_admin_enabled(guild).await {
+        return None;
+    }
+    let invoker = if cx.timed_out {
+        crate::perms::read_only_mask(cx.invoker_perms)
+    } else {
+        cx.invoker_perms
+    };
+    let bot = cx.bot_perms;
+    let effective = effective_permissions(cx.invoker_perms, cx.bot_perms, cx.timed_out);
+    let mut lines = Vec::new();
+    for kind in AdminToolKind::ALL {
+        if kind.advertised(effective) {
+            continue;
+        }
+        let user_ok = kind.advertised(invoker);
+        let bot_ok = kind.advertised(bot);
+        let needed = if !user_ok && !bot_ok {
+            kind.advertisement_bits()
+        } else if !user_ok {
+            kind.missing_advertisement_bits(invoker)
+        } else if !bot_ok {
+            kind.missing_advertisement_bits(bot)
+        } else {
+            kind.advertisement_bits()
+        };
+        let perm = permission_label(needed);
+        let who = match (user_ok, bot_ok) {
+            (false, true) => format!("the user is missing {perm}"),
+            (true, false) => format!("the bot is missing {perm}"),
+            (false, false) => format!("the user and the bot are missing {perm}"),
+            (true, true) => format!("the user and the bot do not share {perm}"),
+        };
+        lines.push(format!(
+            "- {} ({}): needs {perm}; {who}",
+            kind.name(),
+            kind.capability()
+        ));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Some Discord server tools are hidden because a required Discord permission is missing. If the user asks for one of these capabilities, explain the missing permission and whether the bot or the user lacks it. Do not say the tool does not exist.\n{}",
+            lines.join("\n")
+        ))
     }
 }
 
@@ -3732,6 +3915,11 @@ mod tests {
         assert!(text.contains("Raid Night"), "{text}");
         assert!(text.contains("Lounge"), "{text}");
         assert!(text.contains("untrusted"), "{text}");
+        let start = crate::discord_admin::policy::discord_timestamp_f("2026-12-25T18:00:00Z");
+        let end = crate::discord_admin::policy::discord_timestamp_f("2026-12-25T21:00:00Z");
+        assert!(text.contains(&start), "{text}");
+        assert!(text.contains(&end), "{text}");
+        assert!(text.contains("2026-12-25T18:00:00"), "{text}");
 
         let manage = tool(AdminToolKind::ManageEvent, gateway.clone(), store.clone());
         let pending = pending_of(
@@ -3755,7 +3943,23 @@ mod tests {
             pending.summary
         );
         assert!(pending.summary.contains("Clubhouse"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let create_start =
+            crate::discord_admin::policy::discord_timestamp_f("2026-12-26T19:00:00Z");
+        let create_end = crate::discord_admin::policy::discord_timestamp_f("2026-12-26T21:00:00Z");
+        assert!(
+            pending.summary.contains(&create_start),
+            "{}",
+            pending.summary
+        );
+        assert!(pending.summary.contains(&create_end), "{}", pending.summary);
+        assert!(
+            !pending.summary.contains("2026-12-26T19:00:00"),
+            "{}",
+            pending.summary
+        );
+        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains(&create_start), "{applied}");
+        assert!(applied.contains(&create_end), "{applied}");
         assert!(gateway
             .snapshot_events()
             .iter()
@@ -3775,7 +3979,10 @@ mod tests {
                 )
                 .await,
         );
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let edit_start = crate::discord_admin::policy::discord_timestamp_f("2026-12-25T19:00:00Z");
+        assert!(pending.summary.contains(&edit_start), "{}", pending.summary);
+        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains(&edit_start), "{applied}");
         let raid = gateway
             .snapshot_events()
             .into_iter()
@@ -3905,6 +4112,155 @@ mod tests {
             !tool(AdminToolKind::CreateThread, gateway, store)
                 .visible(&cx)
                 .await
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_tool_note_names_who_is_missing_permissions() {
+        let (_gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+
+        let mut bot_missing = cx();
+        bot_missing.invoker_perms = Permissions::all();
+        bot_missing.bot_perms = Permissions::all() & !Permissions::MANAGE_EVENTS;
+        let note = unavailable_server_tools_note(&bot_missing, store.as_ref())
+            .await
+            .expect("bot missing note");
+        assert!(note.contains("discord_manage_event"), "{note}");
+        assert!(note.contains("schedule events"), "{note}");
+        assert!(note.contains("Manage Events"), "{note}");
+        assert!(note.contains("the bot is missing Manage Events"), "{note}");
+        assert!(
+            !note.contains("the user is missing Manage Events"),
+            "{note}"
+        );
+
+        let mut user_missing = cx();
+        user_missing.invoker_perms = Permissions::all() & !Permissions::MANAGE_ROLES;
+        user_missing.bot_perms = Permissions::all();
+        let note = unavailable_server_tools_note(&user_missing, store.as_ref())
+            .await
+            .expect("user missing note");
+        assert!(note.contains("discord_create_role"), "{note}");
+        assert!(note.contains("Manage Roles"), "{note}");
+        assert!(note.contains("the user is missing Manage Roles"), "{note}");
+        assert!(!note.contains("the bot is missing Manage Roles"), "{note}");
+
+        let mut both_missing = cx();
+        both_missing.invoker_perms = Permissions::VIEW_CHANNEL;
+        both_missing.bot_perms = Permissions::VIEW_CHANNEL;
+        let note = unavailable_server_tools_note(&both_missing, store.as_ref())
+            .await
+            .expect("both missing note");
+        assert!(note.contains("discord_manage_event"), "{note}");
+        assert!(
+            note.contains("the user and the bot are missing Manage Events"),
+            "{note}"
+        );
+        assert!(note.contains("Send Messages"), "{note}");
+
+        let all = cx();
+        assert!(
+            unavailable_server_tools_note(&all, store.as_ref())
+                .await
+                .is_none(),
+            "all permitted tools omit the note"
+        );
+
+        store.set_discord_admin(1, false).await.unwrap();
+        assert!(
+            unavailable_server_tools_note(&bot_missing, store.as_ref())
+                .await
+                .is_none(),
+            "disabled server tools omit the note"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_permission_errors_name_user_or_bot_and_permission() {
+        let (gateway, store) = weak_fixture(Permissions::VIEW_CHANNEL, Permissions::all());
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway
+            .put_overwrite(
+                50,
+                OverwriteTarget::Role(10),
+                Permissions::empty(),
+                Permissions::SEND_MESSAGES | Permissions::READ_MESSAGE_HISTORY,
+                "setup",
+            )
+            .await
+            .unwrap();
+        let send = tool(AdminToolKind::SendMessage, gateway.clone(), store.clone());
+        let mut actor = cx();
+        actor.invoker_perms = Permissions::all();
+        actor.bot_perms = Permissions::all();
+        let text = result_text(
+            send.call(&actor, json!({"channel": "general", "content": "hello"}))
+                .await,
+        );
+        assert!(
+            text.contains("the user is missing Send Messages in #general"),
+            "{text}"
+        );
+
+        let (gateway, store) = weak_fixture(Permissions::all(), Permissions::VIEW_CHANNEL);
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway
+            .put_overwrite(
+                50,
+                OverwriteTarget::Role(12),
+                Permissions::empty(),
+                Permissions::SEND_MESSAGES,
+                "setup",
+            )
+            .await
+            .unwrap();
+        let send = tool(AdminToolKind::SendMessage, gateway.clone(), store.clone());
+        let text = result_text(
+            send.call(&actor, json!({"channel": "general", "content": "hello"}))
+                .await,
+        );
+        assert!(
+            text.contains("the bot is missing Send Messages in #general"),
+            "{text}"
+        );
+
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway.refuse_missing_permissions();
+        let list = tool(AdminToolKind::ListMessages, gateway, store);
+        let text = result_text(list.call(&cx(), json!({"channel": "general"})).await);
+        assert!(
+            text.contains("the bot is missing View Channel and Read Message History in #general"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_threads_refuses_unviewable_parent_with_named_permission() {
+        let (gateway, store) = weak_fixture(Permissions::VIEW_CHANNEL, Permissions::all());
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway
+            .put_overwrite(
+                50,
+                OverwriteTarget::Role(10),
+                Permissions::empty(),
+                Permissions::VIEW_CHANNEL,
+                "setup",
+            )
+            .await
+            .unwrap();
+        let list = tool(AdminToolKind::ListThreads, gateway, store);
+        let mut actor = cx();
+        actor.invoker_perms = Permissions::all();
+        actor.bot_perms = Permissions::all();
+        let text = result_text(
+            list.call(&actor, json!({"parent_channel": "general"}))
+                .await,
+        );
+        assert!(
+            text.contains("the user is missing View Channel in #general"),
+            "{text}"
         );
     }
 }

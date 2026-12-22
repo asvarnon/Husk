@@ -32,6 +32,15 @@ impl GatewayError {
     pub fn is_missing_members_intent(&self) -> bool {
         self.0.contains("Server Members Intent")
     }
+
+    pub fn missing_permissions() -> Self {
+        GatewayError("Missing Permissions".into())
+    }
+
+    pub fn is_missing_permissions(&self) -> bool {
+        let text = self.0.to_ascii_lowercase();
+        text.contains("missing permissions") || text.contains("50013")
+    }
 }
 
 impl std::fmt::Display for GatewayError {
@@ -42,23 +51,55 @@ impl std::fmt::Display for GatewayError {
 
 impl From<serenity::Error> for GatewayError {
     fn from(err: serenity::Error) -> Self {
-        if is_missing_members_intent(&err) {
-            GatewayError::missing_members_intent()
+        if is_missing_permissions_http(&err) {
+            GatewayError::missing_permissions()
         } else {
             GatewayError(err.to_string())
         }
     }
 }
 
-fn is_missing_members_intent(err: &serenity::Error) -> bool {
+fn discord_http_error(err: &serenity::Error) -> Option<(u16, isize, &str)> {
     match err {
-        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)) => {
-            resp.status_code.as_u16() == 403 || resp.error.code == 50001
-        }
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(resp)) => Some((
+            resp.status_code.as_u16(),
+            resp.error.code,
+            resp.error.message.as_str(),
+        )),
+        _ => None,
+    }
+}
+
+fn is_missing_permissions_http(err: &serenity::Error) -> bool {
+    match discord_http_error(err) {
+        Some((_, 50013, _)) => true,
+        Some((403, _, message)) => message.to_ascii_lowercase().contains("missing permissions"),
         _ => {
+            let text = err.to_string().to_ascii_lowercase();
+            text.contains("missing permissions") || text.contains("50013")
+        }
+    }
+}
+
+fn is_missing_members_intent(err: &serenity::Error) -> bool {
+    if is_missing_permissions_http(err) {
+        return false;
+    }
+    match discord_http_error(err) {
+        Some((403, _, _)) | Some((_, 50001, _)) => true,
+        Some(_) => false,
+        None => {
             let text = err.to_string().to_ascii_lowercase();
             text.contains("403") || text.contains("missing access")
         }
+    }
+}
+
+fn members_list_error(err: serenity::Error) -> GatewayError {
+    if is_missing_members_intent(&err) {
+        GatewayError::missing_members_intent()
+    } else {
+        GatewayError::from(err)
     }
 }
 
@@ -451,7 +492,7 @@ impl GuildAdmin for SerenityGuildAdmin {
             let page = guild
                 .members(self.http.as_ref(), Some(1000), after)
                 .await
-                .map_err(GatewayError::from)?;
+                .map_err(members_list_error)?;
             let count = page.len();
             after = page.last().map(|member| member.user.id);
             out.extend(page.iter().map(member_from_serenity));
@@ -470,7 +511,7 @@ impl GuildAdmin for SerenityGuildAdmin {
         let members = GuildId::new(guild_id)
             .search_members(self.http.as_ref(), query, Some(1000))
             .await
-            .map_err(GatewayError::from)?;
+            .map_err(members_list_error)?;
         Ok(members.iter().map(member_from_serenity).collect())
     }
 
@@ -1443,6 +1484,7 @@ struct MemoryState {
     invites: Vec<InviteSnapshot>,
     events: Vec<ScheduledEventSnapshot>,
     refuse_member_listing: bool,
+    refuse_missing_permissions: bool,
     last_reason: Option<String>,
     next_id: u64,
     guild_reads: usize,
@@ -1476,6 +1518,7 @@ impl MemoryGuildAdmin {
                 invites: Vec::new(),
                 events: Vec::new(),
                 refuse_member_listing: false,
+                refuse_missing_permissions: false,
                 last_reason: None,
                 next_id,
                 guild_reads: 0,
@@ -1544,6 +1587,13 @@ impl MemoryGuildAdmin {
             .lock()
             .expect("memory guild")
             .refuse_member_listing = true;
+    }
+
+    pub fn refuse_missing_permissions(&self) {
+        self.inner
+            .lock()
+            .expect("memory guild")
+            .refuse_missing_permissions = true;
     }
 
     pub fn snapshot_members(&self) -> Vec<MemberSnapshot> {
@@ -1655,6 +1705,9 @@ impl GuildAdmin for MemoryGuildAdmin {
         pinned_only: bool,
     ) -> Result<Vec<MessageSnapshot>, GatewayError> {
         let state = self.inner.lock().expect("memory guild");
+        if state.refuse_missing_permissions {
+            return Err(GatewayError::missing_permissions());
+        }
         Ok(state
             .messages
             .iter()
@@ -1722,6 +1775,9 @@ impl GuildAdmin for MemoryGuildAdmin {
         }
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
+        }
+        if state.refuse_missing_permissions {
+            return Err(GatewayError::missing_permissions());
         }
         Ok(state
             .threads
@@ -2158,6 +2214,9 @@ impl GuildAdmin for MemoryGuildAdmin {
         bot_id: u64,
     ) -> Result<MessageSnapshot, GatewayError> {
         let mut state = self.inner.lock().expect("memory guild");
+        if state.refuse_missing_permissions {
+            return Err(GatewayError::missing_permissions());
+        }
         let known = state
             .channels
             .iter()
@@ -2370,5 +2429,26 @@ impl GuildAdmin for MemoryGuildAdmin {
         };
         state.threads.push(thread.clone());
         Ok(thread)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_permissions_error_is_not_members_intent() {
+        let mapped = GatewayError::missing_permissions();
+        assert!(mapped.is_missing_permissions(), "{mapped}");
+        assert!(!mapped.is_missing_members_intent(), "{mapped}");
+        let text = GatewayError("HTTP 403 Missing Permissions (50013)".into());
+        assert!(text.is_missing_permissions(), "{text}");
+    }
+
+    #[test]
+    fn members_intent_error_is_distinct_from_missing_permissions() {
+        let mapped = GatewayError::missing_members_intent();
+        assert!(mapped.is_missing_members_intent(), "{mapped}");
+        assert!(!mapped.is_missing_permissions(), "{mapped}");
     }
 }

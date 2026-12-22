@@ -137,11 +137,11 @@ fn assistant_capability_guidance(advertised: &[serde_json::Value]) -> Option<Str
     }
     if names.contains(&"discord_manage_event") {
         parts.push(
-            "To create, edit, or delete a Discord scheduled event, call discord_manage_event.",
+            "To create, edit, or delete a Discord scheduled event, call discord_manage_event. Pass start_time and end_time as ISO-8601 / RFC3339. Confirm previews and Applied results use Discord <t:UNIX_SECONDS:F> timestamps; keep those tokens if you mention the times in Discord.",
         );
     }
     if names.contains(&"discord_list_events") {
-        parts.push("To inspect upcoming or active scheduled events, call discord_list_events.");
+        parts.push("To inspect upcoming or active scheduled events, call discord_list_events. When you tell users about event times in Discord, copy the <t:UNIX_SECONDS:F> start and end values so Discord shows each viewer their own local time. Keep scheduled_start_time and scheduled_end_time ISO-8601 values only when calling discord_manage_event. Do not echo raw ISO T-format timestamps to users.");
     }
     if parts.is_empty() {
         None
@@ -227,6 +227,15 @@ pub async fn run_chat(
         {
             system.push(' ');
             system.push_str(&extra);
+        }
+    }
+    if let Some(extra) = tools.extra_guidance() {
+        if let Some(system) = messages
+            .first_mut()
+            .and_then(|message| message.content.as_mut())
+        {
+            system.push_str("\n\n");
+            system.push_str(extra);
         }
     }
     tracing::debug!(
@@ -1296,7 +1305,16 @@ mod tests {
         let text = assistant_capability_guidance(&advertised).expect("thread and event guidance");
         assert!(text.contains("discord_create_thread"), "{text}");
         assert!(text.contains("discord_manage_event"), "{text}");
+        assert!(text.contains("<t:UNIX_SECONDS:F>"), "{text}");
         assert!(!text.contains("discord_send_message"), "{text}");
+        let advertised = [serde_json::json!({
+            "type": "function",
+            "function": {"name": "discord_list_events"}
+        })];
+        let text = assistant_capability_guidance(&advertised).expect("list events guidance");
+        assert!(text.contains("discord_list_events"), "{text}");
+        assert!(text.contains("<t:UNIX_SECONDS:F>"), "{text}");
+        assert!(text.contains("ISO-8601"), "{text}");
     }
 
     #[tokio::test]
