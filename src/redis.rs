@@ -42,13 +42,21 @@ const LEGACY_WAITING_CONFIRM_PREFIX: &str = "Waiting for confirmation:";
 /// Partial-batch report stored by older builds as an assistant reply.
 const PARTIAL_BATCH_PREFIX: &str = "Stopped after a failure. Some changes were already applied.";
 
-/// Role for Confirm, Cancel, and expiry outcomes.
+/// Role for Confirm, Cancel, and expiry outcomes in Redis thread history.
 ///
 /// Thread history only stores text turns. Writing `"Applied N server changes:"`
 /// as `assistant` put that template in context with no tool call beside it, and
 /// small models copied it on the next turn instead of calling the write tools.
-/// A system event is a log of the button, not a reply to imitate.
-pub const CONFIRM_EVENT_ROLE: &str = "system";
+/// An event row is a log of the button, not a reply to imitate. Chat rendering
+/// turns it into an assistant tool-call plus a `tool` result so the
+/// `/v1/chat/completions` payload stays compatible with system-first templates.
+/// PR #27 stored these rows as `system`; load still recognizes that role.
+pub const CONFIRM_EVENT_ROLE: &str = "event";
+
+/// Role PR #27 wrote for confirmation outcomes. llama-server Jinja templates
+/// reject `role: "system"` after the first message, so these rows are migrated
+/// on load and never forwarded as chat `system` turns.
+pub const LEGACY_CONFIRM_EVENT_ROLE: &str = "system";
 
 /// First line of a stored confirmation outcome. Chat rendering and distillation
 /// both key off this marker.
@@ -69,11 +77,17 @@ pub fn confirm_event_note(outcome: &str) -> String {
 }
 
 pub fn is_confirm_event(message: &StoredMessage) -> bool {
-    message.role == CONFIRM_EVENT_ROLE
-        && message
-            .content
-            .trim_start()
-            .starts_with(CONFIRM_EVENT_MARKER)
+    let marked = message
+        .content
+        .trim_start()
+        .starts_with(CONFIRM_EVENT_MARKER);
+    if message.role == CONFIRM_EVENT_ROLE {
+        return marked;
+    }
+    // PR #27 wrote every confirmation outcome as `system`, always with the marker.
+    // Treat any leftover `system` history row as that event so a mid-thread
+    // system role cannot reach the chat template.
+    message.role == LEGACY_CONFIRM_EVENT_ROLE
 }
 
 /// Assistant text from older threads that is a button outcome, not a reply.
@@ -117,9 +131,22 @@ pub fn transcript_event_line(message: &StoredMessage) -> Option<String> {
 }
 
 /// Rewrite legacy pending-confirm and applied-batch assistant turns so later
-/// model calls do not see a copyable script.
+/// model calls do not see a copyable script. Also migrate PR #27 `system`
+/// confirmation rows onto the event role used by current history.
 pub fn sanitize_confirm_history(history: &mut [StoredMessage]) {
     for message in history.iter_mut() {
+        if message.role == LEGACY_CONFIRM_EVENT_ROLE || message.role == CONFIRM_EVENT_ROLE {
+            message.role = CONFIRM_EVENT_ROLE.to_string();
+            message.name = None;
+            if !message
+                .content
+                .trim_start()
+                .starts_with(CONFIRM_EVENT_MARKER)
+            {
+                message.content = confirm_event_note(&message.content);
+            }
+            continue;
+        }
         if message.role != "assistant" {
             continue;
         }
@@ -135,7 +162,7 @@ pub fn sanitize_confirm_history(history: &mut [StoredMessage]) {
     }
 }
 
-/// Replace the matching pending Confirm turn with a system event for the
+/// Replace the matching pending Confirm turn with a confirmation event for the
 /// Discord outcome, or append that event when the pending turn is missing.
 pub fn record_confirm_outcome(
     history: &mut Vec<StoredMessage>,
@@ -597,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_batch_is_a_system_event_not_an_assistant_reply() {
+    fn confirmed_batch_is_an_event_not_an_assistant_reply() {
         let summary = "Confirm these server changes:\n1. Create role `Guild Leader`.";
         let outcome =
             "Applied 4 server changes:\n1. Created role Guild Leader (1584681238260883466).";
@@ -688,5 +715,33 @@ mod tests {
         assert!(partial.contains("stopped after a failure"));
         assert!(partial.contains("Already done:"));
         assert!(!partial.contains("\nApplied:\n"));
+    }
+
+    #[test]
+    fn sanitize_migrates_pr27_system_confirm_rows() {
+        let mut history = vec![
+            msg("user", "build a Raid Night section"),
+            StoredMessage {
+                role: LEGACY_CONFIRM_EVENT_ROLE.into(),
+                content: confirm_event_note(
+                    "Applied 3 server changes:\n1. Created role Raid Lead (1).\n2. Created role Raider (2).\n3. Created category Raid Night (3).",
+                ),
+                name: None,
+            },
+            msg("user", "great, do the next step"),
+        ];
+        sanitize_confirm_history(&mut history);
+        assert_eq!(history[1].role, CONFIRM_EVENT_ROLE);
+        assert!(is_confirm_event(&history[1]));
+        assert_ne!(history[1].role, "system");
+        assert_ne!(history[1].role, "assistant");
+        let rendered = render_confirm_event(&history[1].content);
+        assert!(
+            rendered.contains("Button confirmed 3 changes."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Raid Night"), "{rendered}");
+        assert!(!rendered.contains("Applied 3 server changes"), "{rendered}");
+        assert_eq!(history[2].role, "user");
     }
 }

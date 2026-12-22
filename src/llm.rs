@@ -79,12 +79,12 @@ struct ChatRequest<'a> {
 }
 
 // OpenAI returns the reply nested under `choices[0].message`, not a top-level `message`.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Choice {
     message: ChatMessage,
     // Why generation stopped: "stop" (natural EOS), "length" (hit token cap), "tool_calls", etc.
@@ -141,19 +141,7 @@ fn build_messages(
         reasoning_content: None,
     }];
 
-    let convo: Vec<ChatMessage> = history
-        .iter()
-        .map(|m| {
-            let (role, content) = chat_history_turn(m);
-            ChatMessage {
-                role,
-                content: Some(content),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            }
-        })
-        .collect();
+    let convo = history_chat_messages(history);
 
     // Long-term memory is untrusted recall, not instruction: inject it as a labeled user-role
     // reference block right before the latest user turn (most relevant position) — never into
@@ -176,6 +164,10 @@ fn build_messages(
         msgs.extend(convo);
     }
 
+    // System-first Jinja templates (Qwen3.5, Gemma, and other llama-server
+    // chat templates) reject `role: "system"` after index 0. History rendering
+    // must never emit that role; this is the last guard before the request.
+    forbid_late_system_roles(&mut msgs);
     msgs
 }
 
@@ -265,7 +257,7 @@ pub async fn run_chat(
         if let Some(key) = api_key {
             request = request.bearer_auth(key);
         }
-        let resp: ChatResponse = request.send().await?.json().await?;
+        let resp = decode_chat_response(request.send().await?).await?;
         tracing::debug!(
             round = round + 1,
             elapsed_ms = started.elapsed().as_millis(),
@@ -692,26 +684,174 @@ fn collapse_blank_lines(text: &str) -> String {
     out.trim().to_string()
 }
 
-fn chat_history_turn(message: &StoredMessage) -> (String, String) {
-    if redis::is_confirm_event(message) || redis::is_legacy_confirmation_outcome(message) {
-        let note = if redis::is_confirm_event(message) {
+/// Synthetic tool name used only in reconstructed history. It is not advertised,
+/// so a later turn that tries to call it gets the usual unknown-tool error.
+const CONFIRM_EVENT_TOOL: &str = "discord_confirm_button";
+
+fn history_chat_messages(history: &[StoredMessage]) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(history.len());
+    for (index, message) in history.iter().enumerate() {
+        append_history_turn(&mut out, index, message);
+    }
+    out
+}
+
+fn append_history_turn(out: &mut Vec<ChatMessage>, index: usize, message: &StoredMessage) {
+    if redis::is_confirm_event(message)
+        || redis::is_legacy_confirmation_outcome(message)
+        || message.role == redis::LEGACY_CONFIRM_EVENT_ROLE
+        || message.role == "system"
+    {
+        let note = if redis::is_confirm_event(message)
+            || message
+                .content
+                .trim_start()
+                .starts_with(redis::CONFIRM_EVENT_MARKER)
+        {
             message.content.clone()
         } else {
             redis::confirm_event_note(&message.content)
         };
-        return (
-            redis::CONFIRM_EVENT_ROLE.to_string(),
-            redis::render_confirm_event(&note),
-        );
+        out.extend(confirm_event_pair(index, &note));
+        return;
     }
     if message.role == "user" {
         let content = match &message.name {
             Some(name) => format!("{}: {}", name, message.content),
             None => message.content.clone(),
         };
-        return ("user".to_string(), content);
+        out.push(text_message("user", content));
+        return;
     }
-    (message.role.clone(), message.content.clone())
+    if message.role == "assistant" {
+        out.push(text_message("assistant", message.content.clone()));
+        return;
+    }
+    // Unknown stored roles must not reach a strict chat template.
+    out.push(text_message("user", message.content.clone()));
+}
+
+/// Represent a Confirm / Cancel / expiry log as the OpenAI tool-call pair a
+/// completed action would have produced. The outcome stays off the assistant
+/// text channel, so small models have no `"Applied N server changes:"` reply
+/// to copy, and `role: "system"` never appears mid-thread.
+fn confirm_event_pair(index: usize, note: &str) -> [ChatMessage; 2] {
+    let id = format!("confirm_event_{index}");
+    [
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: id.clone(),
+                kind: "function".to_string(),
+                function: ToolFunction {
+                    name: CONFIRM_EVENT_TOOL.to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "tool".to_string(),
+            content: Some(redis::render_confirm_event(note)),
+            tool_calls: None,
+            tool_call_id: Some(id),
+            reasoning_content: None,
+        },
+    ]
+}
+
+fn text_message(role: &str, content: String) -> ChatMessage {
+    ChatMessage {
+        role: role.to_string(),
+        content: Some(content),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    }
+}
+
+fn forbid_late_system_roles(messages: &mut [ChatMessage]) {
+    for message in messages.iter_mut().skip(1) {
+        if message.role == "system" {
+            message.role = "user".to_string();
+        }
+    }
+}
+
+async fn decode_chat_response(resp: reqwest::Response) -> Result<ChatResponse> {
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|err| anyhow!("failed to read LLM response body: {err}"))?;
+    decode_chat_response_body(status, &body)
+}
+
+fn decode_chat_response_body(status: reqwest::StatusCode, body: &str) -> Result<ChatResponse> {
+    if !status.is_success() {
+        return Err(anyhow!(
+            "LLM request failed with HTTP {}: {}",
+            status.as_u16(),
+            llm_error_detail(body)
+        ));
+    }
+    serde_json::from_str::<ChatResponse>(body).map_err(|err| {
+        anyhow!(
+            "LLM response was not a chat completion (HTTP {}): {}; {}",
+            status.as_u16(),
+            err,
+            llm_error_detail(body)
+        )
+    })
+}
+
+/// Prefer the server's `error.message` so a Jinja/template failure is visible
+/// in logs instead of a serde `missing field 'choices'` parse error.
+fn llm_error_detail(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "empty response body".to_string();
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(message) = value
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            return message.to_string();
+        }
+        if let Some(message) = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            return message.to_string();
+        }
+        if let Some(message) = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+        {
+            return message.to_string();
+        }
+    }
+    truncate_error_body(trimmed)
+}
+
+fn truncate_error_body(body: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    let mut chars = body.chars();
+    let clipped: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{clipped}...")
+    } else {
+        clipped
+    }
 }
 
 /// `(visible content, hidden reasoning was present)`.
@@ -1355,8 +1495,113 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 5);
     }
 
+    fn assert_strict_chat_template(msgs: &[ChatMessage]) {
+        assert!(
+            !msgs.is_empty(),
+            "chat payload must include the system prompt"
+        );
+        assert_eq!(msgs[0].role, "system");
+        for (index, message) in msgs.iter().enumerate() {
+            if index > 0 {
+                assert_ne!(
+                    message.role, "system",
+                    "role system must not appear after index 0: {msgs:?}"
+                );
+            }
+            assert!(
+                matches!(
+                    message.role.as_str(),
+                    "system" | "user" | "assistant" | "tool"
+                ),
+                "unexpected role {} in {msgs:?}",
+                message.role
+            );
+            if message.role == "tool" {
+                assert!(index > 0, "tool result cannot be the first message");
+                let previous = &msgs[index - 1];
+                assert!(
+                    previous.role == "tool"
+                        || (previous.role == "assistant" && previous.tool_calls.is_some()),
+                    "tool result must follow an assistant tool call: {msgs:?}"
+                );
+                assert!(
+                    message.tool_call_id.is_some(),
+                    "tool result must carry tool_call_id: {msgs:?}"
+                );
+            }
+            if message.role == "assistant" {
+                let content = message.content.as_deref().unwrap_or("");
+                assert!(
+                    !redis::contains_applied_batch_claim(content),
+                    "assistant text must not carry an applied-batch claim: {content}"
+                );
+            }
+        }
+        let wire = serde_json::to_value(msgs).expect("messages serialize");
+        let roles: Vec<&str> = wire
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles[0], "system");
+        assert!(
+            roles.iter().skip(1).all(|role| *role != "system"),
+            "serialized payload has a late system role: {roles:?}"
+        );
+    }
+
+    fn confirm_history(outcome_role: &str, outcome: &str, next_user: &str) -> Vec<StoredMessage> {
+        vec![
+            StoredMessage {
+                role: "user".into(),
+                content: "build a Raid Night section".into(),
+                name: Some("Austin".into()),
+            },
+            StoredMessage {
+                role: outcome_role.into(),
+                content: redis::confirm_event_note(outcome),
+                name: None,
+            },
+            StoredMessage {
+                role: "user".into(),
+                content: next_user.into(),
+                name: Some("Austin".into()),
+            },
+        ]
+    }
+
+    fn assert_confirm_event_payload(msgs: &[ChatMessage], outcome_needle: &str) {
+        assert_strict_chat_template(msgs);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[2].role, "assistant");
+        assert!(msgs[2].content.is_none());
+        let calls = msgs[2].tool_calls.as_ref().expect("confirm tool call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, CONFIRM_EVENT_TOOL);
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some(calls[0].id.as_str()));
+        let text = msgs[3].content.as_deref().unwrap();
+        assert!(text.contains("not an assistant reply"), "{text}");
+        assert!(text.contains(outcome_needle), "{text}");
+        assert!(!text.contains("Applied "), "{text}");
+        assert_eq!(msgs[4].role, "user");
+        assert_eq!(
+            msgs[4].content.as_deref(),
+            Some("Austin: great, do the next step")
+        );
+        assert!(msgs.iter().all(|message| {
+            message.role != "assistant"
+                || !message
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Applied ")
+        }));
+    }
+
     #[test]
-    fn confirm_events_reach_the_model_as_system_notes() {
+    fn confirm_events_reach_the_model_as_tool_results() {
         let history = [
             StoredMessage {
                 role: "user".into(),
@@ -1377,24 +1622,89 @@ mod tests {
             },
         ];
         let msgs = build_messages(&history, "persona", None, true);
-        assert_eq!(msgs[2].role, "system");
-        let text = msgs[2].content.as_deref().unwrap();
+        assert_strict_chat_template(&msgs);
+        assert_eq!(msgs[2].role, "assistant");
+        assert!(msgs[2].tool_calls.is_some());
+        assert_eq!(msgs[3].role, "tool");
+        let text = msgs[3].content.as_deref().unwrap();
         assert!(text.contains("not an assistant reply"), "{text}");
         assert!(text.contains("Button confirmed 4 changes."), "{text}");
         assert!(text.contains("Guild Leader"), "{text}");
         assert!(!text.contains("Applied 4 server changes"), "{text}");
-        assert!(msgs.iter().all(|message| {
-            message.role != "assistant"
-                || !message
-                    .content
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("Applied ")
-        }));
         assert_eq!(
-            msgs[3].content.as_deref(),
+            msgs[4].content.as_deref(),
             Some("Austin: alright, next steps")
         );
+    }
+
+    #[test]
+    fn confirm_click_history_serializes_with_system_only_at_index_zero() {
+        let history = confirm_history(
+            redis::CONFIRM_EVENT_ROLE,
+            "Applied 3 server changes:\n1. Created role Raid Lead (1).\n2. Created role Raider (2).\n3. Created category Raid Night (3).",
+            "great, do the next step",
+        );
+        let msgs = build_messages(&history, "persona", None, true);
+        assert_confirm_event_payload(&msgs, "Button confirmed 3 changes.");
+        let text = msgs[3].content.as_deref().unwrap();
+        assert!(text.contains("Raid Night"), "{text}");
+    }
+
+    #[test]
+    fn cancel_and_expiry_history_keep_system_only_at_index_zero() {
+        for outcome in [
+            "Cancelled.",
+            "That confirmation expired or was already used.",
+        ] {
+            let history = confirm_history(
+                redis::CONFIRM_EVENT_ROLE,
+                outcome,
+                "great, do the next step",
+            );
+            let msgs = build_messages(&history, "persona", None, true);
+            assert_confirm_event_payload(&msgs, outcome);
+        }
+    }
+
+    #[test]
+    fn pr27_system_rows_are_migrated_before_the_chat_payload() {
+        let mut history = confirm_history(
+            redis::LEGACY_CONFIRM_EVENT_ROLE,
+            "Applied 3 server changes:\n1. Created role Raid Lead (1).\n2. Created role Raider (2).\n3. Created category Raid Night (3).",
+            "great, do the next step",
+        );
+        assert_eq!(history[1].role, "system");
+        let unsanitized = build_messages(&history, "persona", None, true);
+        assert_confirm_event_payload(&unsanitized, "Button confirmed 3 changes.");
+
+        redis::sanitize_confirm_history(&mut history);
+        assert_eq!(history[1].role, redis::CONFIRM_EVENT_ROLE);
+        assert_ne!(history[1].role, "system");
+        let sanitized = build_messages(&history, "persona", None, true);
+        assert_confirm_event_payload(&sanitized, "Raid Lead");
+    }
+
+    #[test]
+    fn memory_block_does_not_introduce_a_late_system_role() {
+        let history = confirm_history(
+            redis::CONFIRM_EVENT_ROLE,
+            "Cancelled.",
+            "great, do the next step",
+        );
+        let msgs = build_messages(
+            &history,
+            "persona",
+            Some("Relevant memory from past conversations"),
+            true,
+        );
+        assert_strict_chat_template(&msgs);
+        assert!(msgs.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("Relevant memory from past conversations")
+        }));
     }
 
     #[test]
@@ -1859,5 +2169,111 @@ mod tests {
             "the forced round must not open another request"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 5);
+    }
+
+    async fn serve_status(status_line: &str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_line = status_line.to_string();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 65536];
+            let _ = socket.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn chat_error(base: &str) -> anyhow::Error {
+        let tools = ToolSet::new();
+        let cx = ToolContext::bare(reqwest::Client::new());
+        let history = [StoredMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            name: None,
+        }];
+        let out = run_chat(
+            &reqwest::Client::new(),
+            base,
+            "m",
+            &history,
+            "persona",
+            &tools,
+            &cx,
+            None,
+            None,
+        )
+        .await;
+        match out {
+            Err(err) => err,
+            Ok(ChatOutput::Reply(text)) => panic!("expected an LLM error, got reply {text}"),
+            Ok(ChatOutput::Confirm(_)) => panic!("expected an LLM error, got confirm"),
+        }
+    }
+
+    #[test]
+    fn non_success_body_reports_status_and_server_error_message() {
+        let body = r#"{"error":{"code":500,"message":"Jinja Exception: System message must be at the beginning.","type":"server_error"}}"#;
+        let err = decode_chat_response_body(reqwest::StatusCode::INTERNAL_SERVER_ERROR, body)
+            .expect_err("HTTP 500 must not decode as a chat completion");
+        let text = err.to_string();
+        assert!(text.contains("HTTP 500"), "{text}");
+        assert!(
+            text.contains("System message must be at the beginning."),
+            "{text}"
+        );
+        assert!(!text.contains("missing field `choices`"), "{text}");
+    }
+
+    #[test]
+    fn success_body_without_choices_reports_the_server_error() {
+        let body = r#"{"error":{"message":"System message must be at the beginning."}}"#;
+        let err = decode_chat_response_body(reqwest::StatusCode::OK, body)
+            .expect_err("a body without choices must fail");
+        let text = err.to_string();
+        assert!(text.contains("HTTP 200"), "{text}");
+        assert!(
+            text.contains("System message must be at the beginning."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_2xx_llm_response_logs_status_and_error_message() {
+        let base = serve_status(
+            "500 Internal Server Error",
+            r#"{"error":{"code":500,"message":"Jinja Exception: System message must be at the beginning.","type":"server_error"}}"#
+                .into(),
+        )
+        .await;
+        let err = chat_error(&base).await;
+        let text = format!("{err:?}");
+        assert!(text.contains("HTTP 500"), "{text}");
+        assert!(
+            text.contains("System message must be at the beginning."),
+            "{text}"
+        );
+        assert!(!text.contains("missing field `choices`"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn http_400_llm_response_reports_status_and_body() {
+        let base = serve_status(
+            "400 Bad Request",
+            r#"{"error":{"message":"Conversation roles must alternate user/assistant/user/assistant/..."}}"#
+                .into(),
+        )
+        .await;
+        let err = chat_error(&base).await;
+        let text = err.to_string();
+        assert!(text.contains("HTTP 400"), "{text}");
+        assert!(text.contains("Conversation roles must alternate"), "{text}");
     }
 }
