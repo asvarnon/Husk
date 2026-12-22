@@ -314,6 +314,8 @@ llama-server --jinja -m <model.gguf> --port 8080
 # LLM_BASE_URL=http://<host>:8080/v1
 ```
 
+For thinking/reasoning models (such as Qwen3.5), also pass `--reasoning-format deepseek --reasoning on` so reasoning stays separated from tool calls and final replies.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

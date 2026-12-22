@@ -1,6 +1,6 @@
 [package]
 name = "husk"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 description = "A Discord bot backed by an OpenAI-compatible local LLM, with long-term memory, web search, page fetch, and manifest-driven integrations."
 license = "Apache-2.0"
