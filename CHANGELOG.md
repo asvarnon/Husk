@@ -39,7 +39,9 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 - Thinking-mode replies with empty message content and a reasoning trace are
   retried once for a visible answer or tool call. The reasoning text is not
   sent to Discord or back to the model. `<think>` blocks are stripped from
-  replies.
+  replies. That retry budget resets after a round executes tool calls, so a
+  later empty-reasoning reply in the same turn can recover. The nudge is sent
+  only on the retry request and is not kept in the conversation messages.
 - Multi-stage server setup guidance tells the model to call write tools for
   the current stage immediately, then name the stage that remains. It must not
   write a bulleted plan or ask "Ready to apply these changes?".
