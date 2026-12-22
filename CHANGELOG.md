@@ -19,8 +19,17 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   reached.
 
 ### Fixed
+- After a Confirm, Cancel, or expiry click, the next chat turn no longer
+  sends `role: "system"` in the middle of the `/v1/chat/completions`
+  `messages` array. llama-server Jinja templates for Qwen3.5, Gemma, and
+  similar models reject that shape, which surfaced as
+  `missing field 'choices'`. Button outcomes stay out of assistant text:
+  Redis stores them as event logs, PR #27 `system` rows are migrated on
+  load, and the model sees a synthetic tool call plus a `tool` result.
+  Distillation still labels those outcomes as `event:` lines. Non-2xx LLM
+  responses now report the HTTP status and the server `error.message`.
 - Confirmed, canceled, and expired Discord button outcomes are stored as
-  system event logs instead of assistant replies. Chat load and distillation
+  event logs instead of assistant replies. Chat load and distillation
   rewrite legacy assistant turns that say `Applied N server changes:`, so a
   small local model no longer copies that line and skips the write tools. A
   reply that claims a batch was applied, or asks for chat confirmation while
