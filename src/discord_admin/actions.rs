@@ -4,8 +4,8 @@
 //! never stored or shown. Confirm re-fetches Discord state and re-runs policy.
 
 use super::gateway::{
-    CreateChannelRequest, CreateInviteRequest, EditChannelRequest, GuildAdmin, ParentEdit,
-    RoleWrite,
+    CreateChannelRequest, CreateEventRequest, CreateInviteRequest, CreateThreadRequest,
+    EditChannelRequest, EditEventRequest, GuildAdmin, ParentEdit, PollWrite, RoleWrite,
 };
 use super::members::resolve_member_query;
 use super::policy::{
@@ -15,9 +15,10 @@ use super::policy::{
     check_overwrite_escalation, check_overwrite_lockout, check_topic_allowed, find_overwrite,
     merge_overwrite, moderate_permission, overwrite_is_empty, parse_color, parse_permission_list,
     permission_names, refuse_current_channel, refuse_current_thread, require_category_parent,
-    require_hierarchy, resolve_category, resolve_role, validate_name, Actor, ChannelKind,
-    ChannelSnapshot, GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget, PolicyError,
-    ThreadSnapshot,
+    require_hierarchy, resolve_category, resolve_role, validate_event_description,
+    validate_event_location, validate_message_content, validate_name, validate_poll_answers,
+    validate_poll_duration_hours, validate_poll_question, Actor, ChannelKind, ChannelSnapshot,
+    GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget, PolicyError, ThreadSnapshot,
 };
 use crate::integrations::IntegrationStore;
 use async_trait::async_trait;
@@ -168,7 +169,32 @@ pub enum AdminAction {
         action: MessageKind,
         channel_id: u64,
         message_id: u64,
+        #[serde(default)]
+        content: Option<String>,
         reason: Option<String>,
+    },
+    SendMessage {
+        channel_id: u64,
+        thread: bool,
+        content: Option<String>,
+        poll: Option<StoredPoll>,
+    },
+    ManageEvent {
+        action: EventKind,
+        event_id: Option<u64>,
+        name: Option<String>,
+        start_time: Option<String>,
+        end_time: Option<String>,
+        channel_id: Option<u64>,
+        location: Option<String>,
+        description: Option<String>,
+    },
+    CreateThread {
+        channel_id: u64,
+        name: String,
+        private: bool,
+        auto_archive_minutes: u16,
+        initial_message: Option<String>,
     },
     ManageInvite {
         create: bool,
@@ -194,6 +220,34 @@ pub enum ModerateKind {
 pub enum MessageKind {
     Pin,
     Unpin,
+    Delete,
+    Edit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPoll {
+    pub question: String,
+    pub answers: Vec<String>,
+    pub duration_hours: u16,
+    pub allow_multiselect: bool,
+}
+
+impl From<&StoredPoll> for PollWrite {
+    fn from(poll: &StoredPoll) -> Self {
+        Self {
+            question: poll.question.clone(),
+            answers: poll.answers.clone(),
+            duration_hours: poll.duration_hours,
+            allow_multiselect: poll.allow_multiselect,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Create,
+    Edit,
     Delete,
 }
 
@@ -484,22 +538,144 @@ pub fn format_summary(
             action,
             channel_id,
             message_id,
+            content,
             reason,
+        } => {
+            let channel = destination_label(channels, threads, *channel_id);
+            let text = match action {
+                MessageKind::Pin => format!("Pin message {message_id} in `{channel}`."),
+                MessageKind::Unpin => format!("Unpin message {message_id} in `{channel}`."),
+                MessageKind::Delete => format!("Delete message {message_id} in `{channel}`."),
+                MessageKind::Edit => {
+                    let preview = content
+                        .as_deref()
+                        .map(|body| preview_text(body, 120))
+                        .unwrap_or_else(|| "…".into());
+                    format!("Edit message {message_id} in `{channel}` to `{preview}`.")
+                }
+            };
+            with_reason(text, reason.as_deref())
+        }
+        AdminAction::SendMessage {
+            channel_id,
+            content,
+            poll,
+            ..
+        } => {
+            let channel = destination_label(channels, threads, *channel_id);
+            let mut text = format!("Post in `{channel}`");
+            if let Some(content) = content {
+                text.push_str(&format!(": `{}`", preview_text(content, 120)));
+            }
+            if let Some(poll) = poll {
+                if content.is_some() {
+                    text.push_str(" with poll");
+                } else {
+                    text.push_str(" a poll");
+                }
+                text.push_str(&format!(
+                    " `{}` ({})",
+                    preview_text(&poll.question, 80),
+                    poll.answers
+                        .iter()
+                        .map(|answer| preview_text(answer, 40))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                text.push_str(&format!(" lasting {} hours", poll.duration_hours));
+                if poll.allow_multiselect {
+                    text.push_str(", multiple answers allowed");
+                }
+            }
+            text.push('.');
+            text
+        }
+        AdminAction::ManageEvent {
+            action,
+            event_id: _,
+            name,
+            start_time,
+            end_time,
+            channel_id,
+            location,
+            description,
+        } => match action {
+            EventKind::Create => {
+                let mut text = format!(
+                    "Create event `{}` starting {}",
+                    name.as_deref().unwrap_or("event"),
+                    start_time.as_deref().unwrap_or("the given time")
+                );
+                if let Some(end) = end_time {
+                    text.push_str(&format!(", ending {end}"));
+                }
+                if let Some(channel_id) = channel_id {
+                    let channel = channels
+                        .iter()
+                        .find(|channel| channel.id == *channel_id)
+                        .map(|channel| channel.name.as_str())
+                        .unwrap_or("channel");
+                    text.push_str(&format!(" in `{channel}`"));
+                } else if let Some(location) = location {
+                    text.push_str(&format!(" at `{location}`"));
+                }
+                if let Some(description) = description {
+                    text.push_str(&format!(". {}", preview_text(description, 80)));
+                }
+                text.push('.');
+                text
+            }
+            EventKind::Edit => {
+                let label = name.as_deref().unwrap_or("event");
+                let mut parts = vec![format!("Edit event `{label}`")];
+                if let Some(start) = start_time {
+                    parts.push(format!("start {start}"));
+                }
+                if let Some(end) = end_time {
+                    parts.push(format!("end {end}"));
+                }
+                if let Some(channel_id) = channel_id {
+                    let channel = channels
+                        .iter()
+                        .find(|channel| channel.id == *channel_id)
+                        .map(|channel| channel.name.as_str())
+                        .unwrap_or("channel");
+                    parts.push(format!("move to `{channel}`"));
+                }
+                if let Some(location) = location {
+                    parts.push(format!("set location to `{location}`"));
+                }
+                if let Some(description) = description {
+                    parts.push(format!(
+                        "set description to `{}`",
+                        preview_text(description, 80)
+                    ));
+                }
+                format!("{}.", parts.join("; "))
+            }
+            EventKind::Delete => format!("Delete event `{}`.", name.as_deref().unwrap_or("event")),
+        },
+        AdminAction::CreateThread {
+            channel_id,
+            name,
+            private,
+            auto_archive_minutes,
+            initial_message,
         } => {
             let channel = channels
                 .iter()
                 .find(|channel| channel.id == *channel_id)
                 .map(|channel| channel.name.as_str())
                 .unwrap_or("channel");
-            let verb = match action {
-                MessageKind::Pin => "Pin",
-                MessageKind::Unpin => "Unpin",
-                MessageKind::Delete => "Delete",
-            };
-            with_reason(
-                format!("{verb} message {message_id} in `{channel}`."),
-                reason.as_deref(),
-            )
+            let kind = if *private { "private" } else { "public" };
+            let mut text = format!(
+                "Create {kind} thread `{name}` in `{channel}` (auto-archive {auto_archive_minutes} minutes)"
+            );
+            if let Some(message) = initial_message {
+                text.push_str(&format!(" and post `{}`", preview_text(message, 80)));
+            }
+            text.push('.');
+            text
         }
         AdminAction::ManageInvite {
             create,
@@ -547,6 +723,30 @@ fn join_or_none(names: &[String]) -> String {
         "none".into()
     } else {
         names.join(", ")
+    }
+}
+
+fn destination_label(channels: &[ChannelSnapshot], threads: &[ThreadSnapshot], id: u64) -> String {
+    channels
+        .iter()
+        .find(|channel| channel.id == id)
+        .map(|channel| channel.name.clone())
+        .or_else(|| {
+            threads
+                .iter()
+                .find(|thread| thread.id == id)
+                .map(|thread| thread.name.clone())
+        })
+        .unwrap_or_else(|| "channel".into())
+}
+
+fn preview_text(content: &str, max_chars: usize) -> String {
+    let mut chars = content.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
     }
 }
 
@@ -628,6 +828,108 @@ pub async fn load_guild(
     })
 }
 
+struct MessageDest {
+    is_thread: bool,
+    perm_channel: ChannelSnapshot,
+}
+
+fn send_permission(is_thread: bool) -> Permissions {
+    if is_thread {
+        Permissions::SEND_MESSAGES_IN_THREADS
+    } else {
+        Permissions::SEND_MESSAGES
+    }
+}
+
+fn parse_auto_archive_minutes_checked(minutes: u16) -> Result<u16, PolicyError> {
+    super::policy::parse_auto_archive_minutes(Some(minutes))
+}
+
+async fn message_destination(
+    gateway: &dyn GuildAdmin,
+    loaded: &LoadedGuild,
+    channel_id: u64,
+) -> Result<MessageDest, PolicyError> {
+    if let Some(channel) = loaded
+        .channels
+        .iter()
+        .find(|channel| channel.id == channel_id)
+    {
+        if !channel.kind.is_text() {
+            return Err(PolicyError::Invalid(
+                "messages can only be posted in text channels or active threads".into(),
+            ));
+        }
+        return Ok(MessageDest {
+            is_thread: false,
+            perm_channel: channel.clone(),
+        });
+    }
+    let thread = gateway
+        .thread(loaded.guild.id, channel_id)
+        .await
+        .map_err(|_| PolicyError::Invalid("that channel is no longer in this server".into()))?;
+    if thread.private {
+        return Err(PolicyError::Denied(
+            "private threads cannot be used with these tools".into(),
+        ));
+    }
+    if thread.archived {
+        return Err(PolicyError::Invalid("that thread is archived".into()));
+    }
+    let parent_id = thread
+        .parent_id
+        .ok_or_else(|| PolicyError::Invalid("that thread has no parent channel".into()))?;
+    let parent = loaded
+        .channels
+        .iter()
+        .find(|channel| channel.id == parent_id)
+        .cloned()
+        .ok_or_else(|| PolicyError::Invalid("that thread's parent channel was not found".into()))?;
+    Ok(MessageDest {
+        is_thread: true,
+        perm_channel: parent,
+    })
+}
+
+fn validate_event_target(
+    loaded: &LoadedGuild,
+    channel_id: Option<u64>,
+    location: Option<&str>,
+    end_time: Option<&str>,
+    creating: bool,
+) -> Result<(), PolicyError> {
+    if let Some(channel_id) = channel_id {
+        let channel = loaded
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .ok_or_else(|| {
+                PolicyError::Invalid("that channel is no longer in this server".into())
+            })?;
+        if !channel.kind.is_voice_or_stage() {
+            return Err(PolicyError::Invalid(
+                "event channel must be a voice or stage channel".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if creating || location.is_some() {
+        let location = location.ok_or_else(|| {
+            PolicyError::Invalid(
+                "location is required for an external event when channel is omitted".into(),
+            )
+        })?;
+        validate_event_location(location)?;
+        if end_time.is_none() {
+            return Err(PolicyError::Invalid(
+                "end_time is required for an external event".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn actors<'a>(loaded: &'a LoadedGuild) -> (Actor<'a>, Actor<'a>) {
     (
         Actor {
@@ -673,6 +975,13 @@ async fn load_threads_for(
         AdminAction::ArchiveThread { thread_id } => {
             match gateway.thread(guild_id, *thread_id).await {
                 Ok(thread) => Ok(vec![thread]),
+                Err(_) => Ok(Vec::new()),
+            }
+        }
+        AdminAction::SendMessage { channel_id, .. }
+        | AdminAction::ManageMessages { channel_id, .. } => {
+            match gateway.thread(guild_id, *channel_id).await {
+                Ok(found) => Ok(vec![found]),
                 Err(_) => Ok(Vec::new()),
             }
         }
@@ -911,10 +1220,177 @@ async fn revalidate(
             authorize_moderate_member(&invoker, &bot, &member, needed)
         }
         AdminAction::ManageMessages {
+            action,
             channel_id,
             message_id,
+            content,
             ..
         } => {
+            let dest = message_destination(gateway, loaded, *channel_id).await?;
+            if *action == MessageKind::Edit {
+                let content = content.as_deref().ok_or_else(|| {
+                    PolicyError::Invalid("content is required when action is \"edit\"".into())
+                })?;
+                validate_message_content(content)?;
+                authorize_channel_action(
+                    &invoker,
+                    &bot,
+                    &dest.perm_channel,
+                    send_permission(dest.is_thread) | Permissions::VIEW_CHANNEL,
+                )?;
+                let message = gateway
+                    .message(*channel_id, *message_id)
+                    .await
+                    .map_err(|_| PolicyError::Invalid("that message was not found".into()))?;
+                if message.author_id != loaded.bot.id {
+                    return Err(PolicyError::Invalid(
+                        "the bot can only edit messages it authored".into(),
+                    ));
+                }
+            } else {
+                authorize_channel_action(
+                    &invoker,
+                    &bot,
+                    &dest.perm_channel,
+                    Permissions::MANAGE_MESSAGES,
+                )?;
+                gateway
+                    .message(*channel_id, *message_id)
+                    .await
+                    .map_err(|_| PolicyError::Invalid("that message was not found".into()))?;
+            }
+            Ok(())
+        }
+        AdminAction::SendMessage {
+            channel_id,
+            thread,
+            content,
+            poll,
+        } => {
+            if content.is_none() && poll.is_none() {
+                return Err(PolicyError::Invalid("content or a poll is required".into()));
+            }
+            if let Some(content) = content {
+                validate_message_content(content)?;
+            }
+            if let Some(poll) = poll {
+                validate_poll_question(&poll.question)?;
+                validate_poll_answers(&poll.answers)?;
+                validate_poll_duration_hours(Some(poll.duration_hours))?;
+            }
+            let dest = message_destination(gateway, loaded, *channel_id).await?;
+            if dest.is_thread != *thread {
+                return Err(PolicyError::Invalid(
+                    "that channel is no longer in this server".into(),
+                ));
+            }
+            let mut needed = send_permission(dest.is_thread);
+            if poll.is_some() {
+                needed |= Permissions::SEND_POLLS;
+            }
+            authorize_channel_action(&invoker, &bot, &dest.perm_channel, needed)
+        }
+        AdminAction::ManageEvent {
+            action,
+            event_id,
+            name,
+            start_time,
+            end_time,
+            channel_id,
+            location,
+            description,
+        } => {
+            authorize_guild_action(&invoker, &bot, Permissions::MANAGE_EVENTS)?;
+            if let Some(description) = description {
+                validate_event_description(description)?;
+            }
+            match action {
+                EventKind::Create => {
+                    let name = name.as_deref().ok_or_else(|| {
+                        PolicyError::Invalid("name is required to create an event".into())
+                    })?;
+                    validate_name(name, "event")?;
+                    if start_time.is_none() {
+                        return Err(PolicyError::Invalid(
+                            "start_time is required to create an event".into(),
+                        ));
+                    }
+                    validate_event_target(
+                        loaded,
+                        *channel_id,
+                        location.as_deref(),
+                        end_time.as_deref(),
+                        true,
+                    )?;
+                }
+                EventKind::Edit => {
+                    let event_id = event_id.ok_or_else(|| {
+                        PolicyError::Invalid("event is required to edit an event".into())
+                    })?;
+                    let current = gateway
+                        .scheduled_event(loaded.guild.id, event_id)
+                        .await
+                        .map_err(|_| {
+                            PolicyError::Invalid("that event is no longer in this server".into())
+                        })?;
+                    if !current.is_upcoming_or_active() {
+                        return Err(PolicyError::Invalid(
+                            "completed or canceled events cannot be edited".into(),
+                        ));
+                    }
+                    if let Some(name) = name {
+                        validate_name(name, "event")?;
+                    }
+                    if channel_id.is_some() || location.is_some() {
+                        let end = end_time
+                            .as_deref()
+                            .or(current.scheduled_end_time.as_deref());
+                        validate_event_target(
+                            loaded,
+                            *channel_id,
+                            location.as_deref(),
+                            end,
+                            false,
+                        )?;
+                    }
+                    if name.is_none()
+                        && start_time.is_none()
+                        && end_time.is_none()
+                        && channel_id.is_none()
+                        && location.is_none()
+                        && description.is_none()
+                    {
+                        return Err(PolicyError::Invalid(
+                            "edit needs at least one field to change".into(),
+                        ));
+                    }
+                }
+                EventKind::Delete => {
+                    let event_id = event_id.ok_or_else(|| {
+                        PolicyError::Invalid("event is required to delete an event".into())
+                    })?;
+                    gateway
+                        .scheduled_event(loaded.guild.id, event_id)
+                        .await
+                        .map_err(|_| {
+                            PolicyError::Invalid("that event is no longer in this server".into())
+                        })?;
+                }
+            }
+            Ok(())
+        }
+        AdminAction::CreateThread {
+            channel_id,
+            name,
+            private,
+            auto_archive_minutes,
+            initial_message,
+        } => {
+            validate_name(name, "thread")?;
+            parse_auto_archive_minutes_checked(*auto_archive_minutes)?;
+            if let Some(message) = initial_message {
+                validate_message_content(message)?;
+            }
             let channel = loaded
                 .channels
                 .iter()
@@ -922,11 +1398,25 @@ async fn revalidate(
                 .ok_or_else(|| {
                     PolicyError::Invalid("that channel is no longer in this server".into())
                 })?;
-            authorize_channel_action(&invoker, &bot, channel, Permissions::MANAGE_MESSAGES)?;
-            gateway
-                .message(*channel_id, *message_id)
-                .await
-                .map_err(|_| PolicyError::Invalid("that message was not found".into()))?;
+            if !channel.kind.is_text() {
+                return Err(PolicyError::Invalid(
+                    "threads can only be created in text channels".into(),
+                ));
+            }
+            let create_perm = if *private {
+                Permissions::CREATE_PRIVATE_THREADS
+            } else {
+                Permissions::CREATE_PUBLIC_THREADS
+            };
+            authorize_channel_action(&invoker, &bot, channel, create_perm)?;
+            if initial_message.is_some() {
+                authorize_channel_action(
+                    &invoker,
+                    &bot,
+                    channel,
+                    Permissions::SEND_MESSAGES_IN_THREADS,
+                )?;
+            }
             Ok(())
         }
         AdminAction::ManageInvite {
@@ -1533,6 +2023,7 @@ async fn apply(
             action,
             channel_id,
             message_id,
+            content,
             ..
         } => {
             match action {
@@ -1548,13 +2039,177 @@ async fn apply(
                     .delete_message(*channel_id, *message_id, reason)
                     .await
                     .map_err(|e| PolicyError::Denied(e.to_string()))?,
+                MessageKind::Edit => {
+                    let content = content.as_deref().ok_or_else(|| {
+                        PolicyError::Invalid("content is required when action is \"edit\"".into())
+                    })?;
+                    gateway
+                        .edit_message(*channel_id, *message_id, content)
+                        .await
+                        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                }
             }
             let verb = match action {
                 MessageKind::Pin => "Pinned",
                 MessageKind::Unpin => "Unpinned",
                 MessageKind::Delete => "Deleted",
+                MessageKind::Edit => "Edited",
             };
             Ok(format!("{verb} message {message_id}."))
+        }
+        AdminAction::SendMessage {
+            channel_id,
+            content,
+            poll,
+            ..
+        } => {
+            let poll_write = poll.as_ref().map(PollWrite::from);
+            let posted = gateway
+                .send_message(
+                    *channel_id,
+                    content.as_deref(),
+                    poll_write.as_ref(),
+                    loaded.bot.id,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            let dest = destination_label(&loaded.channels, &[], *channel_id);
+            let dest = if dest == "channel" {
+                gateway
+                    .thread(pending.guild_id, *channel_id)
+                    .await
+                    .map(|thread| thread.name)
+                    .unwrap_or(dest)
+            } else {
+                dest
+            };
+            if poll.is_some() {
+                Ok(format!(
+                    "Posted a poll in `{dest}` (message {}).",
+                    posted.id
+                ))
+            } else {
+                Ok(format!(
+                    "Posted a message in `{dest}` (message {}).",
+                    posted.id
+                ))
+            }
+        }
+        AdminAction::ManageEvent {
+            action,
+            event_id,
+            name,
+            start_time,
+            end_time,
+            channel_id,
+            location,
+            description,
+        } => match action {
+            EventKind::Create => {
+                let stage = channel_id
+                    .and_then(|id| loaded.channels.iter().find(|channel| channel.id == id))
+                    .is_some_and(|channel| channel.kind == ChannelKind::Stage);
+                let created = gateway
+                    .create_scheduled_event(
+                        pending.guild_id,
+                        CreateEventRequest {
+                            name: name.clone().unwrap_or_default(),
+                            start_time: start_time.clone().unwrap_or_default(),
+                            end_time: end_time.clone(),
+                            channel_id: *channel_id,
+                            stage,
+                            location: location.clone(),
+                            description: description.clone(),
+                        },
+                        reason,
+                    )
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!(
+                    "Created event `{}` (`{}`).",
+                    created.name, created.id
+                ))
+            }
+            EventKind::Edit => {
+                let event_id = event_id.ok_or_else(|| {
+                    PolicyError::Invalid("event is required to edit an event".into())
+                })?;
+                let stage = channel_id.map(|id| {
+                    loaded
+                        .channels
+                        .iter()
+                        .find(|channel| channel.id == id)
+                        .is_some_and(|channel| channel.kind == ChannelKind::Stage)
+                });
+                let edited = gateway
+                    .edit_scheduled_event(
+                        pending.guild_id,
+                        event_id,
+                        EditEventRequest {
+                            name: name.clone(),
+                            start_time: start_time.clone(),
+                            end_time: end_time.clone(),
+                            channel_id: *channel_id,
+                            stage,
+                            location: location.clone(),
+                            description: description.clone(),
+                        },
+                        reason,
+                    )
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!(
+                    "Updated event `{}` (`{}`).",
+                    edited.name, edited.id
+                ))
+            }
+            EventKind::Delete => {
+                let event_id = event_id.ok_or_else(|| {
+                    PolicyError::Invalid("event is required to delete an event".into())
+                })?;
+                let label = name.clone().unwrap_or_else(|| "event".into());
+                gateway
+                    .delete_scheduled_event(pending.guild_id, event_id, reason)
+                    .await
+                    .map_err(|e| PolicyError::Denied(e.to_string()))?;
+                Ok(format!("Deleted event `{label}` (`{event_id}`)."))
+            }
+        },
+        AdminAction::CreateThread {
+            channel_id,
+            name,
+            private,
+            auto_archive_minutes,
+            initial_message,
+        } => {
+            let thread = gateway
+                .create_thread(
+                    pending.guild_id,
+                    *channel_id,
+                    CreateThreadRequest {
+                        name: name.clone(),
+                        private: *private,
+                        auto_archive_minutes: *auto_archive_minutes,
+                    },
+                    reason,
+                )
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            if let Some(message) = initial_message {
+                gateway
+                    .send_message(thread.id, Some(message), None, loaded.bot.id)
+                    .await
+                    .map_err(|e| {
+                        PolicyError::Denied(format!(
+                            "created thread `{}` (`{}`) but could not post the initial message: {e}",
+                            thread.name, thread.id
+                        ))
+                    })?;
+            }
+            Ok(format!(
+                "Created thread `{}` (`{}`).",
+                thread.name, thread.id
+            ))
         }
         AdminAction::ManageInvite {
             create,

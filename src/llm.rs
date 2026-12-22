@@ -118,6 +118,38 @@ const UNGROUNDED_APPLIED_FALLBACK: &str = "Nothing was changed. No server tool r
 
 const DEFER_WRITE_FALLBACK: &str = "I still need to call the server tools before anything changes. Name the next stage — roles, categories, text channels, voice channels, or permissions — and I will call those tools.";
 
+fn advertised_tool_name(definition: &serde_json::Value) -> Option<&str> {
+    definition
+        .get("function")
+        .and_then(|function| function.get("name"))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Name assistant Discord tools only when they are actually advertised this turn.
+fn assistant_capability_guidance(advertised: &[serde_json::Value]) -> Option<String> {
+    let names: Vec<&str> = advertised.iter().filter_map(advertised_tool_name).collect();
+    let mut parts = Vec::new();
+    if names.contains(&"discord_send_message") {
+        parts.push("To post an announcement, summary, or native Discord poll in a channel or thread, call discord_send_message.");
+    }
+    if names.contains(&"discord_create_thread") {
+        parts.push("To open a new thread, call discord_create_thread.");
+    }
+    if names.contains(&"discord_manage_event") {
+        parts.push(
+            "To create, edit, or delete a Discord scheduled event, call discord_manage_event.",
+        );
+    }
+    if names.contains(&"discord_list_events") {
+        parts.push("To inspect upcoming or active scheduled events, call discord_list_events.");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 fn build_messages(
     history: &[StoredMessage],
     system_prompt: &str,
@@ -188,6 +220,15 @@ pub async fn run_chat(
     // so a hidden tool is refused by `call` instead of aborting the reply.
     let advertised = tools.definitions(tool_cx);
     let mut messages = build_messages(history, system_prompt, memory_block, !advertised.is_empty());
+    if let Some(extra) = assistant_capability_guidance(&advertised) {
+        if let Some(system) = messages
+            .first_mut()
+            .and_then(|message| message.content.as_mut())
+        {
+            system.push(' ');
+            system.push_str(&extra);
+        }
+    }
     tracing::debug!(
         model,
         base_url,
@@ -587,6 +628,10 @@ fn safe_tool_name(name: &str) -> &'static str {
         "discord_moderate_member" => "discord_moderate_member",
         "discord_manage_messages" => "discord_manage_messages",
         "discord_manage_invite" => "discord_manage_invite",
+        "discord_send_message" => "discord_send_message",
+        "discord_list_events" => "discord_list_events",
+        "discord_manage_event" => "discord_manage_event",
+        "discord_create_thread" => "discord_create_thread",
         _ => "unknown",
     }
 }
@@ -1230,6 +1275,28 @@ mod tests {
             "guidance tells the model to continue remaining writes"
         );
         assert!(with_text.contains(&MAX_ADMIN_BATCH.to_string()));
+    }
+
+    #[test]
+    fn assistant_tool_guidance_names_tools_only_when_advertised() {
+        let none = assistant_capability_guidance(&[]);
+        assert!(none.is_none());
+        let advertised = [serde_json::json!({
+            "type": "function",
+            "function": {"name": "discord_send_message"}
+        })];
+        let text = assistant_capability_guidance(&advertised).expect("send guidance");
+        assert!(text.contains("discord_send_message"), "{text}");
+        assert!(!text.contains("discord_create_thread"), "{text}");
+        assert!(!text.contains("discord_manage_event"), "{text}");
+        let advertised = [
+            serde_json::json!({"type":"function","function":{"name":"discord_create_thread"}}),
+            serde_json::json!({"type":"function","function":{"name":"discord_manage_event"}}),
+        ];
+        let text = assistant_capability_guidance(&advertised).expect("thread and event guidance");
+        assert!(text.contains("discord_create_thread"), "{text}");
+        assert!(text.contains("discord_manage_event"), "{text}");
+        assert!(!text.contains("discord_send_message"), "{text}");
     }
 
     #[tokio::test]

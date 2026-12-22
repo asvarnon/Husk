@@ -4,10 +4,16 @@
 use super::actions::{
     bind_edit_parent, bind_overwrite_target, bind_parent, load_guild, names_to_bits,
     parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, ConversationScope,
-    CreateKind, MessageKind, ModerateKind,
+    CreateKind, EventKind, MessageKind, ModerateKind, StoredPoll,
 };
+use super::gateway::ScheduledEventSnapshot;
 use super::members::{members_intent_error, resolve_member_query};
-use super::policy::{channel_permission_names, permission_names, PolicyError};
+use super::policy::{
+    channel_permission_names, parse_auto_archive_minutes, parse_event_timestamp, permission_names,
+    validate_event_description, validate_event_location, validate_message_content,
+    validate_optional_message_content, validate_poll_answers, validate_poll_duration_hours,
+    validate_poll_question, PolicyError,
+};
 use crate::integrations::label_untrusted;
 use crate::perms::{effective_permissions, satisfies};
 use crate::tools::{Access, Tool, ToolContext, ToolOutcome};
@@ -36,10 +42,14 @@ pub enum AdminToolKind {
     ModerateMember,
     ManageMessages,
     ManageInvite,
+    SendMessage,
+    ListEvents,
+    ManageEvent,
+    CreateThread,
 }
 
 impl AdminToolKind {
-    pub const ALL: [AdminToolKind; 19] = [
+    pub const ALL: [AdminToolKind; 23] = [
         AdminToolKind::ListChannels,
         AdminToolKind::ListRoles,
         AdminToolKind::ListThreads,
@@ -59,6 +69,10 @@ impl AdminToolKind {
         AdminToolKind::ModerateMember,
         AdminToolKind::ManageMessages,
         AdminToolKind::ManageInvite,
+        AdminToolKind::SendMessage,
+        AdminToolKind::ListEvents,
+        AdminToolKind::ManageEvent,
+        AdminToolKind::CreateThread,
     ];
 
     fn name(self) -> &'static str {
@@ -82,6 +96,10 @@ impl AdminToolKind {
             AdminToolKind::ModerateMember => "discord_moderate_member",
             AdminToolKind::ManageMessages => "discord_manage_messages",
             AdminToolKind::ManageInvite => "discord_manage_invite",
+            AdminToolKind::SendMessage => "discord_send_message",
+            AdminToolKind::ListEvents => "discord_list_events",
+            AdminToolKind::ManageEvent => "discord_manage_event",
+            AdminToolKind::CreateThread => "discord_create_thread",
         }
     }
 
@@ -94,6 +112,7 @@ impl AdminToolKind {
                 | AdminToolKind::ListMembers
                 | AdminToolKind::ListMessages
                 | AdminToolKind::ListInvites
+                | AdminToolKind::ListEvents
         )
     }
 
@@ -107,6 +126,10 @@ impl AdminToolKind {
                 Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY
             }
             AdminToolKind::ListInvites => Permissions::MANAGE_GUILD,
+            AdminToolKind::ListEvents => Permissions::VIEW_CHANNEL,
+            AdminToolKind::SendMessage => Permissions::SEND_MESSAGES,
+            AdminToolKind::ManageEvent => Permissions::MANAGE_EVENTS,
+            AdminToolKind::CreateThread => Permissions::CREATE_PUBLIC_THREADS,
             AdminToolKind::CreateCategory
             | AdminToolKind::CreateChannel
             | AdminToolKind::EditChannel
@@ -134,6 +157,16 @@ impl AdminToolKind {
                 Permissions::CREATE_INSTANT_INVITE
                     | Permissions::MANAGE_GUILD
                     | Permissions::MANAGE_CHANNELS,
+            ),
+            AdminToolKind::ManageMessages => effective.intersects(
+                Permissions::MANAGE_MESSAGES
+                    | Permissions::SEND_MESSAGES
+                    | Permissions::SEND_MESSAGES_IN_THREADS,
+            ),
+            AdminToolKind::SendMessage => effective
+                .intersects(Permissions::SEND_MESSAGES | Permissions::SEND_MESSAGES_IN_THREADS),
+            AdminToolKind::CreateThread => effective.intersects(
+                Permissions::CREATE_PUBLIC_THREADS | Permissions::CREATE_PRIVATE_THREADS,
             ),
             _ => satisfies(effective, self.required()),
         }
@@ -231,6 +264,7 @@ impl DiscordAdminTool {
             AdminToolKind::ListMembers => self.list_members(guild_id, args).await,
             AdminToolKind::ListMessages => self.list_messages(cx, guild_id, args).await,
             AdminToolKind::ListInvites => self.list_invites(cx, guild_id).await,
+            AdminToolKind::ListEvents => self.list_events(cx, guild_id).await,
             _ => self.propose_write(cx, guild_id, args).await,
         }
     }
@@ -532,6 +566,56 @@ impl DiscordAdminTool {
         )))
     }
 
+    async fn list_events(
+        &self,
+        cx: &ToolContext,
+        guild_id: u64,
+    ) -> Result<ToolOutcome, PolicyError> {
+        let loaded = load_guild(
+            self.deps.gateway.as_ref(),
+            guild_id,
+            cx.invoker_id.get(),
+            cx.bot_id.get(),
+        )
+        .await?;
+        let invoker = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.invoker,
+        };
+        let bot = super::policy::Actor {
+            guild: &loaded.guild,
+            member: &loaded.bot,
+        };
+        super::policy::authorize_guild_action(&invoker, &bot, Permissions::VIEW_CHANNEL)?;
+        let events = self
+            .deps
+            .gateway
+            .scheduled_events(guild_id)
+            .await
+            .map_err(|e| PolicyError::Denied(e.to_string()))?;
+        let rows: Vec<Value> = events
+            .into_iter()
+            .filter(ScheduledEventSnapshot::is_upcoming_or_active)
+            .map(|event| {
+                let location = event_location_label(&event, &loaded.channels);
+                json!({
+                    "id": event.id.to_string(),
+                    "name": event.name,
+                    "status": event.status,
+                    "scheduled_start_time": event.scheduled_start_time,
+                    "scheduled_end_time": event.scheduled_end_time,
+                    "location": location,
+                    "description": event.description,
+                    "user_count": event.user_count,
+                })
+            })
+            .collect();
+        Ok(ToolOutcome::Result(label_untrusted(
+            self.kind.name(),
+            &json!({ "events": rows }),
+        )))
+    }
+
     async fn propose_write(
         &self,
         cx: &ToolContext,
@@ -733,19 +817,74 @@ async fn bind_action(
                 "pin" => MessageKind::Pin,
                 "unpin" => MessageKind::Unpin,
                 "delete" => MessageKind::Delete,
+                "edit" => MessageKind::Edit,
                 _ => {
                     return Err(PolicyError::Invalid(
-                        "action must be \"pin\", \"unpin\", or \"delete\"".into(),
+                        "action must be \"pin\", \"unpin\", \"delete\", or \"edit\"".into(),
                     ))
                 }
             };
-            let channel =
-                super::policy::resolve_channel(&loaded.channels, required_str(args, "channel")?)?;
+            let (channel_id, _) = resolve_message_destination(
+                gateway,
+                loaded.guild.id,
+                &loaded.channels,
+                required_str(args, "channel")?,
+            )
+            .await?;
+            let content = if action == MessageKind::Edit {
+                Some(validate_message_content(required_str(args, "content")?)?)
+            } else {
+                None
+            };
             Ok(AdminAction::ManageMessages {
                 action,
-                channel_id: channel.id,
+                channel_id,
                 message_id: required_u64(args, "message_id")?,
+                content,
                 reason: optional_reason(args),
+            })
+        }
+        AdminToolKind::SendMessage => {
+            let (channel_id, thread) = resolve_message_destination(
+                gateway,
+                loaded.guild.id,
+                &loaded.channels,
+                required_str(args, "channel")?,
+            )
+            .await?;
+            let content = validate_optional_message_content(optional_str(args, "content"))?;
+            let poll = bind_poll(args)?;
+            if content.is_none() && poll.is_none() {
+                return Err(PolicyError::Invalid("content or a poll is required".into()));
+            }
+            Ok(AdminAction::SendMessage {
+                channel_id,
+                thread,
+                content,
+                poll,
+            })
+        }
+        AdminToolKind::ManageEvent => bind_event(gateway, loaded, args).await,
+        AdminToolKind::CreateThread => {
+            let channel =
+                super::policy::resolve_channel(&loaded.channels, required_str(args, "channel")?)?;
+            if !channel.kind.is_text() {
+                return Err(PolicyError::Invalid(
+                    "threads can only be created in text channels".into(),
+                ));
+            }
+            Ok(AdminAction::CreateThread {
+                channel_id: channel.id,
+                name: required_str(args, "name")?.to_string(),
+                private: optional_bool(args, "private")?.unwrap_or(false),
+                auto_archive_minutes: parse_auto_archive_minutes(optional_u16(
+                    args,
+                    "auto_archive_duration_minutes",
+                )?)?,
+                initial_message: validate_optional_message_content(optional_str(
+                    args,
+                    "initial_message",
+                ))?,
             })
         }
         AdminToolKind::ManageInvite => {
@@ -789,7 +928,8 @@ async fn bind_action(
         | AdminToolKind::ListThreads
         | AdminToolKind::ListMembers
         | AdminToolKind::ListMessages
-        | AdminToolKind::ListInvites => Err(PolicyError::Invalid(
+        | AdminToolKind::ListInvites
+        | AdminToolKind::ListEvents => Err(PolicyError::Invalid(
             "read tools do not propose writes".into(),
         )),
     }
@@ -992,6 +1132,290 @@ fn snippet(content: &str, max_chars: usize) -> String {
     }
 }
 
+async fn resolve_message_destination(
+    gateway: &dyn super::GuildAdmin,
+    guild_id: u64,
+    channels: &[super::policy::ChannelSnapshot],
+    query: &str,
+) -> Result<(u64, bool), PolicyError> {
+    match super::policy::resolve_channel(channels, query) {
+        Ok(channel) => Ok((channel.id, false)),
+        Err(channel_err) => {
+            let threads = gateway
+                .threads(guild_id, false)
+                .await
+                .map_err(|e| PolicyError::Denied(e.to_string()))?;
+            match super::policy::resolve_thread(&threads, query) {
+                Ok(thread) => Ok((thread.id, true)),
+                Err(_) => Err(channel_err),
+            }
+        }
+    }
+}
+
+fn bind_poll(args: &Value) -> Result<Option<StoredPoll>, PolicyError> {
+    let question = optional_str(args, "poll_question")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let answers = poll_answers(args)?;
+    let duration = optional_u16_named(args, "poll_duration_hours")?;
+    let multiselect = optional_bool(args, "poll_allow_multiselect")?;
+    if question.is_none() && answers.is_none() && duration.is_none() && multiselect.is_none() {
+        return Ok(None);
+    }
+    let question = question.ok_or_else(|| {
+        PolicyError::Invalid("poll_question is required when posting a poll".into())
+    })?;
+    let answers = answers.ok_or_else(|| {
+        PolicyError::Invalid("poll_answers is required when posting a poll".into())
+    })?;
+    Ok(Some(StoredPoll {
+        question: validate_poll_question(question)?,
+        answers: validate_poll_answers(&answers)?,
+        duration_hours: validate_poll_duration_hours(duration)?,
+        allow_multiselect: multiselect.unwrap_or(false),
+    }))
+}
+
+fn poll_answers(args: &Value) -> Result<Option<Vec<String>>, PolicyError> {
+    match args.get("poll_answers") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut answers = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(PolicyError::Invalid(
+                        "poll_answers must be a list of strings".into(),
+                    ));
+                };
+                answers.push(text.to_string());
+            }
+            Ok(Some(answers))
+        }
+        Some(_) => Err(PolicyError::Invalid(
+            "poll_answers must be a list of strings".into(),
+        )),
+    }
+}
+
+async fn bind_event(
+    gateway: &dyn super::GuildAdmin,
+    loaded: &super::actions::LoadedGuild,
+    args: &Value,
+) -> Result<AdminAction, PolicyError> {
+    let action = match required_str(args, "action")? {
+        "create" => EventKind::Create,
+        "edit" => EventKind::Edit,
+        "delete" => EventKind::Delete,
+        _ => {
+            return Err(PolicyError::Invalid(
+                "action must be \"create\", \"edit\", or \"delete\"".into(),
+            ))
+        }
+    };
+    match action {
+        EventKind::Create => {
+            let channel_id = match optional_query(args, "channel")? {
+                Some(query) => Some(resolve_event_channel(&loaded.channels, query)?.id),
+                None => None,
+            };
+            let location = match optional_str(args, "location")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(location) => Some(validate_event_location(location)?),
+                None => None,
+            };
+            if channel_id.is_some() && location.is_some() {
+                return Err(PolicyError::Invalid(
+                    "pass channel for a voice or stage event, or location for an external event"
+                        .into(),
+                ));
+            }
+            let start_time =
+                parse_event_timestamp(required_str(args, "start_time")?, "start_time")?;
+            let end_time = match optional_str(args, "end_time")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(end) => Some(parse_event_timestamp(end, "end_time")?),
+                None => None,
+            };
+            Ok(AdminAction::ManageEvent {
+                action,
+                event_id: None,
+                name: Some(required_str(args, "name")?.to_string()),
+                start_time: Some(start_time),
+                end_time,
+                channel_id,
+                location,
+                description: optional_event_description(args)?,
+            })
+        }
+        EventKind::Edit | EventKind::Delete => {
+            let event =
+                resolve_event_query(gateway, loaded.guild.id, required_str(args, "event")?).await?;
+            if action == EventKind::Delete {
+                return Ok(AdminAction::ManageEvent {
+                    action,
+                    event_id: Some(event.id),
+                    name: Some(event.name),
+                    start_time: None,
+                    end_time: None,
+                    channel_id: None,
+                    location: None,
+                    description: None,
+                });
+            }
+            let channel_id = match optional_query(args, "channel")? {
+                Some(query) => Some(resolve_event_channel(&loaded.channels, query)?.id),
+                None => None,
+            };
+            let location = match optional_str(args, "location")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(location) => Some(validate_event_location(location)?),
+                None => None,
+            };
+            let start_time = match optional_str(args, "start_time")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(start) => Some(parse_event_timestamp(start, "start_time")?),
+                None => None,
+            };
+            let end_time = match optional_str(args, "end_time")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(end) => Some(parse_event_timestamp(end, "end_time")?),
+                None => None,
+            };
+            let new_name = optional_str(args, "name")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let description = optional_event_description(args)?;
+            if new_name.is_none()
+                && start_time.is_none()
+                && end_time.is_none()
+                && channel_id.is_none()
+                && location.is_none()
+                && description.is_none()
+            {
+                return Err(PolicyError::Invalid(
+                    "edit needs at least one field to change".into(),
+                ));
+            }
+            Ok(AdminAction::ManageEvent {
+                action,
+                event_id: Some(event.id),
+                name: new_name.or(Some(event.name)),
+                start_time,
+                end_time,
+                channel_id,
+                location,
+                description,
+            })
+        }
+    }
+}
+
+fn optional_event_description(args: &Value) -> Result<Option<String>, PolicyError> {
+    match optional_str(args, "description")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(description) => Ok(Some(validate_event_description(description)?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_event_channel<'a>(
+    channels: &'a [super::policy::ChannelSnapshot],
+    query: &str,
+) -> Result<&'a super::policy::ChannelSnapshot, PolicyError> {
+    let channel = super::policy::resolve_channel(channels, query)?;
+    if !channel.kind.is_voice_or_stage() {
+        return Err(PolicyError::Invalid(
+            "event channel must be a voice or stage channel".into(),
+        ));
+    }
+    Ok(channel)
+}
+
+async fn resolve_event_query(
+    gateway: &dyn super::GuildAdmin,
+    guild_id: u64,
+    query: &str,
+) -> Result<ScheduledEventSnapshot, PolicyError> {
+    let events = gateway
+        .scheduled_events(guild_id)
+        .await
+        .map_err(|e| PolicyError::Denied(e.to_string()))?;
+    resolve_event(&events, query)
+}
+
+fn resolve_event(
+    events: &[ScheduledEventSnapshot],
+    query: &str,
+) -> Result<ScheduledEventSnapshot, PolicyError> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(PolicyError::Invalid("event is required".into()));
+    }
+    if let Ok(id) = trimmed.parse::<u64>() {
+        return events
+            .iter()
+            .find(|event| event.id == id)
+            .cloned()
+            .ok_or_else(|| PolicyError::Invalid(format!("no event with id {id} in this server")));
+    }
+    let matches: Vec<&ScheduledEventSnapshot> = events
+        .iter()
+        .filter(|event| event.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(PolicyError::Invalid(format!(
+            "no event named '{trimmed}' in this server"
+        ))),
+        many => {
+            let ids: Vec<String> = many.iter().map(|event| event.id.to_string()).collect();
+            Err(PolicyError::Invalid(format!(
+                "several events are named '{trimmed}'; pass an id ({})",
+                ids.join(", ")
+            )))
+        }
+    }
+}
+
+fn event_location_label(
+    event: &ScheduledEventSnapshot,
+    channels: &[super::policy::ChannelSnapshot],
+) -> Option<String> {
+    if let Some(channel_id) = event.channel_id {
+        let name = channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .map(|channel| channel.name.clone())
+            .unwrap_or_else(|| channel_id.to_string());
+        Some(format!("{name} ({channel_id})"))
+    } else {
+        event.location.clone()
+    }
+}
+
+fn optional_u16_named(args: &Value, name: &str) -> Result<Option<u16>, PolicyError> {
+    match optional_u64(args, name)? {
+        None => Ok(None),
+        Some(value) => u16::try_from(value)
+            .map(Some)
+            .map_err(|_| PolicyError::Invalid(format!("{name} is too large"))),
+    }
+}
+
 fn optional_u16(args: &Value, name: &str) -> Result<Option<u16>, PolicyError> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -1180,11 +1604,14 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["action", "member"]),
         ),
         AdminToolKind::ManageMessages => (
-            write_description("Pin, unpin, or delete one message in a channel."),
+            write_description(
+                "Pin, unpin, delete, or edit one message. edit rewrites a message the bot authored and needs content. pin, unpin, and delete need Manage Messages.",
+            ),
             json!({
-                "action": {"type": "string", "enum": ["pin", "unpin", "delete"]},
-                "channel": {"type": "string", "description": "Channel id or unique name"},
+                "action": {"type": "string", "enum": ["pin", "unpin", "delete", "edit"]},
+                "channel": {"type": "string", "description": "Channel or thread id, #mention, or unique name"},
                 "message_id": {"type": "string", "description": "Message id"},
+                "content": {"type": "string", "description": "Required for edit. New message text, max 2000 characters."},
                 "reason": {"type": "string"}
             }),
             json!(["action", "channel", "message_id"]),
@@ -1203,6 +1630,54 @@ fn definition(kind: AdminToolKind) -> Value {
                 "reason": {"type": "string"}
             }),
             json!(["action"]),
+        ),
+        AdminToolKind::SendMessage => (
+            write_description(
+                "Post a message, a native Discord poll, or both in a text channel or active thread. Pass content, poll_question plus poll_answers, or both.",
+            ),
+            json!({
+                "channel": {"type": "string", "description": "Channel or thread id, #mention, or unique name"},
+                "content": {"type": "string", "description": "Message text, max 2000 characters"},
+                "poll_question": {"type": "string", "description": "Native poll question"},
+                "poll_answers": {"type": "array", "items": {"type": "string"}, "description": "2 to 10 poll options"},
+                "poll_duration_hours": {"type": "integer", "description": "1 to 768, default 24"},
+                "poll_allow_multiselect": {"type": "boolean"}
+            }),
+            json!(["channel"]),
+        ),
+        AdminToolKind::ListEvents => (
+            "List upcoming and active scheduled events in this server. Read-only.".into(),
+            json!({}),
+            json!([]),
+        ),
+        AdminToolKind::ManageEvent => (
+            write_description(
+                "Create, edit, or delete a scheduled event. create needs name and start_time. Pass channel for a voice or stage event, or location and end_time for an external event. event accepts an id or unique name.",
+            ),
+            json!({
+                "action": {"type": "string", "enum": ["create", "edit", "delete"]},
+                "event": {"type": "string", "description": "Required for edit and delete: event id or unique name"},
+                "name": {"type": "string"},
+                "start_time": {"type": "string", "description": "ISO-8601 / RFC3339 timestamp"},
+                "end_time": {"type": "string", "description": "ISO-8601 / RFC3339 timestamp. Required for external events."},
+                "channel": {"type": "string", "description": "Voice or stage channel id, #mention, or unique name"},
+                "location": {"type": "string", "description": "External event location"},
+                "description": {"type": "string"}
+            }),
+            json!(["action"]),
+        ),
+        AdminToolKind::CreateThread => (
+            write_description(
+                "Create a thread in a text channel. private defaults to false. auto_archive_duration_minutes may be 60, 1440, 4320, or 10080. Optional initial_message is posted in the new thread.",
+            ),
+            json!({
+                "channel": {"type": "string", "description": "Text channel id, #mention, or unique name"},
+                "name": {"type": "string", "description": "Thread name, 1 to 100 characters"},
+                "private": {"type": "boolean"},
+                "auto_archive_duration_minutes": {"type": "integer", "enum": [60, 1440, 4320, 10080]},
+                "initial_message": {"type": "string"}
+            }),
+            json!(["channel", "name"]),
         ),
     };
     json!({
@@ -1297,7 +1772,13 @@ mod tests {
                         | Permissions::BAN_MEMBERS
                         | Permissions::MODERATE_MEMBERS
                         | Permissions::READ_MESSAGE_HISTORY
-                        | Permissions::VIEW_CHANNEL,
+                        | Permissions::VIEW_CHANNEL
+                        | Permissions::SEND_MESSAGES
+                        | Permissions::SEND_POLLS
+                        | Permissions::SEND_MESSAGES_IN_THREADS
+                        | Permissions::CREATE_PUBLIC_THREADS
+                        | Permissions::CREATE_PRIVATE_THREADS
+                        | Permissions::MANAGE_EVENTS,
                 ),
                 role(
                     12,
@@ -1313,7 +1794,13 @@ mod tests {
                         | Permissions::BAN_MEMBERS
                         | Permissions::MODERATE_MEMBERS
                         | Permissions::READ_MESSAGE_HISTORY
-                        | Permissions::VIEW_CHANNEL,
+                        | Permissions::VIEW_CHANNEL
+                        | Permissions::SEND_MESSAGES
+                        | Permissions::SEND_POLLS
+                        | Permissions::SEND_MESSAGES_IN_THREADS
+                        | Permissions::CREATE_PUBLIC_THREADS
+                        | Permissions::CREATE_PRIVATE_THREADS
+                        | Permissions::MANAGE_EVENTS,
                 ),
                 role(13, "Admin", 8, Permissions::ADMINISTRATOR),
                 {
@@ -1411,6 +1898,16 @@ mod tests {
                 topic: None,
                 overwrites: vec![],
             },
+            ChannelSnapshot {
+                id: 53,
+                guild_id: 1,
+                name: "Lounge".into(),
+                kind: ChannelKind::Voice,
+                parent_id: None,
+                position: 4,
+                topic: None,
+                overwrites: vec![],
+            },
         ];
         let threads = vec![
             ThreadSnapshot {
@@ -1480,7 +1977,30 @@ mod tests {
                 pinned: true,
                 content: "pinned note".into(),
             },
+            crate::discord_admin::gateway::MessageSnapshot {
+                id: 902,
+                channel_id: 50,
+                author_id: 2,
+                author_username: "husk".into(),
+                author_display_name: "husk".into(),
+                timestamp: "2026-12-21T00:02:00Z".into(),
+                pinned: false,
+                content: "bot announcement".into(),
+            },
         ];
+        let events = vec![crate::discord_admin::gateway::ScheduledEventSnapshot {
+            id: 700,
+            guild_id: 1,
+            name: "Raid Night".into(),
+            description: Some("Weekly raid".into()),
+            status: "scheduled".into(),
+            kind: "voice".into(),
+            scheduled_start_time: "2026-12-25T18:00:00Z".into(),
+            scheduled_end_time: Some("2026-12-25T21:00:00Z".into()),
+            channel_id: Some(53),
+            location: None,
+            user_count: Some(4),
+        }];
         let invites = vec![crate::discord_admin::gateway::InviteSnapshot {
             code: "abc123".into(),
             channel_id: 50,
@@ -1497,7 +2017,8 @@ mod tests {
                 MemoryGuildAdmin::new(guild, members, channels)
                     .with_threads(threads)
                     .with_messages(messages)
-                    .with_invites(invites),
+                    .with_invites(invites)
+                    .with_events(events),
             ),
             IntegrationStore::memory(),
         )
@@ -2576,7 +3097,19 @@ mod tests {
         let messages = definition(AdminToolKind::ManageMessages);
         assert_eq!(
             messages["function"]["parameters"]["properties"]["action"]["enum"],
-            json!(["pin", "unpin", "delete"])
+            json!(["pin", "unpin", "delete", "edit"])
+        );
+        let send = definition(AdminToolKind::SendMessage);
+        assert_eq!(send["function"]["name"], "discord_send_message");
+        let events = definition(AdminToolKind::ManageEvent);
+        assert_eq!(
+            events["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["create", "edit", "delete"])
+        );
+        let thread = definition(AdminToolKind::CreateThread);
+        assert_eq!(
+            thread["function"]["parameters"]["properties"]["auto_archive_duration_minutes"]["enum"],
+            json!([60, 1440, 4320, 10080])
         );
         let invite = definition(AdminToolKind::ManageInvite);
         assert_eq!(
@@ -3043,5 +3576,335 @@ mod tests {
             row.target == OverwriteTarget::Member(7)
                 && row.allow.contains(Permissions::MANAGE_MESSAGES)
         }));
+    }
+
+    #[tokio::test]
+    async fn send_message_and_poll_confirm_then_post() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let send = tool(AdminToolKind::SendMessage, gateway.clone(), store.clone());
+        let long = "announce ".to_string() + &"x".repeat(180);
+        let pending = pending_of(
+            send.call(&cx(), json!({"channel": "<#50>", "content": long}))
+                .await,
+        );
+        assert!(pending.summary.contains("general"), "{}", pending.summary);
+        assert!(pending.summary.contains('…'), "{}", pending.summary);
+        assert!(
+            matches!(&pending.action, AdminAction::SendMessage { content: Some(body), .. } if body.len() > 120),
+            "posted content must stay untruncated"
+        );
+        let posted = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(posted.contains("general"), "{posted}");
+        assert!(gateway
+            .snapshot_messages()
+            .iter()
+            .any(|message| message.content.starts_with("announce") && message.author_id == 2));
+
+        let pending = pending_of(
+            send.call(
+                &cx(),
+                json!({
+                    "channel": "chat",
+                    "poll_question": "Ready?",
+                    "poll_answers": ["Yes", "No"],
+                    "poll_duration_hours": 12
+                }),
+            )
+            .await,
+        );
+        assert!(pending.summary.contains("Ready?"), "{}", pending.summary);
+        assert!(pending.summary.contains("Yes"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+    }
+
+    #[tokio::test]
+    async fn send_message_rejects_bad_polls_and_missing_send_bits() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let send = tool(AdminToolKind::SendMessage, gateway.clone(), store.clone());
+        let text = result_text(
+            send.call(
+                &cx(),
+                json!({"channel": "general", "poll_question": "Only one?", "poll_answers": ["Yes"]}),
+            )
+            .await,
+        );
+        assert!(text.contains("2 to 10"), "{text}");
+        let text = result_text(send.call(&cx(), json!({"channel": "general"})).await);
+        assert!(text.contains("content or a poll"), "{text}");
+        let text = result_text(
+            send.call(
+                &cx(),
+                json!({"channel": "general", "content": "x".repeat(2001)}),
+            )
+            .await,
+        );
+        assert!(text.contains("2000"), "{text}");
+
+        let (gateway, store) = weak_fixture(Permissions::VIEW_CHANNEL, Permissions::VIEW_CHANNEL);
+        store.set_discord_admin(1, true).await.unwrap();
+        gateway
+            .put_overwrite(
+                50,
+                OverwriteTarget::Role(1),
+                Permissions::empty(),
+                Permissions::SEND_MESSAGES,
+                "setup",
+            )
+            .await
+            .unwrap();
+        let send = tool(AdminToolKind::SendMessage, gateway, store);
+        let mut cx = cx();
+        cx.invoker_perms = Permissions::all();
+        cx.bot_perms = Permissions::all();
+        let text = result_text(
+            send.call(&cx, json!({"channel": "general", "content": "hello"}))
+                .await,
+        );
+        assert!(text.contains("Send Messages"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn edit_bot_message_confirms_and_refuses_other_authors() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let messages = tool(
+            AdminToolKind::ManageMessages,
+            gateway.clone(),
+            store.clone(),
+        );
+        let pending = pending_of(
+            messages
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "edit",
+                        "channel": "#general",
+                        "message_id": "902",
+                        "content": "updated announcement"
+                    }),
+                )
+                .await,
+        );
+        assert!(
+            pending.summary.contains("Edit message 902"),
+            "{}",
+            pending.summary
+        );
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(gateway
+            .snapshot_messages()
+            .iter()
+            .any(|message| { message.id == 902 && message.content == "updated announcement" }));
+
+        let text = result_text(
+            messages
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "edit",
+                        "channel": "general",
+                        "message_id": "900",
+                        "content": "nope"
+                    }),
+                )
+                .await,
+        );
+        assert!(text.contains("authored"), "{text}");
+        let text = result_text(
+            messages
+                .call(
+                    &cx(),
+                    json!({"action": "edit", "channel": "general", "message_id": "902"}),
+                )
+                .await,
+        );
+        assert!(text.contains("content is required"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn list_and_manage_events_confirm_then_apply() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let list = tool(AdminToolKind::ListEvents, gateway.clone(), store.clone());
+        let text = result_text(list.call(&cx(), json!({})).await);
+        assert!(text.contains("Raid Night"), "{text}");
+        assert!(text.contains("Lounge"), "{text}");
+        assert!(text.contains("untrusted"), "{text}");
+
+        let manage = tool(AdminToolKind::ManageEvent, gateway.clone(), store.clone());
+        let pending = pending_of(
+            manage
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "create",
+                        "name": "Movie Night",
+                        "start_time": "2026-12-26T19:00:00Z",
+                        "end_time": "2026-12-26T21:00:00Z",
+                        "location": "Clubhouse",
+                        "description": "Bring snacks"
+                    }),
+                )
+                .await,
+        );
+        assert!(
+            pending.summary.contains("Movie Night"),
+            "{}",
+            pending.summary
+        );
+        assert!(pending.summary.contains("Clubhouse"), "{}", pending.summary);
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(gateway
+            .snapshot_events()
+            .iter()
+            .any(|event| event.name == "Movie Night"
+                && event.location.as_deref() == Some("Clubhouse")));
+
+        let pending = pending_of(
+            manage
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "edit",
+                        "event": "raid night",
+                        "channel": "Lounge",
+                        "start_time": "2026-12-25T19:00:00Z"
+                    }),
+                )
+                .await,
+        );
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        let raid = gateway
+            .snapshot_events()
+            .into_iter()
+            .find(|event| event.id == 700)
+            .unwrap();
+        assert!(
+            raid.scheduled_start_time.starts_with("2026-12-25T19:00:00"),
+            "{}",
+            raid.scheduled_start_time
+        );
+
+        let pending = pending_of(
+            manage
+                .call(&cx(), json!({"action": "delete", "event": "Movie Night"}))
+                .await,
+        );
+        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(gateway
+            .snapshot_events()
+            .iter()
+            .all(|event| event.name != "Movie Night"));
+
+        let text = result_text(
+            manage
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "create",
+                        "name": "Bad",
+                        "start_time": "tomorrow",
+                        "location": "Hall",
+                        "end_time": "2026-12-26T21:00:00Z"
+                    }),
+                )
+                .await,
+        );
+        assert!(text.contains("RFC3339"), "{text}");
+        let text = result_text(
+            manage
+                .call(
+                    &cx(),
+                    json!({
+                        "action": "create",
+                        "name": "Missing end",
+                        "start_time": "2026-12-26T19:00:00Z",
+                        "location": "Hall"
+                    }),
+                )
+                .await,
+        );
+        assert!(text.contains("end_time"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn create_thread_confirms_and_posts_initial_message() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let create = tool(AdminToolKind::CreateThread, gateway.clone(), store.clone());
+        let pending = pending_of(
+            create
+                .call(
+                    &cx(),
+                    json!({
+                        "channel": "general",
+                        "name": "loot-split",
+                        "initial_message": "Post drops here"
+                    }),
+                )
+                .await,
+        );
+        assert!(
+            pending.summary.contains("loot-split"),
+            "{}",
+            pending.summary
+        );
+        assert!(pending.summary.contains("general"), "{}", pending.summary);
+        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains("loot-split"), "{applied}");
+        let thread = gateway
+            .snapshot_threads()
+            .into_iter()
+            .find(|thread| thread.name == "loot-split")
+            .expect("thread created");
+        assert!(!thread.private);
+        assert!(gateway.snapshot_messages().iter().any(|message| {
+            message.channel_id == thread.id && message.content == "Post drops here"
+        }));
+
+        let text = result_text(
+            create
+                .call(
+                    &cx(),
+                    json!({
+                        "channel": "general",
+                        "name": "bad-archive",
+                        "auto_archive_duration_minutes": 30
+                    }),
+                )
+                .await,
+        );
+        assert!(text.contains("60, 1440, 4320, or 10080"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn assistant_write_tools_hide_without_matching_permissions() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let mut cx = cx();
+        cx.invoker_perms = Permissions::VIEW_CHANNEL;
+        cx.bot_perms = Permissions::all();
+        assert!(
+            tool(AdminToolKind::ListEvents, gateway.clone(), store.clone())
+                .visible(&cx)
+                .await
+        );
+        assert!(
+            !tool(AdminToolKind::SendMessage, gateway.clone(), store.clone())
+                .visible(&cx)
+                .await
+        );
+        assert!(
+            !tool(AdminToolKind::ManageEvent, gateway.clone(), store.clone())
+                .visible(&cx)
+                .await
+        );
+        assert!(
+            !tool(AdminToolKind::CreateThread, gateway, store)
+                .visible(&cx)
+                .await
+        );
     }
 }
