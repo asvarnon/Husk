@@ -865,9 +865,16 @@ fn render_memory_block(hits: &[ContextEntry]) -> String {
 }
 
 /// Flatten a thread's history into a plain transcript for distillation.
+/// Confirmation outcomes are labeled `event:` so long-term memory does not
+/// store `"Applied N server changes:"` as an assistant reply.
 fn format_transcript(history: &[StoredMessage]) -> String {
     let mut out = String::new();
     for m in history {
+        if let Some(event) = crate::redis::transcript_event_line(m) {
+            out.push_str(&event);
+            out.push('\n');
+            continue;
+        }
         let who = m.name.as_deref().unwrap_or(m.role.as_str());
         out.push_str(who);
         out.push_str(": ");
@@ -1077,6 +1084,61 @@ mod tests {
     #[test]
     fn truncate_empty_string() {
         assert_eq!(truncate("", 5), "");
+    }
+
+    #[test]
+    fn transcript_labels_applied_batches_as_events() {
+        let mut history = vec![
+            StoredMessage {
+                role: "user".into(),
+                content: "create the officer roles".into(),
+                name: Some("Austin".into()),
+            },
+            StoredMessage {
+                role: "assistant".into(),
+                content: "Applied 4 server changes:\n1. Created role Guild Leader (1584681238260883466)."
+                    .into(),
+                name: None,
+            },
+            StoredMessage {
+                role: "user".into(),
+                content: "alright, next steps".into(),
+                name: Some("Austin".into()),
+            },
+            StoredMessage {
+                role: "assistant".into(),
+                content: "Applied 3 server changes:\n1. Created category Warcraft General (1584681546244169829)."
+                    .into(),
+                name: None,
+            },
+        ];
+        crate::redis::sanitize_confirm_history(&mut history);
+        let transcript = format_transcript(&history);
+        assert!(
+            transcript.contains("Austin: create the officer roles"),
+            "{transcript}"
+        );
+        assert!(transcript.contains("event: "), "{transcript}");
+        assert!(
+            transcript.contains("Button confirmed 4 changes."),
+            "{transcript}"
+        );
+        assert!(transcript.contains("Guild Leader"), "{transcript}");
+        assert!(transcript.contains("Warcraft General"), "{transcript}");
+        assert!(
+            !transcript
+                .lines()
+                .any(|line| line.starts_with("assistant: Applied")),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains("Applied 4 server changes"),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains("Applied 3 server changes"),
+            "{transcript}"
+        );
     }
 
     // --- bind_conversation_thread ---

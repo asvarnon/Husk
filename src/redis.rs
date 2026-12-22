@@ -39,13 +39,85 @@ pub const PENDING_CONFIRM_HISTORY_PREFIX: &str =
 
 const LEGACY_WAITING_CONFIRM_PREFIX: &str = "Waiting for confirmation:";
 
+/// Partial-batch report stored by older builds as an assistant reply.
+const PARTIAL_BATCH_PREFIX: &str = "Stopped after a failure. Some changes were already applied.";
+
+/// Role for Confirm, Cancel, and expiry outcomes.
+///
+/// Thread history only stores text turns. Writing `"Applied N server changes:"`
+/// as `assistant` put that template in context with no tool call beside it, and
+/// small models copied it on the next turn instead of calling the write tools.
+/// A system event is a log of the button, not a reply to imitate.
+pub const CONFIRM_EVENT_ROLE: &str = "system";
+
+/// First line of a stored confirmation outcome. Chat rendering and distillation
+/// both key off this marker.
+pub const CONFIRM_EVENT_MARKER: &str = "[discord-confirm-event]";
+
 /// History text recorded when Husk presents Confirm / Cancel buttons.
 pub fn pending_confirm_history(summary: &str) -> String {
     format!("{PENDING_CONFIRM_HISTORY_PREFIX}{summary}")
 }
 
-/// Rewrite legacy pending-confirm assistant turns so later model calls do not
-/// see a copyable `"Waiting for confirmation:"` script.
+/// Wrap a Discord button outcome so it is not stored as an assistant reply.
+pub fn confirm_event_note(outcome: &str) -> String {
+    let outcome = outcome.trim();
+    if let Some(rest) = outcome.strip_prefix(CONFIRM_EVENT_MARKER) {
+        return format!("{CONFIRM_EVENT_MARKER}\n{}", rest.trim_start());
+    }
+    format!("{CONFIRM_EVENT_MARKER}\n{outcome}")
+}
+
+pub fn is_confirm_event(message: &StoredMessage) -> bool {
+    message.role == CONFIRM_EVENT_ROLE
+        && message
+            .content
+            .trim_start()
+            .starts_with(CONFIRM_EVENT_MARKER)
+}
+
+/// Assistant text from older threads that is a button outcome, not a reply.
+/// `"Applied N server changes:"` is the template small models copied.
+pub fn is_legacy_confirmation_outcome(message: &StoredMessage) -> bool {
+    message.role == "assistant" && is_legacy_outcome_text(&message.content)
+}
+
+/// Outcome text with the event marker removed.
+pub fn confirm_event_body(content: &str) -> &str {
+    let trimmed = content.trim();
+    trimmed
+        .strip_prefix(CONFIRM_EVENT_MARKER)
+        .map(str::trim_start)
+        .unwrap_or(trimmed)
+}
+
+/// Model-facing form of a confirmation event. Drops the imitable batch header
+/// while keeping the names and ids the next stage needs.
+pub fn render_confirm_event(content: &str) -> String {
+    let body = soften_confirmation_outcome(confirm_event_body(content));
+    format!(
+        "Discord confirmation event. This is a log of a button outcome, not an assistant reply and not a template. \
+Do not copy it into your own reply. Do not write an Applied-N-server-changes list unless a tool result in this turn reported it. \
+Logged outcome:\n{body}"
+    )
+}
+
+/// One distillation line for a confirmation event, or `None` for a normal turn.
+/// Legacy assistant `"Applied N server changes:"` rows are included so a
+/// transcript never presents that template as something the assistant said.
+pub fn transcript_event_line(message: &StoredMessage) -> Option<String> {
+    let body = if is_confirm_event(message) {
+        soften_confirmation_outcome(confirm_event_body(&message.content))
+    } else if is_legacy_confirmation_outcome(message) {
+        soften_confirmation_outcome(message.content.trim())
+    } else {
+        return None;
+    };
+    Some(format!("event: {body}"))
+}
+
+/// Rewrite legacy pending-confirm and applied-batch assistant turns so later
+/// model calls do not see a copyable script.
 pub fn sanitize_confirm_history(history: &mut [StoredMessage]) {
     for message in history.iter_mut() {
         if message.role != "assistant" {
@@ -54,28 +126,111 @@ pub fn sanitize_confirm_history(history: &mut [StoredMessage]) {
         if message.content.contains(LEGACY_WAITING_CONFIRM_PREFIX) {
             message.content = rewrite_legacy_waiting(&message.content);
         }
+        if is_legacy_outcome_text(&message.content) {
+            let note = confirm_event_note(message.content.trim());
+            message.role = CONFIRM_EVENT_ROLE.to_string();
+            message.name = None;
+            message.content = note;
+        }
     }
 }
 
-/// Replace the matching pending Confirm turn with the Discord outcome, or
-/// append the outcome when that turn is missing.
+/// Replace the matching pending Confirm turn with a system event for the
+/// Discord outcome, or append that event when the pending turn is missing.
 pub fn record_confirm_outcome(
     history: &mut Vec<StoredMessage>,
     summary: Option<&str>,
     outcome: &str,
 ) {
     sanitize_confirm_history(history);
+    let note = confirm_event_note(outcome);
     if let Some(message) = history.iter_mut().rev().find(|message| {
         message.role == "assistant" && pending_history_matches(&message.content, summary)
     }) {
-        message.content = outcome.to_string();
+        message.role = CONFIRM_EVENT_ROLE.to_string();
+        message.name = None;
+        message.content = note;
         return;
     }
     history.push(StoredMessage {
-        role: "assistant".to_string(),
-        content: outcome.to_string(),
+        role: CONFIRM_EVENT_ROLE.to_string(),
+        content: note,
         name: None,
     });
+}
+
+fn is_legacy_outcome_text(content: &str) -> bool {
+    contains_applied_batch_claim(content) || content.trim().starts_with(PARTIAL_BATCH_PREFIX)
+}
+
+/// True when `content` is, or contains a line that is, `Applied N server changes:`.
+pub fn contains_applied_batch_claim(content: &str) -> bool {
+    let trimmed = content.trim();
+    if split_applied_batch(trimmed).is_some() {
+        return true;
+    }
+    trimmed
+        .lines()
+        .any(|line| split_applied_batch(line).is_some())
+}
+
+/// `(count, text starting at the colon)` for an applied-batch header.
+fn split_applied_batch(content: &str) -> Option<(&str, &str)> {
+    let content = content.trim();
+    let rest = strip_prefix_ignore_ascii_case(content, "applied ")?;
+    let (count, after_count) = rest.split_once(' ')?;
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after_phrase = strip_prefix_ignore_ascii_case(after_count, "server changes")?;
+    let after_phrase = after_phrase.trim_start();
+    if !after_phrase.starts_with(':') {
+        return None;
+    }
+    Some((count, after_phrase))
+}
+
+fn soften_confirmation_outcome(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Some((count, after)) = split_applied_batch(trimmed) {
+        return format_button_confirmed(count, after);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, PARTIAL_BATCH_PREFIX) {
+        let rest = rest.replacen("\nApplied:\n", "\nAlready done:\n", 1);
+        return format!(
+            "Button confirmation stopped after a failure. Some changes were already done.{rest}"
+        );
+    }
+    let mut out = String::new();
+    for line in trimmed.lines() {
+        if let Some((count, after)) = split_applied_batch(line) {
+            out.push_str(&format_button_confirmed(count, after));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+fn format_button_confirmed(count: &str, after: &str) -> String {
+    let details = after.trim_start_matches(':').trim_start();
+    if details.is_empty() {
+        format!("Button confirmed {count} changes.")
+    } else {
+        format!("Button confirmed {count} changes.\n{details}")
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut chars = text.chars();
+    for expected in prefix.chars() {
+        let found = chars.next()?;
+        if !found.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+    }
+    Some(chars.as_str())
 }
 
 fn pending_history_matches(content: &str, summary: Option<&str>) -> bool {
@@ -319,10 +474,12 @@ mod tests {
             "Updated the overwrite on `bot-experiments`.",
         );
         assert_eq!(history.len(), 2);
+        assert!(is_confirm_event(&history[1]));
         assert_eq!(
-            history[1].content,
+            confirm_event_body(&history[1].content),
             "Updated the overwrite on `bot-experiments`."
         );
+        assert_ne!(history[1].role, "assistant");
         assert!(!history
             .iter()
             .any(|m| m.content.contains("Waiting for confirmation")));
@@ -336,7 +493,8 @@ mod tests {
             msg("assistant", &format!("Waiting for confirmation: {summary}")),
         ];
         record_confirm_outcome(&mut history, Some(summary), "Cancelled.");
-        assert_eq!(history[1].content, "Cancelled.");
+        assert!(is_confirm_event(&history[1]));
+        assert_eq!(confirm_event_body(&history[1].content), "Cancelled.");
         assert!(!history[1].content.contains("Waiting for confirmation"));
     }
 
@@ -375,15 +533,20 @@ mod tests {
                 .any(|m| m.content.contains("Waiting for confirmation")),
             "{history:?}"
         );
+        assert!(is_confirm_event(&history[1]));
         assert_eq!(
-            history[1].content,
+            confirm_event_body(&history[1].content),
             "Updated the overwrite on `bot-experiments`."
         );
+        assert!(is_confirm_event(&history[3]));
         assert_eq!(
-            history[3].content,
+            confirm_event_body(&history[3].content),
             "Added role `Lab Tester` to that member."
         );
         assert_eq!(history[4].role, "user");
+        assert!(history
+            .iter()
+            .all(|m| m.role != "assistant" || !contains_applied_batch_claim(&m.content)));
     }
 
     #[test]
@@ -395,8 +558,11 @@ mod tests {
             "Created category `Raids`.",
         );
         assert_eq!(history.len(), 2);
-        assert_eq!(history[1].role, "assistant");
-        assert_eq!(history[1].content, "Created category `Raids`.");
+        assert!(is_confirm_event(&history[1]));
+        assert_eq!(
+            confirm_event_body(&history[1].content),
+            "Created category `Raids`."
+        );
     }
 
     #[test]
@@ -422,9 +588,105 @@ mod tests {
             history[1].content,
             pending_confirm_history("Create category `Raids`.")
         );
+        assert_eq!(history[1].role, "assistant");
+        assert!(is_confirm_event(&history[3]));
         assert_eq!(
-            history[3].content,
+            confirm_event_body(&history[3].content),
             "That confirmation expired or was already used."
         );
+    }
+
+    #[test]
+    fn confirmed_batch_is_a_system_event_not_an_assistant_reply() {
+        let summary = "Confirm these server changes:\n1. Create role `Guild Leader`.";
+        let outcome =
+            "Applied 4 server changes:\n1. Created role Guild Leader (1584681238260883466).";
+        let mut history = vec![
+            msg("user", "create the officer roles"),
+            msg("assistant", &pending_confirm_history(summary)),
+        ];
+        record_confirm_outcome(&mut history, Some(summary), outcome);
+        assert_eq!(history.len(), 2);
+        assert!(is_confirm_event(&history[1]));
+        assert_eq!(confirm_event_body(&history[1].content), outcome);
+        let rendered = render_confirm_event(&history[1].content);
+        assert!(rendered.contains("not an assistant reply"), "{rendered}");
+        assert!(
+            rendered.contains("Button confirmed 4 changes."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("1584681238260883466"), "{rendered}");
+        assert!(!rendered.contains("Applied 4 server changes"), "{rendered}");
+        assert_ne!(history[1].role, "assistant");
+    }
+
+    #[test]
+    fn sanitize_rewrites_legacy_applied_batch_assistant_turns() {
+        let mut history = vec![
+            msg("user", "create the officer roles"),
+            msg(
+                "assistant",
+                "Applied 4 server changes:\n1. Created role Guild Leader (1584681238260883466).",
+            ),
+            msg("user", "alright, next steps"),
+            msg(
+                "assistant",
+                "Applied 6 server changes:\n1. Created text channel general-chat in category Warcraft General",
+            ),
+            msg(
+                "user",
+                "Applied 2 server changes:\n1. this is the user quoting a reply",
+            ),
+            msg(
+                "assistant",
+                "The next stage is voice channels. Tell me which category to use.",
+            ),
+        ];
+        sanitize_confirm_history(&mut history);
+        assert!(is_confirm_event(&history[1]));
+        assert!(is_confirm_event(&history[3]));
+        assert_eq!(history[4].role, "user");
+        assert!(history[4].content.starts_with("Applied 2 server changes:"));
+        assert_eq!(history[5].role, "assistant");
+        assert!(history[5].content.contains("voice channels"));
+        assert!(history
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .all(|m| !contains_applied_batch_claim(&m.content)));
+        let rendered = render_confirm_event(&history[1].content);
+        assert!(rendered.contains("Button confirmed 4 changes."));
+        assert!(rendered.contains("Guild Leader"));
+        assert!(!rendered.contains("Applied 4 server changes"));
+        let transcript = transcript_event_line(&history[3]).expect("event line");
+        assert!(transcript.starts_with("event: "));
+        assert!(transcript.contains("Button confirmed 6 changes."));
+        assert!(!transcript.contains("Applied 6 server changes"));
+    }
+
+    #[test]
+    fn sanitize_rewrites_lowercase_applied_claim_and_partial_batch() {
+        let mut history = vec![
+            msg(
+                "assistant",
+                "applied 2 server changes:\n1. Created category Ops (9).",
+            ),
+            msg(
+                "assistant",
+                "Stopped after a failure. Some changes were already applied.\nApplied:\n1. Created category `Raids`.\nFailed step 2 (Create category `Ops`.): denied: nope",
+            ),
+        ];
+        sanitize_confirm_history(&mut history);
+        assert!(is_confirm_event(&history[0]));
+        assert!(is_confirm_event(&history[1]));
+        let applied = render_confirm_event(&history[0].content);
+        assert!(applied.contains("Button confirmed 2 changes."));
+        assert!(applied.contains("Ops"));
+        assert!(!applied
+            .to_ascii_lowercase()
+            .contains("applied 2 server changes"));
+        let partial = transcript_event_line(&history[1]).expect("partial event");
+        assert!(partial.contains("stopped after a failure"));
+        assert!(partial.contains("Already done:"));
+        assert!(!partial.contains("\nApplied:\n"));
     }
 }

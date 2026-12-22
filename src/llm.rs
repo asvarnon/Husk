@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-use crate::redis::StoredMessage;
+use crate::redis::{self, StoredMessage};
 use crate::tools::{PendingAction, ToolContext, ToolOutcome, ToolSet};
 
 /// A finished turn. A write stops here and is not sent back into the model.
@@ -36,10 +36,11 @@ pub struct ChatMessage {
     // Links a tool-result message back to the assistant tool_call it answers — OpenAI requires it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    // Reasoning models (deepseek reasoning format) split their thinking trace into this field,
-    // separate from `content`. Response-only: captured for diagnostics, never echoed back into a
-    // request (`skip_serializing`), so a prior turn's reasoning never re-enters the context.
-    #[serde(default, skip_serializing)]
+    // Reasoning models (deepseek / Qwen thinking format) split their thinking trace into this
+    // field, separate from `content`. llama-server also sends it as `reasoning`. Response-only:
+    // captured so an empty `content` can be retried, never echoed back into a request
+    // (`skip_serializing`) and never sent to Discord.
+    #[serde(default, skip_serializing, alias = "reasoning")]
     pub reasoning_content: Option<String>,
 }
 
@@ -93,7 +94,7 @@ struct Choice {
 
 /// Appended after PERSONA and runtime context when any tools are advertised.
 /// Kept out of PERSONA so the configured voice stays intact.
-const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, thread archives, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Those buttons ARE the confirmation. Never ask for confirmation in plain text instead of calling the tool. Never reply \"I'll do that\", \"Let me proceed with these changes\", or similar without calling the tools. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Never claim a server change succeeded unless a tool call actually ran and reported it. When a request has dependent stages (for example create roles and channels first, then set channel overwrites on them once they exist), immediately call the write tools for the first ready stage, up to 10 changes, instead of narrating a plan in text. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. At most 10 Discord server changes can share one Confirm button. If a request needs more writes than that, emit 10 write tool calls in this turn and offer to continue with the rest after the user confirms. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
+const TOOL_USE_GUIDANCE: &str = "Tool use: To perform an action (create or edit channels, categories, roles, overwrites, members, messages, invites, moderation, thread archives, or signups), call the matching tool directly. Husk automatically handles user confirmation with Discord Confirm and Cancel buttons. Those buttons ARE the confirmation. Never ask for confirmation in plain text instead of calling the tool. Never reply \"I'll do that\", \"Let me proceed with these changes\", or similar without calling the tools. Never write \"Waiting for confirmation:\" or any other confirmation prompt in a reply; always invoke the tool so Husk can present the buttons. Earlier assistant messages in this thread are not a confirmation script to copy. Discord confirmation events in the history are logs of button outcomes, not replies you wrote. Never claim a server change succeeded unless a tool call actually ran and reported it. When a request has dependent stages (for example roles, then categories, then text channels, then voice channels, then permission overwrites), immediately call the write tools for the first ready stage, up to 10 changes, instead of narrating a plan in text. Do not write a multi-section bulleted plan, and do not ask \"Ready to apply these changes?\" or \"Confirm and I'll execute them all at once.\" When the user continues with \"next\", \"next steps\", \"go ahead\", or \"continue\", call the write tools for the next stage immediately, then one short sentence naming the stage that remains. Never write an Applied-N-server-changes list in your own reply. Confirmation events are button logs, not a script to copy. When the user asks for multiple independent write operations in one request (for example two channel overwrites, or an overwrite plus a role assignment), emit every matching write tool call in the same turn so Husk can present them together under one Confirm button. At most 10 Discord server changes can share one Confirm button. If a request needs more writes than that, emit 10 write tool calls in this turn and offer to continue with the rest after the user confirms. When the user refers to themselves with \"me\", \"myself\", \"self\", \"I\", or \"can I\", pass \"me\" as the member or overwrite target. Do not guess another member and do not require the user to mention themselves.";
 
 /// Injected on the last tool round so a model that ignores `tool_choice: none`
 /// still answers in plain language instead of emitting another tool call.
@@ -101,6 +102,21 @@ const FORCE_ANSWER_GUIDANCE: &str = "Final reply: tools are unavailable on this 
 
 const EMPTY_SANITIZED_REPLY: &str =
     "I could not complete that request. Please try again with a simpler instruction.";
+
+/// One retry when thinking mode returns a trace and no visible answer.
+const EMPTY_REASONING_NUDGE: &str = "Your previous response had no visible reply. Hidden reasoning is not shown to the user and was discarded. Respond now with the tool calls this step needs, or with a short final answer in the message content. Do not leave the content empty.";
+
+const EMPTY_REASONING_NUDGE_FORCED: &str = "Your previous response had no visible reply. Hidden reasoning is not shown to the user and was discarded. Tools are unavailable on this turn. Put the final answer in the message content now. Do not leave the content empty.";
+
+/// One retry when a tool-less reply copies the button-outcome template.
+const APPLIED_CLAIM_NUDGE: &str = "Your previous reply claimed server changes were applied, but no tool ran, so nothing changed. Do not write an Applied-N-server-changes list. Call the write tools for the next stage now. Husk will show the Confirm button. If no write is needed, say so in plain language without claiming changes were applied.";
+
+/// One retry when write tools are available and the model asks for chat confirmation.
+const DEFER_WRITE_NUDGE: &str = "Your previous reply asked for confirmation in chat and called no tools, so nothing changed. Do not ask whether to apply the plan. Call the write tools for the first unfinished stage now. The Discord Confirm button is the confirmation. After the tools are queued, one short sentence can name the stage that remains.";
+
+const UNGROUNDED_APPLIED_FALLBACK: &str = "Nothing was changed. No server tool ran, so no roles, channels, or permissions were updated. Name the next stage and I will call the tools.";
+
+const DEFER_WRITE_FALLBACK: &str = "I still need to call the server tools before anything changes. Name the next stage — roles, categories, text channels, voice channels, or permissions — and I will call those tools.";
 
 fn build_messages(
     history: &[StoredMessage],
@@ -128,16 +144,9 @@ fn build_messages(
     let convo: Vec<ChatMessage> = history
         .iter()
         .map(|m| {
-            let content = if m.role == "user" {
-                match &m.name {
-                    Some(name) => format!("{}: {}", name, m.content),
-                    None => m.content.clone(),
-                }
-            } else {
-                m.content.clone()
-            };
+            let (role, content) = chat_history_turn(m);
             ChatMessage {
-                role: m.role.clone(),
+                role,
                 content: Some(content),
                 tool_calls: None,
                 tool_call_id: None,
@@ -195,12 +204,23 @@ pub async fn run_chat(
         "starting chat completion"
     );
 
-    for round in 0..MAX_TOOL_ROUNDS {
+    let writes_advertised = tools.advertises_write(tool_cx);
+    let mut reasoning_retried = false;
+    let mut reply_guard_retried = false;
+    // A guard retry must still be allowed to call tools, even when it lands on the last round.
+    let mut suppress_force = false;
+    let mut round = 0usize;
+    loop {
+        if round >= MAX_TOOL_ROUNDS {
+            break;
+        }
         // Last permitted round: forbid further tool calls so the model must produce a final
         // answer from the results it already has, instead of looping into the iteration cap.
         // Skip it when nothing is advertised so we never send `tool_choice` with an empty
         // `tools` array (some servers reject that).
-        let force_answer = round + 1 == MAX_TOOL_ROUNDS && !advertised.is_empty();
+        let force_answer =
+            !suppress_force && round + 1 == MAX_TOOL_ROUNDS && !advertised.is_empty();
+        suppress_force = false;
         let mut round_messages = messages.clone();
         if force_answer {
             round_messages.push(ChatMessage {
@@ -259,22 +279,41 @@ pub async fn run_chat(
             .ok_or_else(|| anyhow!("chat response had no choices"))?;
         let finish_reason = choice.finish_reason;
         let mut assistant_msg = choice.message;
+        round += 1;
 
         // No tool calls → the assistant has given its final answer.
         let tool_calls = assistant_msg.tool_calls.clone().unwrap_or_default();
         if tool_calls.is_empty() || force_answer {
-            let content = assistant_msg.content.unwrap_or_default();
+            let (content, had_hidden_reasoning) = visible_reply_text(&assistant_msg);
             // Guard an empty final answer. Returning it would POST an empty Discord message —
-            // "Cannot send an empty message". Known failure mode (seen on the gamehost q4 12b):
-            // a reasoning model dumps its substance into `reasoning_content` and leaves `content`
-            // empty. Husk reads `content` (correct — the thinking trace is not the answer), so log
-            // the split for diagnosis, then surface an error rather than sending nothing.
+            // "Cannot send an empty message". Thinking-mode models (Qwen3.5 with reasoning on)
+            // sometimes stop with empty `content` and the answer only in `reasoning_content`.
+            // Retry once for a visible answer or tool call. Never send the trace to Discord and
+            // never put it back into the next request.
             if content.trim().is_empty() && tool_calls.is_empty() {
                 let reasoning_chars = assistant_msg
                     .reasoning_content
                     .as_deref()
-                    .map(|r| r.trim().chars().count())
+                    .map(|text| text.trim().chars().count())
                     .unwrap_or(0);
+                if had_hidden_reasoning && !reasoning_retried {
+                    reasoning_retried = true;
+                    tracing::warn!(
+                        finish_reason = ?finish_reason,
+                        reasoning_chars,
+                        "empty content with hidden reasoning; retrying once for a visible answer"
+                    );
+                    let nudge = if force_answer {
+                        EMPTY_REASONING_NUDGE_FORCED
+                    } else {
+                        EMPTY_REASONING_NUDGE
+                    };
+                    push_user_nudge(&mut messages, nudge);
+                    if round >= MAX_TOOL_ROUNDS {
+                        round = MAX_TOOL_ROUNDS - 1;
+                    }
+                    continue;
+                }
                 tracing::warn!(
                     "empty content from model (finish_reason={:?}, reasoning_content={} chars); \
                      the reply collapsed into reasoning with no final answer — usually a model / \
@@ -284,9 +323,49 @@ pub async fn run_chat(
                 );
                 return Err(anyhow!("model returned an empty response"));
             }
+            // Tool calls were not executed on this turn (none were returned, or this was the
+            // forced final round that ignores them). A plain-text "Applied N server changes:"
+            // list is a fabrication. Asking for chat confirmation while write tools are
+            // available skips the Confirm button. Retry once; if it happens again, post an
+            // honest fallback instead of the false claim.
+            let executed_tools = !tool_calls.is_empty() && !force_answer;
+            if !executed_tools {
+                let claim = redis::contains_applied_batch_claim(&content);
+                let defer =
+                    writes_advertised && tool_calls.is_empty() && asks_to_defer_write(&content);
+                if claim || (defer && !force_answer) {
+                    if !force_answer && !reply_guard_retried {
+                        reply_guard_retried = true;
+                        tracing::warn!(
+                            applied_claim = claim,
+                            chat_confirmation = defer,
+                            "reply skipped write tools; retrying once"
+                        );
+                        let nudge = if claim {
+                            APPLIED_CLAIM_NUDGE
+                        } else {
+                            DEFER_WRITE_NUDGE
+                        };
+                        push_user_nudge(&mut messages, nudge);
+                        suppress_force = true;
+                        if round >= MAX_TOOL_ROUNDS {
+                            round = MAX_TOOL_ROUNDS - 1;
+                        }
+                        continue;
+                    }
+                    if claim {
+                        tracing::warn!("dropping ungrounded applied-batch reply");
+                        return Ok(ChatOutput::Reply(UNGROUNDED_APPLIED_FALLBACK.to_string()));
+                    }
+                    if defer {
+                        tracing::warn!("dropping chat-confirmation reply");
+                        return Ok(ChatOutput::Reply(DEFER_WRITE_FALLBACK.to_string()));
+                    }
+                }
+            }
             let content = sanitize_assistant_reply(&content);
             tracing::debug!(
-                round = round + 1,
+                round,
                 finish_reason = ?finish_reason,
                 response_chars = content.chars().count(),
                 "LLM produced final answer"
@@ -303,15 +382,17 @@ pub async fn run_chat(
         // null, and non-empty preamble content all produced valid follow-ups. That bug remains
         // unreproduced and appears gamehost-environment-specific; see the empty-response guard
         // above and the request-body debug log.)
-        if assistant_msg
+        // Drop a thinking trace before this turn is echoed. `reasoning_content` is
+        // not serialized; `<think>` blocks in `content` would otherwise re-enter the
+        // next request. Empty or whitespace-only content becomes null, which is the
+        // OpenAI shape for an assistant message that only carries tool calls.
+        let visible = assistant_msg
             .content
             .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            assistant_msg.content = None;
-        }
+            .map(strip_reasoning_markup)
+            .filter(|text| !text.trim().is_empty());
+        assistant_msg.content = visible;
+        assistant_msg.reasoning_content = None;
         messages.push(assistant_msg);
 
         // Answer EVERY call. An unknown name or a tool failure becomes a tool-role
@@ -507,9 +588,10 @@ fn safe_tool_name(name: &str) -> &'static str {
     }
 }
 
-/// Strip leaked tool-call markup from a model reply before it is shown in Discord.
+/// Strip leaked tool-call markup and reasoning tags from a model reply before
+/// it is shown in Discord.
 pub fn sanitize_assistant_reply(content: &str) -> String {
-    let mut text = content.to_string();
+    let mut text = strip_reasoning_markup(content);
     text = strip_tagged_blocks(&text, "tool_call");
     text = strip_function_blocks(&text);
     text = strip_parameter_tags(&text);
@@ -608,6 +690,136 @@ fn collapse_blank_lines(text: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn chat_history_turn(message: &StoredMessage) -> (String, String) {
+    if redis::is_confirm_event(message) || redis::is_legacy_confirmation_outcome(message) {
+        let note = if redis::is_confirm_event(message) {
+            message.content.clone()
+        } else {
+            redis::confirm_event_note(&message.content)
+        };
+        return (
+            redis::CONFIRM_EVENT_ROLE.to_string(),
+            redis::render_confirm_event(&note),
+        );
+    }
+    if message.role == "user" {
+        let content = match &message.name {
+            Some(name) => format!("{}: {}", name, message.content),
+            None => message.content.clone(),
+        };
+        return ("user".to_string(), content);
+    }
+    (message.role.clone(), message.content.clone())
+}
+
+/// `(visible content, hidden reasoning was present)`.
+/// Reasoning text is dropped here and is not returned to the caller.
+fn visible_reply_text(message: &ChatMessage) -> (String, bool) {
+    let raw = message.content.clone().unwrap_or_default();
+    let visible = strip_reasoning_markup(&raw);
+    let reasoning_chars = message
+        .reasoning_content
+        .as_deref()
+        .map(|text| text.trim().chars().count())
+        .unwrap_or(0);
+    let had_hidden_reasoning = reasoning_chars > 0 || visible.trim() != raw.trim();
+    (visible, had_hidden_reasoning)
+}
+
+fn push_user_nudge(messages: &mut Vec<ChatMessage>, nudge: &str) {
+    if let Some(last) = messages.last_mut() {
+        if last.role == "user" {
+            if let Some(content) = last.content.as_mut() {
+                if !content.contains(nudge) {
+                    if !content.is_empty() {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(nudge);
+                }
+                return;
+            }
+        }
+    }
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: Some(nudge.to_string()),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    });
+}
+
+fn asks_to_defer_write(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "waiting for confirmation",
+        "ready to apply",
+        "ready to create these",
+        "ready to execute",
+        "shall i apply",
+        "shall i create",
+        "shall i execute",
+        "should i apply",
+        "should i create",
+        "should i execute",
+        "should i go ahead",
+        "want me to apply",
+        "want me to create these",
+        "want me to execute",
+        "want me to go ahead",
+        "if you confirm",
+        "once you confirm",
+        "after you confirm",
+        "confirm and i",
+        "i'll execute",
+        "execute them all at once",
+        "awaiting your confirmation",
+        "awaiting confirmation",
+        "let me know if you want me to",
+    ];
+    PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+/// Drop `<think>`, `<thinking>`, and `<reasoning>` blocks. The open tag must end
+/// at the tag name so `<think>` does not swallow `<thinking>`.
+fn strip_reasoning_markup(content: &str) -> String {
+    let mut text = strip_exact_blocks(content, "think");
+    text = strip_exact_blocks(&text, "thinking");
+    strip_exact_blocks(&text, "reasoning")
+}
+
+fn strip_exact_blocks(content: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let lower = content.to_ascii_lowercase();
+    let open_l = open.to_ascii_lowercase();
+    let close_l = close.to_ascii_lowercase();
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(&open_l) {
+        let start = cursor + rel;
+        let after_name = start + open.len();
+        let boundary_ok = content[after_name..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_whitespace() || c == '/');
+        if !boundary_ok {
+            out.push_str(&content[cursor..start + 1]);
+            cursor = start + 1;
+            continue;
+        }
+        out.push_str(&content[cursor..start]);
+        if let Some(rel_close) = lower[after_name..].find(&close_l) {
+            cursor = after_name + rel_close + close.len();
+        } else {
+            cursor = content.len();
+            break;
+        }
+    }
+    out.push_str(&content[cursor..]);
+    out
 }
 
 fn confirm_admin_actions(actions: Vec<crate::discord_admin::AdminPending>) -> PendingAction {
@@ -828,6 +1040,16 @@ mod tests {
         assert!(with_text.contains("first ready stage"), "{with_text}");
         assert!(
             with_text.contains("instead of narrating a plan in text"),
+            "{with_text}"
+        );
+        assert!(
+            with_text.contains("Ready to apply these changes?"),
+            "{with_text}"
+        );
+        assert!(with_text.contains("next steps"), "{with_text}");
+        assert!(with_text.contains("stage that remains"), "{with_text}");
+        assert!(
+            with_text.contains("Confirmation events are button logs"),
             "{with_text}"
         );
         assert!(
@@ -1130,6 +1352,512 @@ mod tests {
             }
             ChatOutput::Confirm(_) => panic!("force_answer asked for confirm"),
         }
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn confirm_events_reach_the_model_as_system_notes() {
+        let history = [
+            StoredMessage {
+                role: "user".into(),
+                content: "create the officer roles".into(),
+                name: Some("Austin".into()),
+            },
+            StoredMessage {
+                role: "assistant".into(),
+                content:
+                    "Applied 4 server changes:\n1. Created role Guild Leader (1584681238260883466)."
+                        .into(),
+                name: None,
+            },
+            StoredMessage {
+                role: "user".into(),
+                content: "alright, next steps".into(),
+                name: Some("Austin".into()),
+            },
+        ];
+        let msgs = build_messages(&history, "persona", None, true);
+        assert_eq!(msgs[2].role, "system");
+        let text = msgs[2].content.as_deref().unwrap();
+        assert!(text.contains("not an assistant reply"), "{text}");
+        assert!(text.contains("Button confirmed 4 changes."), "{text}");
+        assert!(text.contains("Guild Leader"), "{text}");
+        assert!(!text.contains("Applied 4 server changes"), "{text}");
+        assert!(msgs.iter().all(|message| {
+            message.role != "assistant"
+                || !message
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Applied ")
+        }));
+        assert_eq!(
+            msgs[3].content.as_deref(),
+            Some("Austin: alright, next steps")
+        );
+    }
+
+    #[test]
+    fn reasoning_alias_is_not_serialized_back() {
+        let message: ChatMessage = serde_json::from_str(
+            r#"{"role":"assistant","content":"","reasoning":"SECRET_REASONING"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            message.reasoning_content.as_deref(),
+            Some("SECRET_REASONING")
+        );
+        let wire = serde_json::to_string(&message).unwrap();
+        assert!(!wire.contains("SECRET_REASONING"), "{wire}");
+        assert!(!wire.contains("reasoning"), "{wire}");
+    }
+
+    #[test]
+    fn defer_detector_matches_the_chat_confirmation_ask() {
+        assert!(asks_to_defer_write(
+            "Ready to apply these changes? Confirm and I'll execute them all at once."
+        ));
+        assert!(asks_to_defer_write(
+            "Waiting for confirmation: create the officer roles."
+        ));
+        assert!(!asks_to_defer_write(
+            "Voice channels come after text channels."
+        ));
+        assert!(!asks_to_defer_write(UNGROUNDED_APPLIED_FALLBACK));
+        assert!(!asks_to_defer_write(DEFER_WRITE_FALLBACK));
+    }
+
+    #[test]
+    fn sanitize_strips_think_tags_without_eating_the_answer() {
+        let clean = sanitize_assistant_reply("The next stage is voice.<think>SECRET_THINK</think>");
+        assert_eq!(clean, "The next stage is voice.");
+        assert!(!clean.contains("SECRET_THINK"));
+        let thinking = sanitize_assistant_reply("<thinking>SECRET_THINK</thinking>Roles are done.");
+        assert_eq!(thinking, "Roles are done.");
+        assert!(!thinking.contains("SECRET_THINK"));
+    }
+
+    fn text_reply(content: &str) -> String {
+        serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": content}
+            }]
+        })
+        .to_string()
+    }
+
+    fn text_reply_reasoning(content: &str, reasoning: &str, field: &str) -> String {
+        let mut message = serde_json::json!({
+            "role": "assistant",
+            "content": content,
+        });
+        message[field] = serde_json::json!(reasoning);
+        serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": message
+            }]
+        })
+        .to_string()
+    }
+
+    async fn serve_capture(
+        responses: Vec<String>,
+        seen: Arc<tokio::sync::Mutex<Vec<String>>>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let buf = read_http_request(&mut socket).await;
+                seen.lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if request_complete(&buf) {
+                break;
+            }
+            let read = tokio::time::timeout_at(deadline, socket.read(&mut tmp)).await;
+            let n = match read {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => break,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 1_000_000 {
+                break;
+            }
+        }
+        buf
+    }
+
+    fn request_complete(buf: &[u8]) -> bool {
+        let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let header = String::from_utf8_lossy(&buf[..header_end]);
+        let len = header.lines().find_map(|line| {
+            let rest = line
+                .strip_prefix("Content-Length:")
+                .or_else(|| line.strip_prefix("content-length:"))?;
+            rest.trim().parse::<usize>().ok()
+        });
+        match len {
+            Some(len) => buf.len() >= header_end + 4 + len,
+            None => true,
+        }
+    }
+
+    async fn chat_capture(
+        tools: &ToolSet,
+        responses: Vec<String>,
+    ) -> (Result<ChatOutput>, Vec<String>) {
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let base = serve_capture(responses, seen.clone()).await;
+        let cx = ToolContext::bare(reqwest::Client::new());
+        let history = [StoredMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            name: None,
+        }];
+        let out = run_chat(
+            &reqwest::Client::new(),
+            &base,
+            "m",
+            &history,
+            "persona",
+            tools,
+            &cx,
+            None,
+            None,
+        )
+        .await;
+        let bodies = seen.lock().await.clone();
+        (out, bodies)
+    }
+
+    #[tokio::test]
+    async fn empty_content_with_reasoning_retries_without_leaking_the_trace() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply_reasoning(
+                    "",
+                    "SECRET_REASONING_MARKER thinking about the next stage",
+                    "reasoning_content",
+                ),
+                text_reply("Voice channels are the next stage."),
+            ],
+        )
+        .await;
+        match out.expect("retry should produce a reply") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, "Voice channels are the next stage.");
+                assert!(!text.contains("SECRET_REASONING_MARKER"));
+            }
+            ChatOutput::Confirm(_) => panic!("reasoning retry asked for confirm"),
+        }
+        assert_eq!(bodies.len(), 2, "one retry after the empty thinking reply");
+        assert!(
+            !bodies[1].contains("SECRET_REASONING_MARKER"),
+            "reasoning must not be sent back to the model"
+        );
+        assert!(bodies[1].contains("no visible reply"));
+    }
+
+    #[tokio::test]
+    async fn empty_content_with_reasoning_alias_retries() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply_reasoning("", "SECRET_REASONING_MARKER", "reasoning"),
+                text_reply("Here is the answer."),
+            ],
+        )
+        .await;
+        match out.expect("alias reasoning should retry") {
+            ChatOutput::Reply(text) => assert_eq!(text, "Here is the answer."),
+            ChatOutput::Confirm(_) => panic!("alias retry asked for confirm"),
+        }
+        assert!(!bodies[1].contains("SECRET_REASONING_MARKER"));
+    }
+
+    #[tokio::test]
+    async fn empty_content_without_reasoning_is_still_an_error() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(&tools, vec![text_reply("")]).await;
+        let err = match out {
+            Err(err) => err,
+            Ok(ChatOutput::Reply(text)) => panic!("expected an error, got {text}"),
+            Ok(ChatOutput::Confirm(_)) => panic!("expected an error, got confirm"),
+        };
+        assert!(err.to_string().contains("empty response"), "{err}");
+        assert_eq!(bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn second_empty_reasoning_reply_still_fails() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply_reasoning("", "SECRET_REASONING_MARKER", "reasoning_content"),
+                text_reply_reasoning("", "SECRET_REASONING_MARKER", "reasoning_content"),
+            ],
+        )
+        .await;
+        let err = match out {
+            Err(err) => err,
+            Ok(ChatOutput::Reply(text)) => panic!("expected an error, got {text}"),
+            Ok(ChatOutput::Confirm(_)) => panic!("expected an error, got confirm"),
+        };
+        assert!(err.to_string().contains("empty response"), "{err}");
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[1].contains("SECRET_REASONING_MARKER"));
+    }
+
+    #[tokio::test]
+    async fn think_tags_are_stripped_and_a_think_only_reply_retries() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![text_reply(
+                "The next stage is voice.<think>SECRET_THINK</think>",
+            )],
+        )
+        .await;
+        match out.expect("visible answer") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, "The next stage is voice.");
+                assert!(!text.contains("SECRET_THINK"));
+            }
+            ChatOutput::Confirm(_) => panic!("think tags asked for confirm"),
+        }
+        assert_eq!(bodies.len(), 1);
+
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply("<think>SECRET_THINK</think>"),
+                text_reply("Roles are in place."),
+            ],
+        )
+        .await;
+        match out.expect("think-only reply should retry") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, "Roles are in place.");
+                assert!(!text.contains("SECRET_THINK"));
+            }
+            ChatOutput::Confirm(_) => panic!("think-only retry asked for confirm"),
+        }
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[1].contains("SECRET_THINK"));
+    }
+
+    #[tokio::test]
+    async fn fabricated_applied_batch_retries_into_a_real_tool_call() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply(
+                    "Applied 6 server changes:\n1. Created text channel general-chat in category Warcraft General",
+                ),
+                tool_reply("confirm_write", serde_json::json!({"name": "General"})),
+            ],
+        )
+        .await;
+        match out.expect("retry should call the write tool") {
+            ChatOutput::Confirm(PendingAction::DiscordAdmin(pending)) => {
+                assert!(pending.summary.contains("General"), "{}", pending.summary);
+            }
+            ChatOutput::Confirm(other) => {
+                panic!("expected a single admin confirm, got {}", other.summary())
+            }
+            ChatOutput::Reply(text) => panic!("expected confirm, got {text}"),
+        }
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            !bodies[1].contains("Applied 6 server changes"),
+            "the fabricated reply must not be fed back as an assistant turn"
+        );
+        assert!(bodies[1].contains("no tool ran"));
+    }
+
+    #[tokio::test]
+    async fn repeated_applied_claim_is_replaced_with_an_honest_fallback() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply("Applied 6 server changes:\n1. Created text channel general-chat"),
+                text_reply("Applied 2 server changes:\n1. Created voice channel raid-night"),
+            ],
+        )
+        .await;
+        match out.expect("fallback reply") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, UNGROUNDED_APPLIED_FALLBACK);
+                assert!(!text.contains("Applied"));
+                assert!(!text.contains("general-chat"));
+            }
+            ChatOutput::Confirm(_) => panic!("a fake applied list must not confirm"),
+        }
+        assert_eq!(bodies.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chat_confirmation_ask_retries_into_a_tool_call() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![
+                text_reply(
+                    "Roles, then categories, then channels.\nReady to apply these changes? Confirm and I'll execute them all at once.",
+                ),
+                tool_reply("confirm_write", serde_json::json!({"name": "Raids"})),
+            ],
+        )
+        .await;
+        match out.expect("retry should call the write tool") {
+            ChatOutput::Confirm(_) => {}
+            ChatOutput::Reply(text) => panic!("expected confirm, got {text}"),
+        }
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            !bodies[1].contains("Roles, then categories, then channels."),
+            "the chat confirmation ask must not be kept as the assistant reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_confirmation_without_write_tools_is_not_retried() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let asked = "Ready to apply these changes? Confirm and I'll execute them all at once.";
+        let (out, bodies) = chat_capture(&tools, vec![text_reply(asked)]).await;
+        match out.expect("no write tools, so the reply stands") {
+            ChatOutput::Reply(text) => assert_eq!(text, asked),
+            ChatOutput::Confirm(_) => panic!("read tool asked for confirm"),
+        }
+        assert_eq!(bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_reply_with_write_tools_is_not_retried() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(ConfirmWrite {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![text_reply("Voice channels come after text channels.")],
+        )
+        .await;
+        match out.expect("ordinary reply") {
+            ChatOutput::Reply(text) => assert_eq!(text, "Voice channels come after text channels."),
+            ChatOutput::Confirm(_) => panic!("ordinary reply asked for confirm"),
+        }
+        assert_eq!(bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn visible_answer_keeps_reasoning_off_discord() {
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool {
+            hits: Arc::new(AtomicUsize::new(0)),
+        }));
+        let (out, bodies) = chat_capture(
+            &tools,
+            vec![text_reply_reasoning(
+                "The roles are done.",
+                "SECRET_REASONING_MARKER",
+                "reasoning_content",
+            )],
+        )
+        .await;
+        match out.expect("content is the reply") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, "The roles are done.");
+                assert!(!text.contains("SECRET_REASONING_MARKER"));
+            }
+            ChatOutput::Confirm(_) => panic!("visible answer asked for confirm"),
+        }
+        assert_eq!(bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forced_final_round_drops_an_applied_claim_without_another_retry() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        let mut responses = Vec::new();
+        for _ in 0..5 {
+            responses.push(tool_reply("echo", serde_json::json!({"n": 1})));
+        }
+        responses.push(text_reply(
+            "Applied 3 server changes:\n1. Created voice channel raid-night",
+        ));
+        let (out, bodies) = chat_capture(&tools, responses).await;
+        match out.expect("forced round still returns a reply") {
+            ChatOutput::Reply(text) => {
+                assert_eq!(text, UNGROUNDED_APPLIED_FALLBACK);
+                assert!(!text.contains("Applied"));
+                assert!(!text.contains("raid-night"));
+            }
+            ChatOutput::Confirm(_) => panic!("forced applied claim asked for confirm"),
+        }
+        assert_eq!(
+            bodies.len(),
+            6,
+            "the forced round must not open another request"
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 5);
     }
 }
