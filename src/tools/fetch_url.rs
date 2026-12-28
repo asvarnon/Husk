@@ -74,7 +74,7 @@ mod tests {
     }
 
     async fn call(args: serde_json::Value) -> String {
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         match tool().call(&cx, args).await {
             ToolOutcome::Result(text) => text,
             ToolOutcome::NeedsConfirmation(_) => panic!("fetch_url asked for confirmation"),

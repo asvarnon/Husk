@@ -273,7 +273,7 @@ mod tests {
             store: IntegrationStore::memory(),
         };
         let cx = ToolContext {
-            http: crate::fetch::HttpClient::new(),
+            http: crate::fetch::test_client(),
             guild_id: Some(GuildId::new(42)),
             channel_id: ChannelId::new(1),
             perm_channel_id: ChannelId::new(1),

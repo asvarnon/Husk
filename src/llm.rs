@@ -1175,7 +1175,7 @@ mod tests {
     }
 
     async fn chat_once(tools: &ToolSet, responses: Vec<String>) -> ChatOutput {
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
@@ -1183,7 +1183,7 @@ mod tests {
         }];
         let base = serve(responses).await;
         run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -1326,7 +1326,7 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let mut tools = ToolSet::new();
         tools.push(Arc::new(EchoTool { hits: hits.clone() }));
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
@@ -1339,7 +1339,7 @@ mod tests {
         ])
         .await;
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -1363,7 +1363,7 @@ mod tests {
         ])
         .await;
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -1942,14 +1942,14 @@ mod tests {
     ) -> (Result<ChatOutput>, Vec<String>) {
         let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let base = serve_capture(responses, seen.clone()).await;
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
             name: None,
         }];
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -2367,14 +2367,14 @@ mod tests {
 
     async fn chat_error(base: &str) -> anyhow::Error {
         let tools = ToolSet::new();
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
             name: None,
         }];
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             base,
             "m",
             &history,

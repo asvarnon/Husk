@@ -173,7 +173,15 @@ async fn main() -> anyhow::Result<()> {
     let cf_english_lexicon = env_bool("CONTEXT_FORGE_ENGLISH_LEXICON", false);
     let cf_persona_lexicon = env_bool("CONTEXT_FORGE_PERSONA_LEXICON", true);
 
-    let http = reqwest::Client::new();
+    // Client::new() sets no request timeout. Bound the shared LLM and SearXNG
+    // client so a stalled socket cannot hang a turn. Ten redirects matches
+    // reqwest's default policy, written out so it cannot drift silently.
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .context("shared HTTP client")?;
     // Separate from `http`: that client may reach SearXNG on the LAN. Page
     // fetches use a resolver that only returns public addresses.
     let fetch_client = fetch::public_client()?;

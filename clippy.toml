@@ -1,2 +1,7 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use reqwest::Client::builder() with explicit timeouts and a redirect policy, or integrations::executor::integration_client for integrations" },
+    { path = "reqwest::get", reason = "use reqwest::Client::builder() with explicit timeouts and a redirect policy, or integrations::executor::integration_client for integrations" },
+]

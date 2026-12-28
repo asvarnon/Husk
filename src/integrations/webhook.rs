@@ -467,7 +467,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve(listener, state, limit).await;
         });
-        let client = crate::fetch::HttpClient::new();
+        let client = crate::fetch::test_client();
         client
             .post(format!("http://{addr}/hooks/raidhelper/{token}"))
             .header("Authorization", header)
