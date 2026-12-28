@@ -548,7 +548,7 @@ pub async fn run_chat(
 
         if !held_admin.is_empty() && !saw_error {
             let actions: Vec<_> = held_admin.into_iter().map(|held| held.pending).collect();
-            return Ok(ChatOutput::Confirm(confirm_admin_actions(actions)));
+            return Ok(ChatOutput::Confirm(confirm_admin_actions(actions)?));
         }
         if !held_admin.is_empty() {
             for held in &held_admin {
@@ -1027,14 +1027,18 @@ fn strip_exact_blocks(content: &str, tag: &str) -> String {
     out
 }
 
-fn confirm_admin_actions(actions: Vec<crate::discord_admin::AdminPending>) -> PendingAction {
+fn confirm_admin_actions(
+    mut actions: Vec<crate::discord_admin::AdminPending>,
+) -> Result<PendingAction> {
     if actions.len() == 1 {
-        PendingAction::DiscordAdmin(actions.into_iter().next().expect("one admin write"))
-    } else {
-        let batch = crate::discord_admin::AdminBatchPending::from_actions(actions)
-            .expect("held admin writes share guild and invoker");
-        PendingAction::DiscordAdminBatch(batch)
+        let action = actions
+            .pop()
+            .ok_or_else(|| anyhow!("no admin write to confirm"))?;
+        return Ok(PendingAction::DiscordAdmin(action));
     }
+    crate::discord_admin::AdminBatchPending::from_actions(actions)
+        .map(PendingAction::DiscordAdminBatch)
+        .ok_or_else(|| anyhow!("held admin writes must share a guild and invoker"))
 }
 
 #[cfg(test)]
@@ -1171,7 +1175,7 @@ mod tests {
     }
 
     async fn chat_once(tools: &ToolSet, responses: Vec<String>) -> ChatOutput {
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
@@ -1179,7 +1183,7 @@ mod tests {
         }];
         let base = serve(responses).await;
         run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -1322,7 +1326,7 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let mut tools = ToolSet::new();
         tools.push(Arc::new(EchoTool { hits: hits.clone() }));
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
@@ -1335,7 +1339,7 @@ mod tests {
         ])
         .await;
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -1359,7 +1363,7 @@ mod tests {
         ])
         .await;
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -1938,14 +1942,14 @@ mod tests {
     ) -> (Result<ChatOutput>, Vec<String>) {
         let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let base = serve_capture(responses, seen.clone()).await;
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
             name: None,
         }];
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             &base,
             "m",
             &history,
@@ -2363,14 +2367,14 @@ mod tests {
 
     async fn chat_error(base: &str) -> anyhow::Error {
         let tools = ToolSet::new();
-        let cx = ToolContext::bare(reqwest::Client::new());
+        let cx = ToolContext::bare(crate::fetch::test_client());
         let history = [StoredMessage {
             role: "user".into(),
             content: "hi".into(),
             name: None,
         }];
         let out = run_chat(
-            &reqwest::Client::new(),
+            &crate::fetch::test_client(),
             base,
             "m",
             &history,

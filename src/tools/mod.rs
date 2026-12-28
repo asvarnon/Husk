@@ -20,141 +20,6 @@ use crate::perms::ChannelView;
 pub use fetch_url::FetchUrlTool;
 pub use web_search::WebSearchTool;
 
-#[cfg(test)]
-mod pending_tests {
-    use super::*;
-    use crate::discord_admin::AdminPending;
-    use crate::integrations::PendingRecord;
-
-    fn integration_action() -> PendingAction {
-        PendingAction::Integration(IntegrationPending {
-            integration_id: "raidhelper".into(),
-            op_name: "add_signup".into(),
-            guild_id: 1,
-            invoker_id: 7,
-            summary: "Sign you up".into(),
-            params: BTreeMap::new(),
-        })
-    }
-
-    #[test]
-    fn pending_action_serde_roundtrip_keeps_kind_tag() {
-        let action = integration_action();
-        let json = serde_json::to_value(&action).unwrap();
-        assert_eq!(json["kind"], "integration");
-        let back: PendingAction = serde_json::from_value(json).unwrap();
-        assert_eq!(back, action);
-
-        let admin = PendingAction::DiscordAdmin(AdminPending {
-            invoker_id: 7,
-            guild_id: 2,
-            channel_id: 50,
-            perm_channel_id: 50,
-            summary: "Create category `Raids`.".into(),
-            action: crate::discord_admin::AdminAction::CreateCategory {
-                name: "Raids".into(),
-                position: None,
-            },
-        });
-        let json = serde_json::to_value(&admin).unwrap();
-        assert_eq!(json["kind"], "discord_admin");
-        let back: PendingAction = serde_json::from_value(json).unwrap();
-        assert_eq!(back, admin);
-
-        let batch = PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
-            invoker_id: 7,
-            guild_id: 2,
-            summary: "Confirm these server changes:\n1. Create category `Raids`.\n2. Create category `Ops`.".into(),
-            actions: vec![
-                AdminPending {
-                    invoker_id: 7,
-                    guild_id: 2,
-                    channel_id: 50,
-                    perm_channel_id: 50,
-                    summary: "Create category `Raids`.".into(),
-                    action: crate::discord_admin::AdminAction::CreateCategory {
-                        name: "Raids".into(),
-                        position: None,
-                    },
-                },
-                AdminPending {
-                    invoker_id: 7,
-                    guild_id: 2,
-                    channel_id: 50,
-                    perm_channel_id: 50,
-                    summary: "Create category `Ops`.".into(),
-                    action: crate::discord_admin::AdminAction::CreateCategory {
-                        name: "Ops".into(),
-                        position: None,
-                    },
-                },
-            ],
-        });
-        let json = serde_json::to_value(&batch).unwrap();
-        assert_eq!(json["kind"], "discord_admin_batch");
-        let back: PendingAction = serde_json::from_value(json).unwrap();
-        assert_eq!(back, batch);
-        assert_eq!(batch.guild_id(), 2);
-        assert_eq!(batch.invoker_id(), 7);
-        assert!(batch.is_batch());
-        assert!(!admin.is_batch());
-    }
-
-    #[test]
-    fn pending_record_serializes_invoker_id_first_for_lua() {
-        let record = PendingRecord {
-            invoker_id: 42,
-            action: integration_action(),
-        };
-        let json = serde_json::to_string(&record).unwrap();
-        assert!(
-            json.starts_with("{\"invoker_id\":42"),
-            "Lua take_if_invoker matches the first invoker_id: {json}"
-        );
-        let re = regex::Regex::new(r#""invoker_id":(\d+)"#).unwrap();
-        let caps = re.captures(&json).unwrap();
-        assert_eq!(&caps[1], "42");
-
-        let batch = PendingRecord {
-            invoker_id: 42,
-            action: PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
-                invoker_id: 42,
-                guild_id: 1,
-                summary: "Confirm these server changes:\n1. A\n2. B".into(),
-                actions: vec![],
-            }),
-        };
-        let json = serde_json::to_string(&batch).unwrap();
-        assert!(
-            json.starts_with("{\"invoker_id\":42"),
-            "Lua take_if_invoker matches the first invoker_id: {json}"
-        );
-        let caps = re.captures(&json).unwrap();
-        assert_eq!(&caps[1], "42");
-    }
-
-    #[test]
-    fn admin_batch_pending_serializes_invoker_id_first() {
-        let batch = crate::discord_admin::AdminBatchPending {
-            invoker_id: 42,
-            guild_id: 1,
-            summary: "Confirm these server changes:\n1. A\n2. B".into(),
-            actions: vec![],
-        };
-        let json = serde_json::to_string(&batch).unwrap();
-        assert!(
-            json.starts_with("{\"invoker_id\":42"),
-            "AdminBatchPending keeps invoker_id first: {json}"
-        );
-    }
-
-    #[test]
-    fn legacy_pending_without_kind_does_not_parse() {
-        let legacy = r#"{"integration_id":"raidhelper","op_name":"add_signup","guild_id":1,"invoker_id":7,"summary":"Sign you up","params":{}}"#;
-        assert!(serde_json::from_str::<PendingAction>(legacy).is_err());
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
@@ -379,5 +244,140 @@ impl ToolSet {
 impl Default for ToolSet {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    use crate::discord_admin::AdminPending;
+    use crate::integrations::PendingRecord;
+
+    fn integration_action() -> PendingAction {
+        PendingAction::Integration(IntegrationPending {
+            integration_id: "raidhelper".into(),
+            op_name: "add_signup".into(),
+            guild_id: 1,
+            invoker_id: 7,
+            summary: "Sign you up".into(),
+            params: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn pending_action_serde_roundtrip_keeps_kind_tag() {
+        let action = integration_action();
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["kind"], "integration");
+        let back: PendingAction = serde_json::from_value(json).unwrap();
+        assert_eq!(back, action);
+
+        let admin = PendingAction::DiscordAdmin(AdminPending {
+            invoker_id: 7,
+            guild_id: 2,
+            channel_id: 50,
+            perm_channel_id: 50,
+            summary: "Create category `Raids`.".into(),
+            action: crate::discord_admin::AdminAction::CreateCategory {
+                name: "Raids".into(),
+                position: None,
+            },
+        });
+        let json = serde_json::to_value(&admin).unwrap();
+        assert_eq!(json["kind"], "discord_admin");
+        let back: PendingAction = serde_json::from_value(json).unwrap();
+        assert_eq!(back, admin);
+
+        let batch = PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
+            invoker_id: 7,
+            guild_id: 2,
+            summary: "Confirm these server changes:\n1. Create category `Raids`.\n2. Create category `Ops`.".into(),
+            actions: vec![
+                AdminPending {
+                    invoker_id: 7,
+                    guild_id: 2,
+                    channel_id: 50,
+                    perm_channel_id: 50,
+                    summary: "Create category `Raids`.".into(),
+                    action: crate::discord_admin::AdminAction::CreateCategory {
+                        name: "Raids".into(),
+                        position: None,
+                    },
+                },
+                AdminPending {
+                    invoker_id: 7,
+                    guild_id: 2,
+                    channel_id: 50,
+                    perm_channel_id: 50,
+                    summary: "Create category `Ops`.".into(),
+                    action: crate::discord_admin::AdminAction::CreateCategory {
+                        name: "Ops".into(),
+                        position: None,
+                    },
+                },
+            ],
+        });
+        let json = serde_json::to_value(&batch).unwrap();
+        assert_eq!(json["kind"], "discord_admin_batch");
+        let back: PendingAction = serde_json::from_value(json).unwrap();
+        assert_eq!(back, batch);
+        assert_eq!(batch.guild_id(), 2);
+        assert_eq!(batch.invoker_id(), 7);
+        assert!(batch.is_batch());
+        assert!(!admin.is_batch());
+    }
+
+    #[test]
+    fn pending_record_serializes_invoker_id_first_for_lua() {
+        let record = PendingRecord {
+            invoker_id: 42,
+            action: integration_action(),
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            json.starts_with("{\"invoker_id\":42"),
+            "Lua take_if_invoker matches the first invoker_id: {json}"
+        );
+        let re = regex::Regex::new(r#""invoker_id":(\d+)"#).unwrap();
+        let caps = re.captures(&json).unwrap();
+        assert_eq!(&caps[1], "42");
+
+        let batch = PendingRecord {
+            invoker_id: 42,
+            action: PendingAction::DiscordAdminBatch(crate::discord_admin::AdminBatchPending {
+                invoker_id: 42,
+                guild_id: 1,
+                summary: "Confirm these server changes:\n1. A\n2. B".into(),
+                actions: vec![],
+            }),
+        };
+        let json = serde_json::to_string(&batch).unwrap();
+        assert!(
+            json.starts_with("{\"invoker_id\":42"),
+            "Lua take_if_invoker matches the first invoker_id: {json}"
+        );
+        let caps = re.captures(&json).unwrap();
+        assert_eq!(&caps[1], "42");
+    }
+
+    #[test]
+    fn admin_batch_pending_serializes_invoker_id_first() {
+        let batch = crate::discord_admin::AdminBatchPending {
+            invoker_id: 42,
+            guild_id: 1,
+            summary: "Confirm these server changes:\n1. A\n2. B".into(),
+            actions: vec![],
+        };
+        let json = serde_json::to_string(&batch).unwrap();
+        assert!(
+            json.starts_with("{\"invoker_id\":42"),
+            "AdminBatchPending keeps invoker_id first: {json}"
+        );
+    }
+
+    #[test]
+    fn legacy_pending_without_kind_does_not_parse() {
+        let legacy = r#"{"integration_id":"raidhelper","op_name":"add_signup","guild_id":1,"invoker_id":7,"summary":"Sign you up","params":{}}"#;
+        assert!(serde_json::from_str::<PendingAction>(legacy).is_err());
     }
 }

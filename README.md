@@ -6,6 +6,7 @@ Husk is a self-hosted Discord bot that chats through an OpenAI-compatible local 
 
 The bot itself is persona-agnostic — its identity is entirely the `PERSONA` you configure.
 
+
 ## Features
 
 - **Threaded conversations.** @mention the bot anywhere; it opens a thread for the exchange and tracks who said what.

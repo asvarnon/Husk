@@ -15,6 +15,7 @@ use super::confirm::{
 };
 use super::manifest::Manifest;
 use super::store::WebhookRoute;
+use crate::fetch::HttpClient;
 use crate::handler::BotData;
 use crate::perms::{self, InteractionPerms};
 use crate::tools::ToolContext;
@@ -117,12 +118,12 @@ fn ephemeral(content: impl Into<String>) -> CreateInteractionResponse {
 }
 
 pub async fn handle_integrate(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
-    if cmd.guild_id.is_none() {
+    let Some(guild) = cmd.guild_id.map(|id| id.get()) else {
         let _ = cmd
             .create_response(ctx, ephemeral("`/integrate` only works in a server."))
             .await;
         return;
-    }
+    };
     if !manage_guild(cmd) {
         let _ = cmd
             .create_response(
@@ -139,11 +140,11 @@ pub async fn handle_integrate(ctx: &Context, data: &BotData, cmd: &CommandIntera
         return;
     };
     match name {
-        "list" => list(ctx, data, cmd).await,
-        "enable" => enable(ctx, data, cmd, opts).await,
-        "disable" => disable(ctx, data, cmd, opts).await,
-        "op" => set_op(ctx, data, cmd, opts).await,
-        "webhook" => webhook(ctx, data, cmd, opts).await,
+        "list" => list(ctx, data, cmd, guild).await,
+        "enable" => enable(ctx, data, cmd, opts, guild).await,
+        "disable" => disable(ctx, data, cmd, opts, guild).await,
+        "op" => set_op(ctx, data, cmd, opts, guild).await,
+        "webhook" => webhook(ctx, data, cmd, opts, guild).await,
         _ => {
             let _ = cmd
                 .create_response(ctx, ephemeral("Unknown integrate command."))
@@ -189,8 +190,7 @@ fn find_manifest<'a>(data: &'a BotData, id: &str) -> Option<&'a Arc<Manifest>> {
     data.manifests.iter().find(|m| m.id == id)
 }
 
-async fn list(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
-    let guild = cmd.guild_id.unwrap().get();
+async fn list(ctx: &Context, data: &BotData, cmd: &CommandInteraction, guild: u64) {
     let mut lines = Vec::new();
     for manifest in &data.manifests {
         let on = data.store.is_enabled(guild, &manifest.id).await;
@@ -221,6 +221,7 @@ async fn enable(
     data: &BotData,
     cmd: &CommandInteraction,
     opts: &[serenity::all::CommandDataOption],
+    guild: u64,
 ) {
     let Some(id) = string_opt(opts, "integration") else {
         return;
@@ -241,11 +242,7 @@ async fn enable(
         return;
     }
     if manifest.secrets.is_empty() {
-        if let Err(err) = data
-            .store
-            .set_enabled(cmd.guild_id.unwrap().get(), &id, true)
-            .await
-        {
+        if let Err(err) = data.store.set_enabled(guild, &id, true).await {
             let _ = cmd
                 .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
                 .await;
@@ -277,6 +274,7 @@ async fn disable(
     data: &BotData,
     cmd: &CommandInteraction,
     opts: &[serenity::all::CommandDataOption],
+    guild: u64,
 ) {
     let Some(id) = string_opt(opts, "integration") else {
         return;
@@ -287,7 +285,6 @@ async fn disable(
             .await;
         return;
     }
-    let guild = cmd.guild_id.unwrap().get();
     if let Err(err) = data.store.set_enabled(guild, &id, false).await {
         let _ = cmd
             .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
@@ -304,6 +301,7 @@ async fn set_op(
     data: &BotData,
     cmd: &CommandInteraction,
     opts: &[serenity::all::CommandDataOption],
+    guild: u64,
 ) {
     let Some(id) = string_opt(opts, "integration") else {
         return;
@@ -326,7 +324,6 @@ async fn set_op(
             .await;
         return;
     }
-    let guild = cmd.guild_id.unwrap().get();
     if let Err(err) = data.store.set_op(guild, &id, &op, enabled).await {
         let _ = cmd
             .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
@@ -344,6 +341,7 @@ async fn webhook(
     data: &BotData,
     cmd: &CommandInteraction,
     opts: &[serenity::all::CommandDataOption],
+    guild: u64,
 ) {
     let Some(id) = string_opt(opts, "integration") else {
         return;
@@ -381,11 +379,7 @@ async fn webhook(
             .await;
         return;
     }
-    if !data
-        .store
-        .is_enabled(cmd.guild_id.unwrap().get(), &id)
-        .await
-    {
+    if !data.store.is_enabled(guild, &id).await {
         let _ = cmd
             .create_response(
                 ctx,
@@ -400,11 +394,7 @@ async fn webhook(
         channel_id: channel.get(),
         event,
     };
-    if let Err(err) = data
-        .store
-        .set_webhook(cmd.guild_id.unwrap().get(), &id, route)
-        .await
-    {
+    if let Err(err) = data.store.set_webhook(guild, &id, route).await {
         let _ = cmd
             .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
             .await;
@@ -869,7 +859,7 @@ async fn confirm_context(
     Some(cx)
 }
 
-pub fn context_from_resolved(http: reqwest::Client, resolved: perms::ResolvedPerms) -> ToolContext {
+pub fn context_from_resolved(http: HttpClient, resolved: perms::ResolvedPerms) -> ToolContext {
     let channels = resolved.channel_view();
     ToolContext {
         http,

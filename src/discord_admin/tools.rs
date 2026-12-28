@@ -2209,7 +2209,7 @@ mod tests {
 
     fn cx() -> ToolContext {
         ToolContext {
-            http: reqwest::Client::new(),
+            http: crate::fetch::test_client(),
             guild_id: Some(GuildId::new(1)),
             channel_id: ChannelId::new(50),
             perm_channel_id: ChannelId::new(50),

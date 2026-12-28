@@ -231,7 +231,7 @@ mod tests {
             llm_name: manifest.tool_name("add_signup"),
             op_name: "add_signup".into(),
             manifest,
-            executor: Arc::new(Executor::new()),
+            executor: Arc::new(Executor::new().unwrap()),
             store: IntegrationStore::memory(),
         };
         let def = tool.definition();
@@ -269,11 +269,11 @@ mod tests {
             llm_name: manifest.tool_name("get_event"),
             op_name: "get_event".into(),
             manifest,
-            executor: Arc::new(Executor::new()),
+            executor: Arc::new(Executor::new().unwrap()),
             store: IntegrationStore::memory(),
         };
         let cx = ToolContext {
-            http: reqwest::Client::new(),
+            http: crate::fetch::test_client(),
             guild_id: Some(GuildId::new(42)),
             channel_id: ChannelId::new(1),
             perm_channel_id: ChannelId::new(1),

@@ -1147,7 +1147,7 @@ mod tests {
     fn turn_one_tool_context_uses_the_new_thread_as_current_channel() {
         let parent = serenity::all::ChannelId::new(50);
         let thread = serenity::all::ChannelId::new(80);
-        let mut cx = crate::tools::ToolContext::bare(reqwest::Client::new());
+        let mut cx = crate::tools::ToolContext::bare(crate::fetch::test_client());
         cx.channel_id = parent;
         cx.perm_channel_id = parent;
 

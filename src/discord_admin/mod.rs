@@ -50,12 +50,12 @@ pub fn server_tools_command() -> CreateCommand {
 }
 
 pub async fn handle_server_tools(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
-    if cmd.guild_id.is_none() {
+    let Some(guild) = cmd.guild_id.map(|id| id.get()) else {
         let _ = cmd
             .create_response(ctx, ephemeral("`/server-tools` only works in a server."))
             .await;
         return;
-    }
+    };
     if !manage_guild(cmd) {
         let _ = cmd
             .create_response(
@@ -71,7 +71,6 @@ pub async fn handle_server_tools(ctx: &Context, data: &BotData, cmd: &CommandInt
             .await;
         return;
     };
-    let guild = cmd.guild_id.unwrap().get();
     match name {
         "enable" => {
             if let Err(err) = data.store.set_discord_admin(guild, true).await {

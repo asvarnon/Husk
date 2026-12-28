@@ -40,14 +40,13 @@ impl ExecError {
     }
 }
 
-pub fn integration_client(https_only: bool) -> reqwest::Client {
+pub fn integration_client(https_only: bool) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .https_only(https_only)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
         .build()
-        .expect("integration HTTP client")
 }
 
 pub struct Executor {
@@ -57,18 +56,18 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub fn new() -> Self {
-        Self {
-            client: integration_client(true),
+    pub fn new() -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            client: integration_client(true)?,
             allow_http: false,
-        }
+        })
     }
 
     /// Same redirect policy and timeouts, but http is allowed so tests can use a local server.
     #[cfg(test)]
     pub fn for_tests() -> Self {
         Self {
-            client: integration_client(false),
+            client: integration_client(false).expect("integration HTTP client"),
             allow_http: true,
         }
     }
@@ -76,12 +75,6 @@ impl Executor {
     #[cfg(test)]
     pub fn client(&self) -> &reqwest::Client {
         &self.client
-    }
-}
-
-impl Default for Executor {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -701,7 +694,7 @@ mod tests {
 
     fn cx(perms: Permissions) -> ToolContext {
         ToolContext {
-            http: reqwest::Client::new(),
+            http: crate::fetch::test_client(),
             guild_id: Some(GuildId::new(42)),
             channel_id: ChannelId::new(1),
             perm_channel_id: ChannelId::new(1),
@@ -848,7 +841,7 @@ mod tests {
             let _ = socket.write_all(header.as_bytes()).await;
             let _ = socket.write_all(&body).await;
         });
-        let client = integration_client(false);
+        let client = integration_client(false).unwrap();
         let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
         let err = read_body_capped(resp, 1000).await.unwrap_err();
         assert!(err.into_tool_text().contains("cut"));

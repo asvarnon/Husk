@@ -48,6 +48,10 @@ impl MemoryDedupe {
             seen: Mutex::new(HashMap::new()),
         }
     }
+
+    fn lock_seen(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.seen.lock().unwrap_or_else(|err| err.into_inner())
+    }
 }
 
 #[cfg(test)]
@@ -61,7 +65,7 @@ impl Default for MemoryDedupe {
 #[async_trait::async_trait]
 impl Dedupe for MemoryDedupe {
     async fn claim(&self, key: &str, ttl_secs: u64) -> Result<bool, String> {
-        let mut seen = self.seen.lock().expect("dedupe");
+        let mut seen = self.lock_seen();
         let now = Instant::now();
         seen.retain(|_, expiry| *expiry > now);
         if seen.contains_key(key) {
@@ -87,8 +91,12 @@ impl WindowLimiter {
         }
     }
 
+    fn lock_hits(&self) -> std::sync::MutexGuard<'_, HashMap<String, VecDeque<Instant>>> {
+        self.hits.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     pub fn allow(&self, key: &str, now: Instant) -> bool {
-        let mut hits = self.hits.lock().expect("limiter");
+        let mut hits = self.lock_hits();
         let queue = hits.entry(key.to_string()).or_default();
         while queue
             .front()
@@ -459,7 +467,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve(listener, state, limit).await;
         });
-        let client = reqwest::Client::new();
+        let client = crate::fetch::test_client();
         client
             .post(format!("http://{addr}/hooks/raidhelper/{token}"))
             .header("Authorization", header)

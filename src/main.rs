@@ -8,6 +8,7 @@ mod redis;
 mod search;
 mod tools;
 
+use anyhow::Context;
 use context_forge::distill::openai_compat::OpenAiCompatDistiller;
 use context_forge::{
     bootstrap_prompt, ChunkingDistiller, Config, ConfigLexiconScorer, ContextForge,
@@ -120,21 +121,21 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    let token = std::env::var("DISCORD_TOKEN").expect("DISCORD_TOKEN not set");
+    let token = std::env::var("DISCORD_TOKEN").context("DISCORD_TOKEN not set")?;
     // Runner-neutral config: any OpenAI-compatible backend (Ollama, llama.cpp, LM Studio, …).
     // The legacy `OLLAMA_*` names still work as aliases so existing deployments don't break.
     let llm_base_url = env_alias("LLM_BASE_URL", "OLLAMA_HOST")
         .map(|s| normalize_base_url(&s))
-        .expect("Set LLM_BASE_URL (or legacy OLLAMA_HOST)");
+        .context("Set LLM_BASE_URL (or legacy OLLAMA_HOST)")?;
     let llm_model =
-        env_alias("LLM_MODEL", "OLLAMA_MODEL").expect("Set LLM_MODEL (or legacy OLLAMA_MODEL)");
+        env_alias("LLM_MODEL", "OLLAMA_MODEL").context("Set LLM_MODEL (or legacy OLLAMA_MODEL)")?;
     // Optional bearer token for the chat endpoint (LM Studio / hosted gateways). Local runners
     // ignore it. The same key is passed to the distiller below.
     let llm_api_key = std::env::var("LLM_API_KEY")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL not set ");
+    let redis_url = std::env::var("REDIS_URL").context("REDIS_URL not set")?;
     // Optional: without SEARXNG_URL the bot runs fine, it just doesn't offer web search.
     // Treat a blank value (e.g. `SEARXNG_URL=` in .env) the same as absent.
     let searxng_url = std::env::var("SEARXNG_URL")
@@ -143,17 +144,24 @@ async fn main() -> anyhow::Result<()> {
     if searxng_url.is_none() {
         tracing::info!("SEARXNG_URL not set — web search disabled");
     }
-    let system_prompt: String = std::env::var("PERSONA").expect("No Persona set.");
+    let system_prompt: String = std::env::var("PERSONA").context("No Persona set.")?;
     // The persona lexicon is one global file. Discord default permissions can be overridden
     // per server, so `/lexicon` also requires this user id. Unset disables the command.
-    let owner_id = std::env::var("HUSK_OWNER_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<u64>()
-                .expect("HUSK_OWNER_ID must be a Discord user id")
-        });
+    let owner_id = match std::env::var("HUSK_OWNER_ID") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<u64>()
+                        .context("HUSK_OWNER_ID must be a Discord user id")?,
+                )
+            }
+        }
+        Err(_) => None,
+    };
     if owner_id.is_none() {
         tracing::warn!("HUSK_OWNER_ID is unset — /lexicon is disabled");
     }
@@ -165,7 +173,15 @@ async fn main() -> anyhow::Result<()> {
     let cf_english_lexicon = env_bool("CONTEXT_FORGE_ENGLISH_LEXICON", false);
     let cf_persona_lexicon = env_bool("CONTEXT_FORGE_PERSONA_LEXICON", true);
 
-    let http = reqwest::Client::new();
+    // Client::new() sets no request timeout. Bound the shared LLM and SearXNG
+    // client so a stalled socket cannot hang a turn. Ten redirects matches
+    // reqwest's default policy, written out so it cannot drift silently.
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .context("shared HTTP client")?;
     // Separate from `http`: that client may reach SearXNG on the LAN. Page
     // fetches use a resolver that only returns public addresses.
     let fetch_client = fetch::public_client()?;
@@ -320,7 +336,7 @@ async fn main() -> anyhow::Result<()> {
     let secrets_key = match std::env::var("HUSK_SECRETS_KEY") {
         Ok(raw) if !raw.trim().is_empty() => Some(
             integrations::parse_secrets_key(&raw)
-                .unwrap_or_else(|e| panic!("HUSK_SECRETS_KEY: {e}")),
+                .map_err(|err| anyhow::anyhow!("HUSK_SECRETS_KEY: {err}"))?,
         ),
         _ => {
             tracing::warn!("HUSK_SECRETS_KEY is unset — integration secrets cannot be saved");
@@ -339,7 +355,7 @@ async fn main() -> anyhow::Result<()> {
             parent.join("husk-integrations.json")
         });
     let store = integrations::IntegrationStore::open(state_path, secrets_key).await?;
-    let executor = Arc::new(integrations::Executor::new());
+    let executor = Arc::new(integrations::Executor::new()?);
     let webhook_addr = std::env::var("HUSK_WEBHOOK_ADDR")
         .ok()
         .map(|s| s.trim().to_string())
