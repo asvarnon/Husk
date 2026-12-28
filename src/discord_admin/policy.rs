@@ -355,10 +355,7 @@ fn join_permission_names(names: &[&str]) -> String {
         [] => "the required permission".into(),
         [one] => (*one).to_string(),
         [first, second] => format!("{first} and {second}"),
-        many => {
-            let (last, rest) = many.split_last().expect("three or more names");
-            format!("{}, and {last}", rest.join(", "))
-        }
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
     }
 }
 

@@ -1581,13 +1581,17 @@ impl MemoryWriteLimit {
             max,
         }
     }
+
+    fn lock_counts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, u32>> {
+        self.counts.lock().unwrap_or_else(|err| err.into_inner())
+    }
 }
 
 #[cfg(test)]
 #[async_trait]
 impl WriteLimit for MemoryWriteLimit {
     async fn count_write(&self, guild_id: u64) -> Result<(), String> {
-        let mut counts = self.counts.lock().expect("rate limit");
+        let mut counts = self.lock_counts();
         let entry = counts.entry(guild_id).or_insert(0);
         *entry += 1;
         if *entry > self.max {
@@ -1598,7 +1602,7 @@ impl WriteLimit for MemoryWriteLimit {
     }
 
     async fn ensure_capacity(&self, guild_id: u64, needed: u32) -> Result<(), String> {
-        let counts = self.counts.lock().expect("rate limit");
+        let counts = self.lock_counts();
         let used = counts.get(&guild_id).copied().unwrap_or(0);
         if used.saturating_add(needed) > self.max {
             Err(rate_limit_message())
@@ -1681,7 +1685,10 @@ pub async fn execute_confirmed_batch(
         }
     }
     if applied.len() == 1 {
-        Ok(applied.pop().expect("one applied step"))
+        match applied.pop() {
+            Some(only) => Ok(only),
+            None => Ok(format_completed_batch(&applied)),
+        }
     } else {
         Ok(format_completed_batch(&applied))
     }

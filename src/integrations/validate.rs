@@ -9,8 +9,9 @@ use crate::perms::parse_permission_name;
 
 pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     let mut errors = Vec::new();
-    let id_re = Regex::new(r"^[a-z0-9_]{1,32}$").expect("id regex");
-    let tool_re = Regex::new(r"^[A-Za-z0-9_-]{1,64}$").expect("tool regex");
+    let id_re = Regex::new(r"^[a-z0-9_]{1,32}$").map_err(|err| format!("id regex: {err}"))?;
+    let tool_re =
+        Regex::new(r"^[A-Za-z0-9_-]{1,64}$").map_err(|err| format!("tool regex: {err}"))?;
 
     if !id_re.is_match(&manifest.id) {
         errors.push(format!(

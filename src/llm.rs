@@ -548,7 +548,7 @@ pub async fn run_chat(
 
         if !held_admin.is_empty() && !saw_error {
             let actions: Vec<_> = held_admin.into_iter().map(|held| held.pending).collect();
-            return Ok(ChatOutput::Confirm(confirm_admin_actions(actions)));
+            return Ok(ChatOutput::Confirm(confirm_admin_actions(actions)?));
         }
         if !held_admin.is_empty() {
             for held in &held_admin {
@@ -1027,14 +1027,18 @@ fn strip_exact_blocks(content: &str, tag: &str) -> String {
     out
 }
 
-fn confirm_admin_actions(actions: Vec<crate::discord_admin::AdminPending>) -> PendingAction {
+fn confirm_admin_actions(
+    mut actions: Vec<crate::discord_admin::AdminPending>,
+) -> Result<PendingAction> {
     if actions.len() == 1 {
-        PendingAction::DiscordAdmin(actions.into_iter().next().expect("one admin write"))
-    } else {
-        let batch = crate::discord_admin::AdminBatchPending::from_actions(actions)
-            .expect("held admin writes share guild and invoker");
-        PendingAction::DiscordAdminBatch(batch)
+        let action = actions
+            .pop()
+            .ok_or_else(|| anyhow!("no admin write to confirm"))?;
+        return Ok(PendingAction::DiscordAdmin(action));
     }
+    crate::discord_admin::AdminBatchPending::from_actions(actions)
+        .map(PendingAction::DiscordAdminBatch)
+        .ok_or_else(|| anyhow!("held admin writes must share a guild and invoker"))
 }
 
 #[cfg(test)]

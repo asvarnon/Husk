@@ -231,7 +231,7 @@ mod tests {
             llm_name: manifest.tool_name("add_signup"),
             op_name: "add_signup".into(),
             manifest,
-            executor: Arc::new(Executor::new()),
+            executor: Arc::new(Executor::new().unwrap()),
             store: IntegrationStore::memory(),
         };
         let def = tool.definition();
@@ -269,7 +269,7 @@ mod tests {
             llm_name: manifest.tool_name("get_event"),
             op_name: "get_event".into(),
             manifest,
-            executor: Arc::new(Executor::new()),
+            executor: Arc::new(Executor::new().unwrap()),
             store: IntegrationStore::memory(),
         };
         let cx = ToolContext {

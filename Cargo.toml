@@ -42,3 +42,10 @@ subtle = "2.6"
 hex = "0.4"
 axum = "0.7"
 zeroize = "1"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

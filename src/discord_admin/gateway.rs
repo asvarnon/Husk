@@ -1496,6 +1496,10 @@ struct MemoryState {
 
 #[cfg(test)]
 impl MemoryGuildAdmin {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MemoryState> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     pub fn new(
         guild: GuildSnapshot,
         members: Vec<MemberSnapshot>,
@@ -1532,7 +1536,7 @@ impl MemoryGuildAdmin {
 
     pub fn with_threads(self, threads: Vec<ThreadSnapshot>) -> Self {
         {
-            let mut state = self.inner.lock().expect("memory guild");
+            let mut state = self.lock_state();
             if let Some(max_id) = threads.iter().map(|thread| thread.id).max() {
                 if max_id >= state.next_id {
                     state.next_id = max_id + 1;
@@ -1544,34 +1548,34 @@ impl MemoryGuildAdmin {
     }
 
     pub fn snapshot_channels(&self) -> Vec<ChannelSnapshot> {
-        self.inner.lock().expect("memory guild").channels.clone()
+        self.lock_state().channels.clone()
     }
 
     pub fn snapshot_threads(&self) -> Vec<ThreadSnapshot> {
-        self.inner.lock().expect("memory guild").threads.clone()
+        self.lock_state().threads.clone()
     }
 
     pub fn snapshot_roles(&self) -> Vec<RoleSnapshot> {
-        self.inner.lock().expect("memory guild").guild.roles.clone()
+        self.lock_state().guild.roles.clone()
     }
 
     pub fn last_reason(&self) -> Option<String> {
-        self.inner.lock().expect("memory guild").last_reason.clone()
+        self.lock_state().last_reason.clone()
     }
 
     pub fn with_messages(self, messages: Vec<MessageSnapshot>) -> Self {
-        self.inner.lock().expect("memory guild").messages = messages;
+        self.lock_state().messages = messages;
         self
     }
 
     pub fn with_invites(self, invites: Vec<InviteSnapshot>) -> Self {
-        self.inner.lock().expect("memory guild").invites = invites;
+        self.lock_state().invites = invites;
         self
     }
 
     pub fn with_events(self, events: Vec<ScheduledEventSnapshot>) -> Self {
         {
-            let mut state = self.inner.lock().expect("memory guild");
+            let mut state = self.lock_state();
             if let Some(max_id) = events.iter().map(|event| event.id).max() {
                 if max_id >= state.next_id {
                     state.next_id = max_id + 1;
@@ -1583,33 +1587,27 @@ impl MemoryGuildAdmin {
     }
 
     pub fn refuse_member_listing(&self) {
-        self.inner
-            .lock()
-            .expect("memory guild")
-            .refuse_member_listing = true;
+        self.lock_state().refuse_member_listing = true;
     }
 
     pub fn refuse_missing_permissions(&self) {
-        self.inner
-            .lock()
-            .expect("memory guild")
-            .refuse_missing_permissions = true;
+        self.lock_state().refuse_missing_permissions = true;
     }
 
     pub fn snapshot_members(&self) -> Vec<MemberSnapshot> {
-        self.inner.lock().expect("memory guild").members.clone()
+        self.lock_state().members.clone()
     }
 
     pub fn snapshot_messages(&self) -> Vec<MessageSnapshot> {
-        self.inner.lock().expect("memory guild").messages.clone()
+        self.lock_state().messages.clone()
     }
 
     pub fn snapshot_invites(&self) -> Vec<InviteSnapshot> {
-        self.inner.lock().expect("memory guild").invites.clone()
+        self.lock_state().invites.clone()
     }
 
     pub fn snapshot_events(&self) -> Vec<ScheduledEventSnapshot> {
-        self.inner.lock().expect("memory guild").events.clone()
+        self.lock_state().events.clone()
     }
 
     fn remember_reason(state: &mut MemoryState, reason: &str) {
@@ -1617,7 +1615,7 @@ impl MemoryGuildAdmin {
     }
 
     pub fn call_counts(&self) -> MemoryCallCounts {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         MemoryCallCounts {
             guild: state.guild_reads,
             channels: state.channel_list_reads,
@@ -1642,7 +1640,7 @@ pub struct MemoryCallCounts {
 #[async_trait]
 impl GuildAdmin for MemoryGuildAdmin {
     async fn guild(&self, guild_id: u64) -> Result<GuildSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         state.guild_reads += 1;
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -1651,7 +1649,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn member(&self, guild_id: u64, user_id: u64) -> Result<MemberSnapshot, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -1664,7 +1662,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn members(&self, guild_id: u64) -> Result<Vec<MemberSnapshot>, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -1679,7 +1677,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         guild_id: u64,
         query: &str,
     ) -> Result<Vec<MemberSnapshot>, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -1704,7 +1702,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         limit: u8,
         pinned_only: bool,
     ) -> Result<Vec<MessageSnapshot>, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.refuse_missing_permissions {
             return Err(GatewayError::missing_permissions());
         }
@@ -1723,7 +1721,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         channel_id: u64,
         message_id: u64,
     ) -> Result<MessageSnapshot, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         state
             .messages
             .iter()
@@ -1733,7 +1731,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn invites(&self, guild_id: u64) -> Result<Vec<InviteSnapshot>, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -1741,7 +1739,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn channels(&self, guild_id: u64) -> Result<Vec<ChannelSnapshot>, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         state.channel_list_reads += 1;
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -1754,7 +1752,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         guild_id: u64,
         channel_id: u64,
     ) -> Result<ChannelSnapshot, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         state
             .channels
             .iter()
@@ -1768,7 +1766,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         guild_id: u64,
         include_archived: bool,
     ) -> Result<Vec<ThreadSnapshot>, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         state.thread_list_reads += 1;
         if include_archived {
             state.archived_thread_list_reads += 1;
@@ -1789,7 +1787,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn thread(&self, guild_id: u64, thread_id: u64) -> Result<ThreadSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         state.thread_reads += 1;
         state
             .threads
@@ -1805,7 +1803,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         thread_id: u64,
         reason: &str,
     ) -> Result<ThreadSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let thread = state
             .threads
@@ -1822,7 +1820,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         req: CreateChannelRequest,
         reason: &str,
     ) -> Result<ChannelSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -1849,7 +1847,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         req: EditChannelRequest,
         reason: &str,
     ) -> Result<ChannelSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let channel = state
             .channels
@@ -1879,7 +1877,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         write: RoleWrite,
         reason: &str,
     ) -> Result<RoleSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -1908,7 +1906,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         write: RoleWrite,
         reason: &str,
     ) -> Result<RoleSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -1942,7 +1940,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         deny: serenity::all::Permissions,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let channel = state
             .channels
@@ -1964,7 +1962,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         target: OverwriteTarget,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let channel = state
             .channels
@@ -1976,7 +1974,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn delete_channel(&self, channel_id: u64, reason: &str) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let Some(index) = state.channels.iter().position(|c| c.id == channel_id) else {
             if state.threads.iter().any(|thread| thread.id == channel_id) {
@@ -2005,7 +2003,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         role_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2028,7 +2026,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         role_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2051,7 +2049,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         role_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2072,7 +2070,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         _until_unix: Option<i64>,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2089,7 +2087,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         user_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2118,7 +2116,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         message_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let message = state
             .messages
@@ -2135,7 +2133,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         message_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let message = state
             .messages
@@ -2152,7 +2150,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         message_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let before = state.messages.len();
         state
@@ -2170,7 +2168,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         req: CreateInviteRequest,
         reason: &str,
     ) -> Result<InviteSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let channel_name = state
             .channels
@@ -2196,7 +2194,7 @@ impl GuildAdmin for MemoryGuildAdmin {
     }
 
     async fn delete_invite(&self, code: &str, reason: &str) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         let before = state.invites.len();
         state.invites.retain(|invite| invite.code != code);
@@ -2213,7 +2211,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         poll: Option<&PollWrite>,
         bot_id: u64,
     ) -> Result<MessageSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         if state.refuse_missing_permissions {
             return Err(GatewayError::missing_permissions());
         }
@@ -2254,7 +2252,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         message_id: u64,
         content: &str,
     ) -> Result<MessageSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         let message = state
             .messages
             .iter_mut()
@@ -2268,7 +2266,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         &self,
         guild_id: u64,
     ) -> Result<Vec<ScheduledEventSnapshot>, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -2280,7 +2278,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         guild_id: u64,
         event_id: u64,
     ) -> Result<ScheduledEventSnapshot, GatewayError> {
-        let state = self.inner.lock().expect("memory guild");
+        let state = self.lock_state();
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
         }
@@ -2298,7 +2296,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         req: CreateEventRequest,
         reason: &str,
     ) -> Result<ScheduledEventSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2337,7 +2335,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         req: EditEventRequest,
         reason: &str,
     ) -> Result<ScheduledEventSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2384,7 +2382,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         event_id: u64,
         reason: &str,
     ) -> Result<(), GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));
@@ -2404,7 +2402,7 @@ impl GuildAdmin for MemoryGuildAdmin {
         req: CreateThreadRequest,
         reason: &str,
     ) -> Result<ThreadSnapshot, GatewayError> {
-        let mut state = self.inner.lock().expect("memory guild");
+        let mut state = self.lock_state();
         Self::remember_reason(&mut state, reason);
         if state.guild.id != guild_id {
             return Err(GatewayError("unknown guild".into()));

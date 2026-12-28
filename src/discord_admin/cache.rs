@@ -39,15 +39,20 @@ impl CachingGuildAdmin {
         }
     }
 
+    /// A poisoned snapshot lock still holds the last map. Keep serving it.
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, SnapshotCache> {
+        self.cache.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn remember_threads(&self, guild_id: u64, threads: &[ThreadSnapshot]) {
-        let mut cache = self.cache.lock().expect("admin snapshot cache");
+        let mut cache = self.lock_cache();
         for thread in threads {
             cache.threads.insert((guild_id, thread.id), thread.clone());
         }
     }
 
     fn invalidate_threads(&self, guild_id: u64) {
-        let mut cache = self.cache.lock().expect("admin snapshot cache");
+        let mut cache = self.lock_cache();
         cache.active_threads.remove(&guild_id);
         cache.all_threads.remove(&guild_id);
         cache
@@ -59,40 +64,20 @@ impl CachingGuildAdmin {
 #[async_trait]
 impl GuildAdmin for CachingGuildAdmin {
     async fn guild(&self, guild_id: u64) -> Result<GuildSnapshot, GatewayError> {
-        if let Some(guild) = self
-            .cache
-            .lock()
-            .expect("admin snapshot cache")
-            .guilds
-            .get(&guild_id)
-            .cloned()
-        {
+        if let Some(guild) = self.lock_cache().guilds.get(&guild_id).cloned() {
             return Ok(guild);
         }
         let guild = self.inner.guild(guild_id).await?;
-        self.cache
-            .lock()
-            .expect("admin snapshot cache")
-            .guilds
-            .insert(guild_id, guild.clone());
+        self.lock_cache().guilds.insert(guild_id, guild.clone());
         Ok(guild)
     }
 
     async fn member(&self, guild_id: u64, user_id: u64) -> Result<MemberSnapshot, GatewayError> {
-        if let Some(member) = self
-            .cache
-            .lock()
-            .expect("admin snapshot cache")
-            .members
-            .get(&(guild_id, user_id))
-            .cloned()
-        {
+        if let Some(member) = self.lock_cache().members.get(&(guild_id, user_id)).cloned() {
             return Ok(member);
         }
         let member = self.inner.member(guild_id, user_id).await?;
-        self.cache
-            .lock()
-            .expect("admin snapshot cache")
+        self.lock_cache()
             .members
             .insert((guild_id, user_id), member.clone());
         Ok(member)
@@ -132,20 +117,11 @@ impl GuildAdmin for CachingGuildAdmin {
     }
 
     async fn channels(&self, guild_id: u64) -> Result<Vec<ChannelSnapshot>, GatewayError> {
-        if let Some(channels) = self
-            .cache
-            .lock()
-            .expect("admin snapshot cache")
-            .channels
-            .get(&guild_id)
-            .cloned()
-        {
+        if let Some(channels) = self.lock_cache().channels.get(&guild_id).cloned() {
             return Ok(channels);
         }
         let channels = self.inner.channels(guild_id).await?;
-        self.cache
-            .lock()
-            .expect("admin snapshot cache")
+        self.lock_cache()
             .channels
             .insert(guild_id, channels.clone());
         Ok(channels)
@@ -157,9 +133,7 @@ impl GuildAdmin for CachingGuildAdmin {
         channel_id: u64,
     ) -> Result<ChannelSnapshot, GatewayError> {
         if let Some(channel) = self
-            .cache
-            .lock()
-            .expect("admin snapshot cache")
+            .lock_cache()
             .channels
             .get(&guild_id)
             .and_then(|channels| channels.iter().find(|channel| channel.id == channel_id))
@@ -176,7 +150,7 @@ impl GuildAdmin for CachingGuildAdmin {
         include_archived: bool,
     ) -> Result<Vec<ThreadSnapshot>, GatewayError> {
         {
-            let cache = self.cache.lock().expect("admin snapshot cache");
+            let cache = self.lock_cache();
             if include_archived {
                 if let Some(threads) = cache.all_threads.get(&guild_id) {
                     return Ok(threads.clone());
@@ -193,7 +167,7 @@ impl GuildAdmin for CachingGuildAdmin {
         }
         let threads = self.inner.threads(guild_id, include_archived).await?;
         self.remember_threads(guild_id, &threads);
-        let mut cache = self.cache.lock().expect("admin snapshot cache");
+        let mut cache = self.lock_cache();
         if include_archived {
             cache.all_threads.insert(guild_id, threads.clone());
             cache.active_threads.insert(
@@ -212,9 +186,7 @@ impl GuildAdmin for CachingGuildAdmin {
 
     async fn thread(&self, guild_id: u64, thread_id: u64) -> Result<ThreadSnapshot, GatewayError> {
         if let Some(thread) = self
-            .cache
-            .lock()
-            .expect("admin snapshot cache")
+            .lock_cache()
             .threads
             .get(&(guild_id, thread_id))
             .cloned()
@@ -222,9 +194,7 @@ impl GuildAdmin for CachingGuildAdmin {
             return Ok(thread);
         }
         let thread = self.inner.thread(guild_id, thread_id).await?;
-        self.cache
-            .lock()
-            .expect("admin snapshot cache")
+        self.lock_cache()
             .threads
             .insert((guild_id, thread_id), thread.clone());
         Ok(thread)
