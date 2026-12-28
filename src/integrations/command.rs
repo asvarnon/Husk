@@ -15,6 +15,7 @@ use super::confirm::{
 };
 use super::manifest::Manifest;
 use super::store::WebhookRoute;
+use crate::fetch::HttpClient;
 use crate::handler::BotData;
 use crate::perms::{self, InteractionPerms};
 use crate::tools::ToolContext;
@@ -858,7 +859,7 @@ async fn confirm_context(
     Some(cx)
 }
 
-pub fn context_from_resolved(http: reqwest::Client, resolved: perms::ResolvedPerms) -> ToolContext {
+pub fn context_from_resolved(http: HttpClient, resolved: perms::ResolvedPerms) -> ToolContext {
     let channels = resolved.channel_view();
     ToolContext {
         http,

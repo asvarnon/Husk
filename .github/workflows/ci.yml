@@ -17,6 +17,13 @@ env:
   RUSTFLAGS: -Dwarnings
 
 jobs:
+  boundaries:
+    name: boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/check-boundaries.sh
+
   fmt:
     name: cargo fmt
     runs-on: ubuntu-latest

@@ -2,6 +2,7 @@
 
 use regex::Regex;
 use std::collections::BTreeSet;
+use url::Url;
 
 use super::manifest::*;
 use super::project::{template_pointers, validate_pointer};
@@ -57,7 +58,7 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
 }
 
 fn validate_base_url(raw: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("base_url: {e}"))?;
+    let url = Url::parse(raw).map_err(|e| format!("base_url: {e}"))?;
     if url.scheme() != "https" {
         return Err("base_url must be https".into());
     }

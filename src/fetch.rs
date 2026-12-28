@@ -17,6 +17,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+// Named here so `src/integrations/` can hold a client without spelling `reqwest`.
+pub(crate) type HttpClient = Client;
+
 /// Default cap on returned text. Local context windows are small; the env var
 /// `HUSK_FETCH_MAX_CHARS` can raise or lower this within the startup clamp.
 pub const DEFAULT_MAX_CHARS: usize = 28_000;
