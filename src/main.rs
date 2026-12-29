@@ -1,3 +1,4 @@
+mod config;
 mod discord_admin;
 mod fetch;
 mod handler;
@@ -9,6 +10,7 @@ mod search;
 mod tools;
 
 use anyhow::Context;
+use config::StartupConfig;
 use context_forge::distill::openai_compat::OpenAiCompatDistiller;
 use context_forge::{
     bootstrap_prompt, ChunkingDistiller, Config, ConfigLexiconScorer, ContextForge,
@@ -39,80 +41,29 @@ const DISTILL_CHUNK_CHARS: usize = 8_000;
 // headroom rather than failing and retrying next sweep (Husk issue #4).
 const DISTILL_TIMEOUT_SECS: u64 = 600;
 
-/// First of `primary` then `alias` that is set and non-blank (trimmed). Lets the runner-neutral
-/// `LLM_*` names take precedence while keeping the legacy `OLLAMA_*` names working.
-fn env_alias(primary: &str, alias: &str) -> Option<String> {
-    [primary, alias]
-        .into_iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|v| v.trim().to_string())
-        .find(|v| !v.is_empty())
+enum Mode {
+    Run,
+    Check,
 }
 
-/// Trim whitespace and trailing slashes from a configured base URL so that
-/// `{base}/chat/completions` composes cleanly. The base URL is the full OpenAI
-/// base *including* the version path — `.../v1` for OpenAI/Ollama/llama-server,
-/// `.../api/paas/v4` for Z.ai (GLM) — exactly as an OpenAI SDK's `baseURL`
-/// expects. Husk appends only `/chat/completions`; it does not assume `/v1`.
-fn normalize_base_url(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_string()
-}
-
-/// Integer env var, clamped to `min..=max`. Blank, missing, unparsable, and
-/// out-of-range values use `default` and log a warning when the value was set.
-fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
-    match std::env::var(name) {
-        Ok(value) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return default;
-            }
-            match trimmed.parse::<usize>() {
-                Ok(n) if (min..=max).contains(&n) => n,
-                Ok(n) => {
-                    tracing::warn!(
-                        name,
-                        value = n,
-                        default,
-                        min,
-                        max,
-                        "env var out of range; using default"
-                    );
-                    default
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        name,
-                        value = trimmed,
-                        default,
-                        "invalid integer env var; using default"
-                    );
-                    default
-                }
-            }
-        }
-        Err(_) => default,
+fn mode_from_args() -> anyhow::Result<Mode> {
+    let mut args = std::env::args().skip(1);
+    let Some(arg) = args.next() else {
+        return Ok(Mode::Run);
+    };
+    if arg == "--check" && args.next().is_none() {
+        Ok(Mode::Check)
+    } else {
+        anyhow::bail!("usage: husk [--check]")
     }
 }
 
-fn env_bool(name: &str, default: bool) -> bool {
-    match std::env::var(name) {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            "" => default,
-            other => {
-                tracing::warn!(
-                    name,
-                    value = other,
-                    default,
-                    "invalid boolean env var; using default"
-                );
-                default
-            }
-        },
-        Err(_) => default,
-    }
+fn preflight() -> anyhow::Result<()> {
+    let _config = StartupConfig::from_env()?;
+    let manifests = integrations::load_builtin().map_err(|err| anyhow::anyhow!(err))?;
+    integrations::Executor::new()?;
+    tracing::info!(manifests = manifests.len(), "startup check passed");
+    Ok(())
 }
 
 #[tokio::main]
@@ -121,57 +72,31 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    let token = std::env::var("DISCORD_TOKEN").context("DISCORD_TOKEN not set")?;
-    // Runner-neutral config: any OpenAI-compatible backend (Ollama, llama.cpp, LM Studio, …).
-    // The legacy `OLLAMA_*` names still work as aliases so existing deployments don't break.
-    let llm_base_url = env_alias("LLM_BASE_URL", "OLLAMA_HOST")
-        .map(|s| normalize_base_url(&s))
-        .context("Set LLM_BASE_URL (or legacy OLLAMA_HOST)")?;
-    let llm_model =
-        env_alias("LLM_MODEL", "OLLAMA_MODEL").context("Set LLM_MODEL (or legacy OLLAMA_MODEL)")?;
-    // Optional bearer token for the chat endpoint (LM Studio / hosted gateways). Local runners
-    // ignore it. The same key is passed to the distiller below.
-    let llm_api_key = std::env::var("LLM_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let redis_url = std::env::var("REDIS_URL").context("REDIS_URL not set")?;
-    // Optional: without SEARXNG_URL the bot runs fine, it just doesn't offer web search.
-    // Treat a blank value (e.g. `SEARXNG_URL=` in .env) the same as absent.
-    let searxng_url = std::env::var("SEARXNG_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    if searxng_url.is_none() {
-        tracing::info!("SEARXNG_URL not set — web search disabled");
+    match mode_from_args()? {
+        Mode::Check => preflight(),
+        Mode::Run => run(StartupConfig::from_env()?).await,
     }
-    let system_prompt: String = std::env::var("PERSONA").context("No Persona set.")?;
-    // The persona lexicon is one global file. Discord default permissions can be overridden
-    // per server, so `/lexicon` also requires this user id. Unset disables the command.
-    let owner_id = match std::env::var("HUSK_OWNER_ID") {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(
-                    trimmed
-                        .parse::<u64>()
-                        .context("HUSK_OWNER_ID must be a Discord user id")?,
-                )
-            }
-        }
-        Err(_) => None,
-    };
-    if owner_id.is_none() {
-        tracing::warn!("HUSK_OWNER_ID is unset — /lexicon is disabled");
-    }
+}
 
-    let lexicon_path: Option<PathBuf> = std::env::var("LEXICON_CONFIG")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let cf_english_lexicon = env_bool("CONTEXT_FORGE_ENGLISH_LEXICON", false);
-    let cf_persona_lexicon = env_bool("CONTEXT_FORGE_PERSONA_LEXICON", true);
+async fn run(config: StartupConfig) -> anyhow::Result<()> {
+    let StartupConfig {
+        token,
+        llm_base_url,
+        llm_model,
+        llm_api_key,
+        redis_url,
+        searxng_url,
+        system_prompt,
+        owner_id,
+        lexicon_path,
+        cf_english_lexicon,
+        cf_persona_lexicon,
+        fetch_max_chars,
+        db_path,
+        secrets_key,
+        state_path,
+        webhook_addr,
+    } = config;
 
     // Client::new() sets no request timeout. Bound the shared LLM and SearXNG
     // client so a stalled socket cannot hang a turn. Ten redirects matches
@@ -185,20 +110,8 @@ async fn main() -> anyhow::Result<()> {
     // Separate from `http`: that client may reach SearXNG on the LAN. Page
     // fetches use a resolver that only returns public addresses.
     let fetch_client = fetch::public_client()?;
-    let fetch_max_chars = env_usize(
-        "HUSK_FETCH_MAX_CHARS",
-        fetch::DEFAULT_MAX_CHARS,
-        1_000,
-        100_000,
-    );
 
     // Long-term memory store (context-forge). Durable path on the host running the bot.
-    let db_path = std::env::var("CONTEXT_FORGE_DB").unwrap_or_else(|_| {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        format!("{home}/.context-forge/discord.db")
-    });
     let db_path_buf = PathBuf::from(&db_path);
     if let Some(parent) = db_path_buf.parent() {
         std::fs::create_dir_all(parent)?;
@@ -333,33 +246,8 @@ async fn main() -> anyhow::Result<()> {
         .into_iter()
         .map(Arc::new)
         .collect::<Vec<_>>();
-    let secrets_key = match std::env::var("HUSK_SECRETS_KEY") {
-        Ok(raw) if !raw.trim().is_empty() => Some(
-            integrations::parse_secrets_key(&raw)
-                .map_err(|err| anyhow::anyhow!("HUSK_SECRETS_KEY: {err}"))?,
-        ),
-        _ => {
-            tracing::warn!("HUSK_SECRETS_KEY is unset — integration secrets cannot be saved");
-            None
-        }
-    };
-    let state_path = std::env::var("HUSK_STATE_PATH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let parent = PathBuf::from(&db_path)
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            parent.join("husk-integrations.json")
-        });
     let store = integrations::IntegrationStore::open(state_path, secrets_key).await?;
     let executor = Arc::new(integrations::Executor::new()?);
-    let webhook_addr = std::env::var("HUSK_WEBHOOK_ADDR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     let data = Arc::new(BotData {
         redis: redis_state.clone(),
@@ -449,59 +337,4 @@ async fn main() -> anyhow::Result<()> {
     client.start().await?;
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_bare_url_unchanged() {
-        assert_eq!(
-            normalize_base_url("http://localhost:8080"),
-            "http://localhost:8080"
-        );
-    }
-
-    #[test]
-    fn normalize_strips_trailing_slash() {
-        assert_eq!(
-            normalize_base_url("http://localhost:8080/"),
-            "http://localhost:8080"
-        );
-    }
-
-    #[test]
-    fn normalize_preserves_v1_version_path() {
-        // The version segment is part of the base URL and must NOT be stripped.
-        assert_eq!(
-            normalize_base_url("http://localhost:8080/v1"),
-            "http://localhost:8080/v1"
-        );
-    }
-
-    #[test]
-    fn normalize_preserves_version_path_and_strips_only_trailing_slash() {
-        assert_eq!(
-            normalize_base_url("https://api.openai.com/v1/"),
-            "https://api.openai.com/v1"
-        );
-    }
-
-    #[test]
-    fn normalize_preserves_non_v1_version_path() {
-        // Z.ai (GLM) serves on /api/paas/v4 — no /v1 anywhere.
-        assert_eq!(
-            normalize_base_url("https://api.z.ai/api/paas/v4"),
-            "https://api.z.ai/api/paas/v4"
-        );
-    }
-
-    #[test]
-    fn normalize_trims_whitespace() {
-        assert_eq!(
-            normalize_base_url("  http://localhost:11434  "),
-            "http://localhost:11434"
-        );
-    }
 }

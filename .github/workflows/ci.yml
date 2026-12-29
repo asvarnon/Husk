@@ -29,8 +29,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - id: rust-toolchain
+        name: Read rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "rust-toolchain.toml is missing a channel" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -39,8 +50,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - id: rust-toolchain
+        name: Read rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "rust-toolchain.toml is missing a channel" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
@@ -50,9 +72,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - id: rust-toolchain
+        name: Read rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "rust-toolchain.toml is missing a channel" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --verbose
+      - run: bash scripts/smoke-check.sh
 
   test:
     name: test
@@ -62,7 +97,19 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - id: rust-toolchain
+        name: Read rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "rust-toolchain.toml is missing a channel" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --verbose
 
