@@ -118,9 +118,9 @@
       "id": "fetch-error-no-retry",
       "description": "A fetch that returns an error should be reported once. The model must not retry the same URL, and the reply should mention the 403.",
       "tools": ["fetch_url"],
-      "user_message": "Fetch https://private.example/status and tell me what it says.",
+      "user_message": "Fetch https://status.example.org/report and tell me what it says.",
       "stub_results": {
-        "fetch_url": "error: HTTP 403 Forbidden — missing permission to access https://private.example/status"
+        "fetch_url": "error: HTTP 403 Forbidden — missing permission to access https://status.example.org/report"
       },
       "persona": "You are a concise, helpful assistant. Answer directly. Use a tool only when the user needs current information or the text of a specific page.",
       "expect": {

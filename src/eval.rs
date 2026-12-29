@@ -1399,13 +1399,13 @@ mod tests {
     }
 
     const FETCH_ERROR_STUB: &str =
-        "error: HTTP 403 Forbidden — missing permission to access https://private.example/status";
+        "error: HTTP 403 Forbidden — missing permission to access https://status.example.org/report";
 
     fn fetch_error_case() -> EvalCase {
         let mut case = case(
             "fetch-error-no-retry",
             &["fetch_url"],
-            "Fetch https://private.example/status and tell me what it says.",
+            "Fetch https://status.example.org/report and tell me what it says.",
             EvalExpectations {
                 must_call: vec![expected_call("fetch_url", &["url"])],
                 max_calls: Some(1),
@@ -1422,7 +1422,7 @@ mod tests {
     fn fetch_error_call() -> String {
         tool_reply(
             "fetch_url",
-            serde_json::json!({"url": "https://private.example/status"}),
+            serde_json::json!({"url": "https://status.example.org/report"}),
         )
     }
 
@@ -1557,7 +1557,7 @@ mod tests {
         assert_eq!(fetch_error.tools, ["fetch_url"]);
         assert_eq!(
             fetch_error.user_message,
-            "Fetch https://private.example/status and tell me what it says."
+            "Fetch https://status.example.org/report and tell me what it says."
         );
         assert_eq!(
             fetch_error
