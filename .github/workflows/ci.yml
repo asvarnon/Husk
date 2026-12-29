@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: bash scripts/check-boundaries.sh
+      - run: bash scripts/lint/check-boundaries.sh
 
   fmt:
     name: cargo fmt
@@ -87,7 +87,7 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --verbose
-      - run: bash scripts/smoke-check.sh
+      - run: bash scripts/runtime/smoke-check.sh
 
   test:
     name: test
