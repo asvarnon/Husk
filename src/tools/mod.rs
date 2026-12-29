@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serenity::all::{ChannelId, GuildId, Permissions, RoleId, UserId};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::perms::ChannelView;
@@ -188,6 +189,7 @@ pub struct ToolSet {
     tools: Vec<Arc<dyn Tool>>,
     extra_guidance: Option<String>,
     unhandled_observer: Option<UnhandledCallObserver>,
+    round: Arc<AtomicUsize>,
 }
 
 impl ToolSet {
@@ -196,7 +198,17 @@ impl ToolSet {
             tools: Vec::new(),
             extra_guidance: None,
             unhandled_observer: None,
+            round: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Marks the start of one LLM tool-call batch. Eval stubs share [`Self::round_clock`].
+    pub fn begin_tool_round(&self) {
+        self.round.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn round_clock(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.round)
     }
 
     pub fn set_extra_guidance(&mut self, text: String) {

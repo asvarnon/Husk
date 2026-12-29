@@ -17,6 +17,23 @@ pub use actions::{
     execute_confirmed, execute_confirmed_batch, AdminBatchPending, AdminPending, RedisWriteLimit,
     ADMIN_BATCH_MAX,
 };
+pub(crate) use policy::discord_timestamp_f;
+pub(crate) use tools::{is_admin_tool_name, schema_tool};
+
+/// Dummy Confirm payload for eval write stubs. The action is never executed.
+pub(crate) fn stub_admin_pending(summary: String) -> AdminPending {
+    AdminPending {
+        invoker_id: 1,
+        guild_id: 1,
+        channel_id: 1,
+        perm_channel_id: 1,
+        summary,
+        action: actions::AdminAction::CreateCategory {
+            name: "eval".into(),
+            position: None,
+        },
+    }
+}
 pub use gateway::{GuildAdmin, SerenityGuildAdmin};
 pub use tools::register_tools;
 

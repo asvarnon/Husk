@@ -453,6 +453,7 @@ pub async fn run_chat(
             tool_calls = tool_calls.len(),
             "LLM requested tool calls"
         );
+        tools.begin_tool_round();
 
         let mut slots = Vec::new();
         let mut held_admin: Vec<HeldAdminWrite> = Vec::new();

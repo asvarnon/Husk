@@ -76,7 +76,7 @@ impl AdminToolKind {
         AdminToolKind::CreateThread,
     ];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             AdminToolKind::ListChannels => "discord_list_channels",
             AdminToolKind::ListRoles => "discord_list_roles",
@@ -104,7 +104,7 @@ impl AdminToolKind {
         }
     }
 
-    fn write(self) -> bool {
+    pub(crate) fn write(self) -> bool {
         !matches!(
             self,
             AdminToolKind::ListChannels
@@ -117,7 +117,7 @@ impl AdminToolKind {
         )
     }
 
-    fn required(self) -> Permissions {
+    pub(crate) fn required(self) -> Permissions {
         match self {
             AdminToolKind::ListChannels
             | AdminToolKind::ListRoles
@@ -1838,6 +1838,54 @@ pub async fn register_tools(
     }
     if let Some(note) = unavailable_server_tools_note(cx, deps.store.as_ref()).await {
         tools.set_extra_guidance(note);
+    }
+}
+
+/// Schema-only production tool. Eval wraps this so the model sees the real
+/// JSON definition. `call` is unused: the eval stub records the invocation
+/// and never contacts Discord.
+pub(crate) fn schema_tool(name: &str) -> Option<std::sync::Arc<dyn Tool>> {
+    let kind = AdminToolKind::ALL
+        .into_iter()
+        .find(|kind| kind.name() == name)?;
+    Some(std::sync::Arc::new(SchemaAdminTool { kind }))
+}
+
+pub(crate) fn is_admin_tool_name(name: &str) -> bool {
+    AdminToolKind::ALL.iter().any(|kind| kind.name() == name)
+}
+
+struct SchemaAdminTool {
+    kind: AdminToolKind,
+}
+
+#[async_trait]
+impl Tool for SchemaAdminTool {
+    fn name(&self) -> &str {
+        self.kind.name()
+    }
+
+    fn definition(&self) -> Value {
+        definition(self.kind)
+    }
+
+    fn access(&self) -> Access {
+        if self.kind.write() {
+            Access::Admin
+        } else {
+            Access::Read
+        }
+    }
+
+    fn required(&self) -> Permissions {
+        self.kind.required()
+    }
+
+    async fn call(&self, _cx: &ToolContext, _args: Value) -> ToolOutcome {
+        ToolOutcome::Result(format!(
+            "error: {} schema tool is not callable",
+            self.kind.name()
+        ))
     }
 }
 
