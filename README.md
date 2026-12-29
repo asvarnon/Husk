@@ -92,7 +92,7 @@ Built-in TOML manifests, Raid-Helper first, are enabled per guild with `/integra
 
 ## Development
 
-Run `bash scripts/verify.sh` before opening a PR. Build instructions, the local Discord loop, and where new checks belong are in [Development](docs/development.md). The coverage map and the live `husk --eval` harness are in [Verification](docs/verification.md).
+Run `bash scripts/verify.sh` before opening a PR. Build instructions, the local Discord loop, and where new checks belong are in [Development](docs/development.md). The coverage map and the live `husk --eval` harness are in [Verification](docs/verification.md). When running locally, `set -a; source .env; set +a` only needs to run once per terminal session, and again after editing `.env`, before `cargo run` or `cargo run -- --eval ...`.
 
 ## License
 

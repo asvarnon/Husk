@@ -52,7 +52,7 @@ HUSK_STATE_PATH=./data/husk-integrations.json
 
 Create that directory first (`mkdir -p data`).
 
-4. Husk reads environment variables directly and does not auto-load `.env`. Validate `.env` first with `--check`, then start:
+4. Husk reads environment variables directly and does not auto-load `.env`. Run `set -a; source .env; set +a` once per terminal session, and again after editing `.env`, before `cargo run` or `cargo run -- --eval ...`. Validate `.env` first with `--check`, then start:
 
 ```bash
 set -a; source .env; set +a; cargo run -- --check

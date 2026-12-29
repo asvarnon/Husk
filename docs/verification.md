@@ -22,7 +22,7 @@
 husk --eval evals/cases.json --runs 3 --out evals/results/run.json
 ```
 
-Required environment: `LLM_BASE_URL` (or `OLLAMA_HOST`) and `LLM_MODEL` (or `OLLAMA_MODEL`). Optional: `LLM_API_KEY`, and `PERSONA` when a case does not set its own. A missing `PERSONA` uses a short helpful-assistant default. `DISCORD_TOKEN` and `REDIS_URL` are not read.
+Required environment: `LLM_BASE_URL` (or `OLLAMA_HOST`) and `LLM_MODEL` (or `OLLAMA_MODEL`). Optional: `LLM_API_KEY`, and `PERSONA` when a case does not set its own. A missing `PERSONA` uses a short helpful-assistant default. `DISCORD_TOKEN` and `REDIS_URL` are not read. When those values come from `.env`, run `set -a; source .env; set +a` once per terminal session, and again after editing `.env`, before `husk --eval` or `cargo run -- --eval ...`.
 
 Each case runs `--runs` times (default 1) through the real chat loop. Offered tools use the production `web_search` and `fetch_url` JSON schemas and return canned text. The run does not contact SearXNG, the public web, Redis, or Discord. The process logs a summary with `tracing::info!` and exits 1 unless every case passes every run (`pass_pow_k`). `--out` creates parent directories and writes the pretty-printed report. `evals/results/` is gitignored.
 
