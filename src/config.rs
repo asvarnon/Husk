@@ -1,4 +1,5 @@
 //! Startup settings. Normal startup and `--check` both call [`StartupConfig::from_env`].
+//! `husk --eval` uses [`EvalEndpoint`], which reads only the LLM settings.
 
 use anyhow::Context;
 use std::net::SocketAddr;
@@ -151,6 +152,39 @@ impl StartupConfig {
             secrets_key,
             state_path,
             webhook_addr,
+        })
+    }
+}
+
+/// LLM settings for `husk --eval`. Discord and Redis are not read.
+pub(crate) struct EvalEndpoint {
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+    pub(crate) api_key: Option<String>,
+}
+
+impl EvalEndpoint {
+    pub(crate) fn from_env() -> anyhow::Result<Self> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_vars(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let base_url = match env_alias(&get, "LLM_BASE_URL", "OLLAMA_HOST") {
+            Some(value) => normalize_base_url(&value),
+            None => anyhow::bail!("Set LLM_BASE_URL (or legacy OLLAMA_HOST)"),
+        };
+        check_url(&base_url, "LLM_BASE_URL", &["http", "https"])?;
+        let model = match env_alias(&get, "LLM_MODEL", "OLLAMA_MODEL") {
+            Some(value) => value,
+            None => anyhow::bail!("Set LLM_MODEL (or legacy OLLAMA_MODEL)"),
+        };
+        let api_key = get("LLM_API_KEY")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        Ok(Self {
+            base_url,
+            model,
+            api_key,
         })
     }
 }
@@ -363,6 +397,43 @@ mod tests {
         vars.insert("HUSK_OWNER_ID".to_string(), "notanumber".to_string());
         let err = parse_err(&vars);
         assert!(err.contains("HUSK_OWNER_ID"), "{err}");
+    }
+
+    #[test]
+    fn eval_endpoint_does_not_require_discord_or_redis() {
+        let vars = HashMap::from([
+            (
+                "LLM_BASE_URL".to_string(),
+                "http://127.0.0.1:8080/v1/".to_string(),
+            ),
+            ("LLM_MODEL".to_string(), "husk-model".to_string()),
+            ("LLM_API_KEY".to_string(), " secret ".to_string()),
+        ]);
+        let endpoint = EvalEndpoint::from_vars(|key| vars.get(key).cloned()).expect("endpoint");
+        assert_eq!(endpoint.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(endpoint.model, "husk-model");
+        assert_eq!(endpoint.api_key.as_deref(), Some("secret"));
+
+        let mut alias = vars;
+        alias.remove("LLM_BASE_URL");
+        alias.remove("LLM_MODEL");
+        alias.insert(
+            "OLLAMA_HOST".to_string(),
+            "http://127.0.0.1:11434/v1/".to_string(),
+        );
+        alias.insert("OLLAMA_MODEL".to_string(), "legacy".to_string());
+        let endpoint = EvalEndpoint::from_vars(|key| alias.get(key).cloned()).expect("alias");
+        assert_eq!(endpoint.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(endpoint.model, "legacy");
+
+        let missing = HashMap::<String, String>::new();
+        let err = match EvalEndpoint::from_vars(|key| missing.get(key).cloned()) {
+            Ok(_) => panic!("expected eval endpoint to fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("LLM_BASE_URL"), "{err}");
+        assert!(!err.contains("DISCORD_TOKEN"), "{err}");
+        assert!(!err.contains("REDIS_URL"), "{err}");
     }
 
     #[test]

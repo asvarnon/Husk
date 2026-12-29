@@ -467,6 +467,10 @@ pub async fn run_chat(
                 Ok(value) => value,
                 Err(_) => {
                     saw_error = true;
+                    tools.note_unhandled_call(
+                        &call.function.name,
+                        &serde_json::Value::String(call.function.arguments.clone()),
+                    );
                     log_tool_rejection(&call.function.name, "invalid_json");
                     slots.push(tool_message(
                         &call.id,

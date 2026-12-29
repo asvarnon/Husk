@@ -1,5 +1,6 @@
 mod config;
 mod discord_admin;
+mod eval;
 mod fetch;
 mod handler;
 mod integrations;
@@ -41,21 +42,86 @@ const DISTILL_CHUNK_CHARS: usize = 8_000;
 // headroom rather than failing and retrying next sweep (Husk issue #4).
 const DISTILL_TIMEOUT_SECS: u64 = 600;
 
+const USAGE: &str = "usage: husk [--check | --eval <cases.json> [--runs N] [--out <report.json>]]";
+
+#[derive(Debug)]
 enum Mode {
     Run,
     Check,
+    Eval {
+        cases: PathBuf,
+        runs: u32,
+        out: Option<PathBuf>,
+    },
 }
 
 fn mode_from_args() -> anyhow::Result<Mode> {
-    let mut args = std::env::args().skip(1);
-    let Some(arg) = args.next() else {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_mode(&args)
+}
+
+fn parse_mode(args: &[String]) -> anyhow::Result<Mode> {
+    if args.is_empty() {
         return Ok(Mode::Run);
-    };
-    if arg == "--check" && args.next().is_none() {
-        Ok(Mode::Check)
-    } else {
-        anyhow::bail!("usage: husk [--check]")
     }
+    if args.len() == 1 && args[0] == "--check" {
+        return Ok(Mode::Check);
+    }
+    if args[0] == "--eval" {
+        return parse_eval(&args[1..]);
+    }
+    anyhow::bail!("{USAGE}")
+}
+
+fn parse_eval(args: &[String]) -> anyhow::Result<Mode> {
+    let mut rest = args.iter();
+    let Some(cases) = rest.next() else {
+        anyhow::bail!("{USAGE}");
+    };
+    if cases.starts_with('-') {
+        anyhow::bail!("{USAGE}");
+    }
+    let mut runs = 1u32;
+    let mut out = None;
+    let mut saw_runs = false;
+    let mut saw_out = false;
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--runs" => {
+                if saw_runs {
+                    anyhow::bail!("--runs was given more than once");
+                }
+                saw_runs = true;
+                let Some(raw) = rest.next() else {
+                    anyhow::bail!("{USAGE}");
+                };
+                let parsed = raw.parse::<u32>().ok().filter(|value| *value > 0);
+                let Some(parsed) = parsed else {
+                    anyhow::bail!("--runs must be a positive integer");
+                };
+                runs = parsed;
+            }
+            "--out" => {
+                if saw_out {
+                    anyhow::bail!("--out was given more than once");
+                }
+                saw_out = true;
+                let Some(path) = rest.next() else {
+                    anyhow::bail!("{USAGE}");
+                };
+                if path.starts_with('-') {
+                    anyhow::bail!("{USAGE}");
+                }
+                out = Some(PathBuf::from(path.as_str()));
+            }
+            _ => anyhow::bail!("{USAGE}"),
+        }
+    }
+    Ok(Mode::Eval {
+        cases: PathBuf::from(cases.as_str()),
+        runs,
+        out,
+    })
 }
 
 fn preflight() -> anyhow::Result<()> {
@@ -75,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
     match mode_from_args()? {
         Mode::Check => preflight(),
         Mode::Run => run(StartupConfig::from_env()?).await,
+        Mode::Eval { cases, runs, out } => eval::run_from_env(&cases, runs, out).await,
     }
 }
 
@@ -337,4 +404,70 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
     client.start().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().copied().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn no_args_runs() {
+        assert!(matches!(parse_mode(&[]).expect("mode"), Mode::Run));
+    }
+
+    #[test]
+    fn check_mode() {
+        assert!(matches!(
+            parse_mode(&args(&["--check"])).expect("mode"),
+            Mode::Check
+        ));
+    }
+
+    #[test]
+    fn eval_flags_in_either_order() {
+        let forward = parse_mode(&args(&[
+            "--eval",
+            "evals/cases.json",
+            "--runs",
+            "3",
+            "--out",
+            "evals/results/run.json",
+        ]))
+        .expect("eval");
+        let swapped = parse_mode(&args(&[
+            "--eval",
+            "evals/cases.json",
+            "--out",
+            "evals/results/run.json",
+            "--runs",
+            "3",
+        ]))
+        .expect("eval");
+        for mode in [forward, swapped] {
+            match mode {
+                Mode::Eval { cases, runs, out } => {
+                    assert_eq!(cases, PathBuf::from("evals/cases.json"));
+                    assert_eq!(runs, 3);
+                    assert_eq!(out, Some(PathBuf::from("evals/results/run.json")));
+                }
+                Mode::Run | Mode::Check => panic!("expected eval mode"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_flag_includes_usage() {
+        let err = parse_mode(&args(&["--bogus"])).expect_err("usage");
+        assert!(err.to_string().contains(USAGE), "{err}");
+    }
+
+    #[test]
+    fn runs_must_be_positive() {
+        let err = parse_mode(&args(&["--eval", "cases.json", "--runs", "0"])).expect_err("runs");
+        assert!(err.to_string().contains("--runs"), "{err}");
+    }
 }

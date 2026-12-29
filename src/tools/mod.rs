@@ -180,9 +180,14 @@ pub trait Tool: Send + Sync {
     async fn call(&self, cx: &ToolContext, args: serde_json::Value) -> ToolOutcome;
 }
 
+/// Records a tool call that never reached a [`Tool::call`] implementation.
+/// Eval uses this for unknown names and arguments that were not valid JSON.
+pub type UnhandledCallObserver = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
+
 pub struct ToolSet {
     tools: Vec<Arc<dyn Tool>>,
     extra_guidance: Option<String>,
+    unhandled_observer: Option<UnhandledCallObserver>,
 }
 
 impl ToolSet {
@@ -190,11 +195,24 @@ impl ToolSet {
         Self {
             tools: Vec::new(),
             extra_guidance: None,
+            unhandled_observer: None,
         }
     }
 
     pub fn set_extra_guidance(&mut self, text: String) {
         self.extra_guidance = Some(text);
+    }
+
+    /// Called for tool names that are not in this set, and for arguments that
+    /// are not JSON. Known tools record themselves inside `call`.
+    pub fn set_unhandled_observer(&mut self, observer: UnhandledCallObserver) {
+        self.unhandled_observer = Some(observer);
+    }
+
+    pub fn note_unhandled_call(&self, name: &str, args: &serde_json::Value) {
+        if let Some(observer) = &self.unhandled_observer {
+            observer(name, args);
+        }
     }
 
     pub fn extra_guidance(&self) -> Option<&str> {
@@ -235,6 +253,7 @@ impl ToolSet {
         args: serde_json::Value,
     ) -> ToolOutcome {
         let Some(tool) = self.get(name) else {
+            self.note_unhandled_call(name, &args);
             return ToolOutcome::Result(format!("error: unknown tool '{name}'"));
         };
         tool.call(cx, args).await
