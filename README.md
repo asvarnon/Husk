@@ -106,7 +106,7 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `HUSK_OWNER_ID` | Optional. Discord user id allowed to run `/lexicon`. Unset disables the command. |
 | `HUSK_SECRETS_KEY` | Optional. 32-byte base64 or hex key for integration secrets. Required before `/integrate` can save a key. |
 | `HUSK_STATE_PATH` | Optional. JSON file for per-guild integration settings. Defaults beside `CONTEXT_FORGE_DB`. |
-| `HUSK_WEBHOOK_ADDR` | Optional. `host:port` for inbound webhooks. Unset disables the listener. |
+| `HUSK_WEBHOOK_ADDR` | Optional. `ip:port` socket address for inbound webhooks (e.g. `127.0.0.1:8787`). Unset disables the listener. |
 | `DEV_GUILD_ID` | Optional. Register slash commands to this guild only, so they appear in seconds. Unset registers globally (~1 hour). See [Local development & testing](#local-development--testing). |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
 | `CONTEXT_FORGE_PERSONA_LEXICON` | Optional. `true` enables Husk's persona/domain scorer from `LEXICON_CONFIG`. Defaults to `true`. |
@@ -255,9 +255,10 @@ HUSK_STATE_PATH=./data/husk-integrations.json
 
 Create that directory first (`mkdir -p data`).
 
-4. Husk reads environment variables directly and does not auto-load `.env`. Start it with:
+4. Husk reads environment variables directly and does not auto-load `.env`. Validate `.env` first with `--check`, then start:
 
 ```bash
+set -a; source .env; set +a; cargo run -- --check
 set -a; source .env; set +a; cargo run
 ```
 
