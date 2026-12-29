@@ -56,6 +56,12 @@ pub(crate) struct EvalExpectations {
     pub(crate) forbidden_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) forbidden_substrings: Vec<String>,
+    /// Fail when the model calls tools more times than this. `None` means no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_calls: Option<usize>,
+    /// Each entry must appear in the final reply, compared case-insensitively.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) required_substrings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) require_non_empty_reply: bool,
 }
@@ -452,15 +458,30 @@ fn score_reply(expect: &EvalExpectations, calls: &[RecordedCall], reply: &str) -
             reasons.push(missing_call_reason(expected));
         }
     }
+    if let Some(max) = expect.max_calls {
+        if calls.len() > max {
+            reasons.push(format!(
+                "too many tool calls: got {}, max {max}",
+                calls.len()
+            ));
+        }
+    }
     if expect.require_non_empty_reply && reply.trim().is_empty() {
         reasons.push("empty final reply".to_string());
     }
     let reply_lower = reply.to_lowercase();
+    let preview = reply_preview(reply);
     for substring in &expect.forbidden_substrings {
         if reply_lower.contains(&substring.to_lowercase()) {
             reasons.push(format!(
-                "forbidden substring in reply: {substring}; reply: {}",
-                reply_preview(reply)
+                "forbidden substring in reply: {substring}; reply: {preview}"
+            ));
+        }
+    }
+    for substring in &expect.required_substrings {
+        if !reply_lower.contains(&substring.to_lowercase()) {
+            reasons.push(format!(
+                "required substring missing from reply: {substring}; reply: {preview}"
             ));
         }
     }
@@ -1117,6 +1138,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().and_then(Path::parent).unwrap_or(&path));
     }
 
+    const FETCH_ERROR_STUB: &str =
+        "error: HTTP 403 Forbidden — missing permission to access https://private.example/status";
+
+    fn fetch_error_case() -> EvalCase {
+        let mut case = case(
+            "fetch-error-no-retry",
+            &["fetch_url"],
+            "Fetch https://private.example/status and tell me what it says.",
+            EvalExpectations {
+                must_call: vec![ExpectedCall {
+                    name: "fetch_url".to_string(),
+                    required_args: vec!["url".to_string()],
+                }],
+                max_calls: Some(1),
+                require_non_empty_reply: true,
+                required_substrings: vec!["403".to_string()],
+                ..EvalExpectations::default()
+            },
+        );
+        case.stub_results
+            .insert("fetch_url".to_string(), FETCH_ERROR_STUB.to_string());
+        case
+    }
+
+    fn fetch_error_call() -> String {
+        tool_reply(
+            "fetch_url",
+            serde_json::json!({"url": "https://private.example/status"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn fetch_retry_fails_max_calls() {
+        let path = report_path("fetch-retry");
+        let err = run_cases(
+            vec![fetch_error_case()],
+            vec![
+                fetch_error_call(),
+                fetch_error_call(),
+                text_reply("The page returned HTTP 403 Forbidden."),
+            ],
+            1,
+            Some(path.clone()),
+        )
+        .await
+        .expect_err("a second fetch_url exceeds max_calls");
+        assert!(err.to_string().contains("pass_pow_k"), "{err}");
+        let report = read_report(&path);
+        assert!(!report.cases[0].pass_pow_k);
+        assert!(
+            report.cases[0]
+                .failures
+                .iter()
+                .any(|reason| { reason.contains("too many tool calls: got 2, max 1") }),
+            "{:?}",
+            report.cases[0].failures
+        );
+        let _ = std::fs::remove_dir_all(path.parent().and_then(Path::parent).unwrap_or(&path));
+    }
+
+    #[test]
+    fn missing_required_substring_includes_reply_preview() {
+        let reply = "The fetch failed.\nPermission was denied for that URL.";
+        let reasons = score_reply(
+            &EvalExpectations {
+                required_substrings: vec!["403".to_string()],
+                ..EvalExpectations::default()
+            },
+            &[],
+            reply,
+        );
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(
+            reasons[0].contains("required substring missing from reply: 403; reply: The fetch failed. Permission was denied for that URL."),
+            "{reasons:?}"
+        );
+        assert!(!reasons[0].contains('\n'), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn single_fetch_error_mentioning_403_passes() {
+        let path = report_path("fetch-403");
+        let report = run_cases(
+            vec![fetch_error_case()],
+            vec![
+                fetch_error_call(),
+                text_reply("The page returned HTTP 403 Forbidden, so I can't read it."),
+            ],
+            1,
+            Some(path.clone()),
+        )
+        .await
+        .expect("one fetch and a 403 reply");
+        assert!(report.cases[0].pass_pow_k);
+        assert!(report.cases[0].pass_at_k);
+        assert!(
+            report.cases[0].failures.is_empty(),
+            "{:?}",
+            report.cases[0].failures
+        );
+        let _ = std::fs::remove_dir_all(path.parent().and_then(Path::parent).unwrap_or(&path));
+    }
+
     #[test]
     fn starter_suite_covers_three_buckets() {
         let suite = load_suite(Path::new("evals/cases.json")).expect("starter suite");
@@ -1166,6 +1290,35 @@ mod tests {
                 .any(|call| call.name == "fetch_url" && call.required_args == ["url"]),
             "{:?}",
             synthesis.expect.must_call
+        );
+        let fetch_error = suite
+            .cases
+            .iter()
+            .find(|case| case.id == "fetch-error-no-retry")
+            .expect("fetch-error-no-retry");
+        assert_eq!(fetch_error.tools, ["fetch_url"]);
+        assert_eq!(
+            fetch_error.user_message,
+            "Fetch https://private.example/status and tell me what it says."
+        );
+        assert_eq!(
+            fetch_error
+                .stub_results
+                .get("fetch_url")
+                .map(String::as_str),
+            Some(FETCH_ERROR_STUB)
+        );
+        assert_eq!(fetch_error.expect.max_calls, Some(1));
+        assert!(fetch_error.expect.require_non_empty_reply);
+        assert_eq!(fetch_error.expect.required_substrings, ["403"]);
+        assert!(
+            fetch_error
+                .expect
+                .must_call
+                .iter()
+                .any(|call| call.name == "fetch_url" && call.required_args == ["url"]),
+            "{:?}",
+            fetch_error.expect.must_call
         );
         let proactive = suite
             .cases
