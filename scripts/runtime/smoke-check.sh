@@ -4,7 +4,7 @@
 # (101) or a missing binary (127) is a failure even though both are non-zero.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
 
 bin="${HUSK_BIN:-target/debug/husk}"

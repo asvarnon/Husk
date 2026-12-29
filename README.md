@@ -106,7 +106,7 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `HUSK_OWNER_ID` | Optional. Discord user id allowed to run `/lexicon`. Unset disables the command. |
 | `HUSK_SECRETS_KEY` | Optional. 32-byte base64 or hex key for integration secrets. Required before `/integrate` can save a key. |
 | `HUSK_STATE_PATH` | Optional. JSON file for per-guild integration settings. Defaults beside `CONTEXT_FORGE_DB`. |
-| `HUSK_WEBHOOK_ADDR` | Optional. `host:port` for inbound webhooks. Unset disables the listener. |
+| `HUSK_WEBHOOK_ADDR` | Optional. `ip:port` socket address for inbound webhooks (e.g. `127.0.0.1:8787`). Unset disables the listener. |
 | `DEV_GUILD_ID` | Optional. Register slash commands to this guild only, so they appear in seconds. Unset registers globally (~1 hour). See [Local development & testing](#local-development--testing). |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
 | `CONTEXT_FORGE_PERSONA_LEXICON` | Optional. `true` enables Husk's persona/domain scorer from `LEXICON_CONFIG`. Defaults to `true`. |
@@ -218,6 +218,20 @@ cargo build --release
 
 The Docker image stays on Debian trixie in both stages. The ONNX Runtime build used by embeddings needs glibc 2.38; bookworm is too old and the binary fails to load.
 
+## Development & Verification
+
+Run `bash scripts/verify.sh` before opening a PR. That is the check contributors and agents use locally. It formats, runs Clippy, checks architecture boundaries, runs the tests, builds with the lockfile, and smoke-checks the binary.
+
+Scripts are grouped by what they inspect:
+
+- `scripts/lint/` holds lint and code-structure checks. `scripts/lint/check-boundaries.sh` is the architecture-boundary grep.
+- `scripts/runtime/` holds checks against the compiled binary. `scripts/runtime/smoke-check.sh` runs `husk --check` in a clean environment.
+- `scripts/verify.sh` is the single entrypoint. It runs the ladder in order and stops at the first failure.
+
+Add cases to an existing script when a new feature fits that same check. Add a new script under the matching layer only when it needs different setup or has to run on its own, and wire fast offline checks into `scripts/verify.sh`.
+
+Which subsystem each check covers, and what still needs a live Discord, Redis, or LLM process, is in [docs/verification.md](docs/verification.md).
+
 ## Local development & testing
 
 Use a separate Discord application and a test server. Do not point a development bot at a production guild.
@@ -241,9 +255,10 @@ HUSK_STATE_PATH=./data/husk-integrations.json
 
 Create that directory first (`mkdir -p data`).
 
-4. Husk reads environment variables directly and does not auto-load `.env`. Start it with:
+4. Husk reads environment variables directly and does not auto-load `.env`. Validate `.env` first with `--check`, then start:
 
 ```bash
+set -a; source .env; set +a; cargo run -- --check
 set -a; source .env; set +a; cargo run
 ```
 
