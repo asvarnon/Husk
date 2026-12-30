@@ -22,6 +22,7 @@ const MAX_ADMIN_BATCH: usize = crate::discord_admin::ADMIN_BATCH_MAX;
 // the model has already gathered, so an over-eager model produces a reply instead of erroring
 // the user out. Normal replies finish in 1-2 rounds; eager reasoning models (e.g. GLM-5.2) can
 // fan out many exploratory searches, so this leaves several free rounds before the forced answer.
+
 const MAX_TOOL_ROUNDS: usize = 6;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
