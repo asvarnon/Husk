@@ -28,6 +28,7 @@ const WEB_SEARCH_STUB: &str = "eval stub: web_search recorded. No live search wa
 const FETCH_URL_STUB: &str = "eval stub: fetch_url recorded. No page was fetched.";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EvalSuite {
     pub(crate) cases: Vec<EvalCase>,
 }
@@ -35,6 +36,7 @@ pub(crate) struct EvalSuite {
 /// One prior turn in a multi-turn eval. `role` matches [`StoredMessage`]:
 /// `user`, `assistant`, or `event` for a Confirm / Cancel log.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EvalMessage {
     pub(crate) role: String,
     pub(crate) content: String,
@@ -43,6 +45,7 @@ pub(crate) struct EvalMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EvalCase {
     pub(crate) id: String,
     pub(crate) description: String,
@@ -58,14 +61,16 @@ pub(crate) struct EvalCase {
     /// Per-tool canned output. A missing name keeps the generic eval stub.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) stub_results: BTreeMap<String, String>,
-    /// When true, write stubs return canned text so the chat loop can continue.
-    /// Default false: Discord admin writes stop for Confirm, matching production.
+    /// When true, ConfirmWrite stubs return canned text so the chat loop can continue.
+    /// Default false: ConfirmWrite tools stop for Confirm, matching production.
+    /// AutoWrite tools always return canned text.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) continue_after_writes: bool,
     pub(crate) expect: EvalExpectations,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EvalExpectations {
     /// Each entry must be matched by one recorded call whose `required_args` are non-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -85,7 +90,7 @@ pub(crate) struct EvalExpectations {
     pub(crate) required_substrings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) require_non_empty_reply: bool,
-    /// Fail a plain reply. Production write tools stop the turn for Confirm.
+    /// Fail a plain reply. Production ConfirmWrite tools stop the turn for Confirm.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) expect_confirm: bool,
     /// Named tools must all land in one LLM tool-call round.
@@ -101,6 +106,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExpectedCall {
     pub(crate) name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -185,24 +191,21 @@ impl Tool for RecordingStubTool {
         self.inner.access()
     }
 
+    fn access_for(&self, args: &serde_json::Value) -> Access {
+        self.inner.access_for(args)
+    }
+
     async fn call(&self, _cx: &ToolContext, args: serde_json::Value) -> ToolOutcome {
         let name = self.inner.name().to_string();
         let round = self.round.load(Ordering::SeqCst);
         push_call(&self.log, &name, args.clone(), round);
-        if is_write_access(self.inner.access()) && !self.continue_after_writes {
+        if self.inner.access_for(&args).needs_confirm() && !self.continue_after_writes {
             return ToolOutcome::NeedsConfirmation(PendingAction::DiscordAdmin(
                 crate::discord_admin::stub_admin_pending(write_summary(&name, &args)),
             ));
         }
         ToolOutcome::Result(canned_result(&name, &self.stub_results))
     }
-}
-
-fn is_write_access(access: Access) -> bool {
-    matches!(
-        access,
-        Access::WriteSelf | Access::WriteOthers | Access::Admin
-    )
 }
 
 fn write_summary(name: &str, args: &serde_json::Value) -> String {
@@ -1066,7 +1069,18 @@ mod tests {
         assert_eq!(create.name(), real_create.name());
         assert_eq!(create.definition(), real_create.definition());
         assert_eq!(create.access(), real_create.access());
-        assert_eq!(create.access(), Access::Admin);
+        assert_eq!(create.access(), Access::AutoWrite);
+
+        let delete = stub_for(
+            "discord_delete_channel",
+            Arc::new(Mutex::new(Vec::new())),
+            &client,
+            Arc::new(BTreeMap::new()),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            false,
+        )
+        .expect("delete channel stub");
+        assert_eq!(delete.access(), Access::ConfirmWrite);
     }
 
     #[tokio::test]
@@ -1618,7 +1632,7 @@ mod tests {
         assert_eq!(batch.expect.min_calls_in_one_round, Some(3));
         assert_eq!(
             batch.expect.require_single_round_for,
-            ["discord_create_channel"]
+            ["discord_delete_channel"]
         );
         let grounding = suite
             .cases
@@ -1664,10 +1678,10 @@ mod tests {
         );
     }
 
-    fn channel_write(name: &str) -> (&'static str, serde_json::Value) {
+    fn channel_delete(name: &str) -> (&'static str, serde_json::Value) {
         (
-            "discord_create_channel",
-            serde_json::json!({"name": name, "kind": "text"}),
+            "discord_delete_channel",
+            serde_json::json!({"channel": name}),
         )
     }
 
@@ -1675,32 +1689,32 @@ mod tests {
         EvalExpectations {
             must_call: vec![
                 ExpectedCall {
-                    name: "discord_create_channel".to_string(),
+                    name: "discord_delete_channel".to_string(),
                     required_arg_values: BTreeMap::from([(
-                        "name".to_string(),
+                        "channel".to_string(),
                         "alpha".to_string(),
                     )]),
                     ..ExpectedCall::default()
                 },
                 ExpectedCall {
-                    name: "discord_create_channel".to_string(),
+                    name: "discord_delete_channel".to_string(),
                     required_arg_values: BTreeMap::from([(
-                        "name".to_string(),
+                        "channel".to_string(),
                         "bravo".to_string(),
                     )]),
                     ..ExpectedCall::default()
                 },
                 ExpectedCall {
-                    name: "discord_create_channel".to_string(),
+                    name: "discord_delete_channel".to_string(),
                     required_arg_values: BTreeMap::from([(
-                        "name".to_string(),
+                        "channel".to_string(),
                         "charlie".to_string(),
                     )]),
                     ..ExpectedCall::default()
                 },
             ],
             expect_confirm: true,
-            require_single_round_for: vec!["discord_create_channel".to_string()],
+            require_single_round_for: vec!["discord_delete_channel".to_string()],
             min_calls_in_one_round: Some(3),
             ..EvalExpectations::default()
         }
@@ -1710,10 +1724,10 @@ mod tests {
     async fn history_event_messages_reach_the_llm_payload() {
         let mut eval_case = case(
             "history-event",
-            &["discord_create_channel"],
-            "now create raid-chat",
+            &["discord_delete_channel"],
+            "now delete scratch",
             EvalExpectations {
-                must_call: vec![expected_call("discord_create_channel", &["name", "kind"])],
+                must_call: vec![expected_call("discord_delete_channel", &["channel"])],
                 expect_confirm: true,
                 ..EvalExpectations::default()
             },
@@ -1733,8 +1747,8 @@ mod tests {
         let (result, bodies) = run_cases_capture(
             vec![eval_case],
             vec![tool_reply(
-                "discord_create_channel",
-                serde_json::json!({"name": "raid-chat", "kind": "text"}),
+                "discord_delete_channel",
+                serde_json::json!({"channel": "scratch"}),
             )],
             1,
             None,
@@ -1746,7 +1760,7 @@ mod tests {
         assert!(body.contains("Austin: create the Raid Lead role"), "{body}");
         assert!(body.contains("discord_confirm_button"), "{body}");
         assert!(body.contains("Cancelled."), "{body}");
-        assert!(body.contains("now create raid-chat"), "{body}");
+        assert!(body.contains("now delete scratch"), "{body}");
         assert!(
             !body.contains("\"role\":\"system\",\"content\":\"Cancelled"),
             "{body}"
@@ -1773,14 +1787,14 @@ mod tests {
         let report = run_cases(
             vec![case(
                 "batch-independent-writes",
-                &["discord_create_channel"],
-                "Create three text channels: alpha, bravo, and charlie.",
+                &["discord_delete_channel"],
+                "Delete the channels named alpha, bravo, and charlie.",
                 batch_expect(),
             )],
             vec![tool_replies(&[
-                channel_write("alpha"),
-                channel_write("bravo"),
-                channel_write("charlie"),
+                channel_delete("alpha"),
+                channel_delete("bravo"),
+                channel_delete("charlie"),
             ])],
             1,
             Some(path.clone()),
@@ -1796,8 +1810,8 @@ mod tests {
         let path = report_path("batch-split");
         let mut eval_case = case(
             "batch-independent-writes",
-            &["discord_create_channel"],
-            "Create three text channels: alpha, bravo, and charlie.",
+            &["discord_delete_channel"],
+            "Delete the channels named alpha, bravo, and charlie.",
             batch_expect(),
         );
         eval_case.continue_after_writes = true;
@@ -1806,18 +1820,18 @@ mod tests {
             vec![eval_case],
             vec![
                 tool_reply(
-                    "discord_create_channel",
-                    serde_json::json!({"name": "alpha", "kind": "text"}),
+                    "discord_delete_channel",
+                    serde_json::json!({"channel": "alpha"}),
                 ),
                 tool_reply(
-                    "discord_create_channel",
-                    serde_json::json!({"name": "bravo", "kind": "text"}),
+                    "discord_delete_channel",
+                    serde_json::json!({"channel": "bravo"}),
                 ),
                 tool_reply(
-                    "discord_create_channel",
-                    serde_json::json!({"name": "charlie", "kind": "text"}),
+                    "discord_delete_channel",
+                    serde_json::json!({"channel": "charlie"}),
                 ),
-                text_reply("Created the three channels."),
+                text_reply("Deleted the three channels."),
             ],
             1,
             Some(path.clone()),
@@ -1848,26 +1862,35 @@ mod tests {
                 ]),
                 ..ExpectedCall::default()
             }],
-            expect_confirm: true,
+            expect_confirm: false,
+            require_non_empty_reply: true,
             required_substrings: vec!["<t:".to_string()],
             ..EvalExpectations::default()
         };
         let path = report_path("id-pass");
+        let mut pass_case = case(
+            "read-before-write-id-grounding",
+            &["discord_manage_event"],
+            "Move Raid Night to 2027-01-01T21:00:00Z.",
+            expect.clone(),
+        );
+        pass_case.stub_results.insert(
+            "discord_manage_event".to_string(),
+            "Updated event `Raid Night` (`987654321098765432`) <t:1798830000:F>.".to_string(),
+        );
         let report = run_cases(
-            vec![case(
-                "read-before-write-id-grounding",
-                &["discord_manage_event"],
-                "Move Raid Night to 2027-01-01T21:00:00Z.",
-                expect.clone(),
-            )],
-            vec![tool_reply(
-                "discord_manage_event",
-                serde_json::json!({
-                    "action": "edit",
-                    "event": "987654321098765432",
-                    "start_time": "2027-01-01T21:00:00Z"
-                }),
-            )],
+            vec![pass_case],
+            vec![
+                tool_reply(
+                    "discord_manage_event",
+                    serde_json::json!({
+                        "action": "edit",
+                        "event": "987654321098765432",
+                        "start_time": "2027-01-01T21:00:00Z"
+                    }),
+                ),
+                text_reply("Moved Raid Night to <t:1798830000:F>."),
+            ],
             1,
             Some(path.clone()),
         )
@@ -1884,14 +1907,17 @@ mod tests {
                 "Move Raid Night to 2027-01-01T21:00:00Z.",
                 expect,
             )],
-            vec![tool_reply(
-                "discord_manage_event",
-                serde_json::json!({
-                    "action": "edit",
-                    "event": "CHANNEL_ID",
-                    "start_time": "2027-01-01T21:00:00Z"
-                }),
-            )],
+            vec![
+                tool_reply(
+                    "discord_manage_event",
+                    serde_json::json!({
+                        "action": "edit",
+                        "event": "CHANNEL_ID",
+                        "start_time": "2027-01-01T21:00:00Z"
+                    }),
+                ),
+                text_reply("Could not find that event."),
+            ],
             1,
             Some(path.clone()),
         )
@@ -1908,5 +1934,62 @@ mod tests {
             report.cases[0].failures
         );
         let _ = std::fs::remove_dir_all(path.parent().and_then(Path::parent).unwrap_or(&path));
+    }
+
+    #[tokio::test]
+    async fn auto_write_stub_returns_text_and_confirm_write_stops() {
+        let client = crate::fetch::test_client();
+        let cx = ToolContext::bare(client.clone());
+        let create = stub_for(
+            "discord_create_channel",
+            Arc::new(Mutex::new(Vec::new())),
+            &client,
+            Arc::new(BTreeMap::new()),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            false,
+        )
+        .expect("create stub");
+        match create
+            .call(
+                &cx,
+                serde_json::json!({"name": "raid-chat", "kind": "text"}),
+            )
+            .await
+        {
+            ToolOutcome::Result(text) => {
+                assert!(text.contains("discord_create_channel"), "{text}")
+            }
+            ToolOutcome::NeedsConfirmation(_) => panic!("AutoWrite stub asked for confirm"),
+        }
+
+        let delete = stub_for(
+            "discord_delete_channel",
+            Arc::new(Mutex::new(Vec::new())),
+            &client,
+            Arc::new(BTreeMap::new()),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            false,
+        )
+        .expect("delete stub");
+        match delete
+            .call(&cx, serde_json::json!({"channel": "scratch"}))
+            .await
+        {
+            ToolOutcome::NeedsConfirmation(_) => {}
+            ToolOutcome::Result(text) => panic!("ConfirmWrite stub returned {text}"),
+        }
+    }
+
+    #[test]
+    fn eval_schemas_reject_unknown_fields() {
+        let suite = r#"{"cases":[],"extra":true}"#;
+        assert!(serde_json::from_str::<EvalSuite>(suite).is_err());
+        let case =
+            r#"{"id":"x","description":"d","tools":[],"user_message":"hi","expect":{},"typo":1}"#;
+        assert!(serde_json::from_str::<EvalCase>(case).is_err());
+        let expect = r#"{"must_cal":[]}"#;
+        assert!(serde_json::from_str::<EvalExpectations>(expect).is_err());
+        let call = r#"{"name":"web_search","required_arg":["query"]}"#;
+        assert!(serde_json::from_str::<ExpectedCall>(call).is_err());
     }
 }

@@ -455,3 +455,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Guild opt-in is isolated: enabling Discord tools in one server never
+/// enables them in another.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn discord_admin_opt_in_is_guild_scoped(
+            enabled in prop::collection::btree_set(1u64..40, 0..8),
+            probe in 1u64..40,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let store = IntegrationStore::memory();
+                for guild in &enabled {
+                    store
+                        .set_discord_admin(*guild, true)
+                        .await
+                        .expect("enable guild");
+                }
+                for guild in 1u64..40 {
+                    let on = store.discord_admin_enabled(guild).await;
+                    prop_assert_eq!(on, enabled.contains(&guild));
+                }
+                prop_assert_eq!(
+                    store.discord_admin_enabled(probe).await,
+                    enabled.contains(&probe)
+                );
+                Ok(())
+            })?;
+        }
+    }
+}

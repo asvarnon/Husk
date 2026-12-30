@@ -24,9 +24,33 @@ pub use web_search::WebSearchTool;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
+    /// Routine Discord creates and edits. `call` applies them immediately.
+    AutoWrite,
+    /// Destructive or security-sensitive Discord writes. `call` stops for Confirm.
+    ConfirmWrite,
     WriteSelf,
     WriteOthers,
     Admin,
+}
+
+impl Access {
+    /// True when this access class changes Discord or an integration.
+    pub fn is_write(self) -> bool {
+        !matches!(self, Access::Read)
+    }
+
+    /// True when `run_chat` must hold the write for a Discord Confirm button.
+    pub fn needs_confirm(self) -> bool {
+        matches!(
+            self,
+            Access::ConfirmWrite | Access::WriteSelf | Access::WriteOthers | Access::Admin
+        )
+    }
+
+    /// True when Discord admin Confirm batching applies to this tool.
+    pub fn is_confirm_write(self) -> bool {
+        matches!(self, Access::ConfirmWrite)
+    }
 }
 
 /// Integration write waiting for Confirm. Parameters are already bound.
@@ -100,6 +124,10 @@ impl Tool for OfferedTool {
         self.inner.access()
     }
 
+    fn access_for(&self, args: &serde_json::Value) -> Access {
+        self.inner.access_for(args)
+    }
+
     fn required(&self) -> Permissions {
         self.inner.required()
     }
@@ -169,6 +197,10 @@ pub trait Tool: Send + Sync {
     #[allow(dead_code)]
     fn access(&self) -> Access {
         Access::Read
+    }
+    /// Access for one invocation. Mixed tools override this from the arguments.
+    fn access_for(&self, _args: &serde_json::Value) -> Access {
+        self.access()
     }
     #[allow(dead_code)]
     fn required(&self) -> Permissions {
@@ -249,13 +281,9 @@ impl ToolSet {
 
     /// True when this turn is offering a tool that changes Discord or an integration.
     pub fn advertises_write(&self, cx: &ToolContext) -> bool {
-        self.tools.iter().any(|tool| {
-            tool.advertise(cx)
-                && matches!(
-                    tool.access(),
-                    Access::WriteSelf | Access::WriteOthers | Access::Admin
-                )
-        })
+        self.tools
+            .iter()
+            .any(|tool| tool.advertise(cx) && tool.access().is_write())
     }
 
     pub async fn dispatch(
@@ -410,5 +438,57 @@ mod pending_tests {
     fn legacy_pending_without_kind_does_not_parse() {
         let legacy = r#"{"integration_id":"raidhelper","op_name":"add_signup","guild_id":1,"invoker_id":7,"summary":"Sign you up","params":{}}"#;
         assert!(serde_json::from_str::<PendingAction>(legacy).is_err());
+    }
+}
+
+/// Property checks for the 3-tier Discord access classes used by Confirm routing.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn access_strategy() -> impl Strategy<Value = Access> {
+        prop_oneof![
+            Just(Access::Read),
+            Just(Access::AutoWrite),
+            Just(Access::ConfirmWrite),
+            Just(Access::WriteSelf),
+            Just(Access::WriteOthers),
+            Just(Access::Admin),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn access_tiers_route_confirm_and_batching(access in access_strategy()) {
+            match access {
+                Access::Read => {
+                    prop_assert!(!access.is_write());
+                    prop_assert!(!access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                }
+                Access::AutoWrite => {
+                    prop_assert!(access.is_write());
+                    prop_assert!(!access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                }
+                Access::ConfirmWrite => {
+                    prop_assert!(access.is_write());
+                    prop_assert!(access.needs_confirm());
+                    prop_assert!(access.is_confirm_write());
+                }
+                Access::WriteSelf | Access::WriteOthers | Access::Admin => {
+                    prop_assert!(access.is_write());
+                    prop_assert!(access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                }
+            }
+        }
     }
 }

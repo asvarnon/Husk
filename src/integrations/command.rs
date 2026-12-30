@@ -577,7 +577,7 @@ pub async fn handle_component(ctx: &Context, data: &BotData, component: &Compone
                 token,
                 user_id,
                 guild_id.get(),
-                record.action.summary(),
+                &record.action,
             )
             .await;
         }
@@ -594,12 +594,10 @@ async fn confirm_discord_admin(
     token: &str,
     user_id: u64,
     guild_id: u64,
-    summary: &str,
+    action: &crate::tools::PendingAction,
 ) {
-    if let Err(err) = component.defer(ctx).await {
-        tracing::warn!("confirm defer failed: {err}");
-        return;
-    }
+    let summary = action.summary();
+    acknowledge_applying(ctx, component, confirm_action_count(action)).await;
     let taken = take(data, token, user_id).await;
     let TakeResult::Taken(record) = taken else {
         let expired = "That confirmation expired or was already used.";
@@ -614,6 +612,24 @@ async fn confirm_discord_admin(
         record_history_outcome(data, component.channel_id.get(), Some(summary), expired).await;
         return;
     };
+    let verified =
+        match crate::discord_admin::VerifiedConfirm::verify(&record.action, user_id, guild_id) {
+            Ok(proof) => proof,
+            Err(err) => {
+                let content = clip_discord(&err.into_tool_text());
+                let _ = component
+                    .edit_response(
+                        ctx,
+                        EditInteractionResponse::new()
+                            .content(&content)
+                            .components(Vec::new()),
+                    )
+                    .await;
+                record_history_outcome(data, component.channel_id.get(), Some(summary), &content)
+                    .await;
+                return;
+            }
+        };
     let actions = match record.action {
         crate::tools::PendingAction::DiscordAdmin(pending) => vec![pending],
         crate::tools::PendingAction::DiscordAdminBatch(batch) => batch.actions,
@@ -621,7 +637,7 @@ async fn confirm_discord_admin(
     };
     let gateway = crate::discord_admin::SerenityGuildAdmin::new(ctx.http.clone());
     let limit = crate::discord_admin::RedisWriteLimit {
-        redis: data.redis.as_ref(),
+        redis: data.redis.clone(),
     };
     let bot_id = ctx.cache.current_user().id.get();
     let result = if let [pending] = actions.as_slice() {
@@ -631,7 +647,7 @@ async fn confirm_discord_admin(
             &limit,
             pending,
             bot_id,
-            guild_id,
+            verified,
         )
         .await
     } else {
@@ -641,7 +657,7 @@ async fn confirm_discord_admin(
             &limit,
             &actions,
             bot_id,
-            guild_id,
+            verified,
         )
         .await
     };
@@ -706,10 +722,7 @@ async fn confirm_integration(
             .await;
         return;
     }
-    if let Err(err) = component.defer(ctx).await {
-        tracing::warn!("confirm defer failed: {err}");
-        return;
-    }
+    acknowledge_applying(ctx, component, 1).await;
     let taken = take(data, token, user_id).await;
     let TakeResult::Taken(record) = taken else {
         let expired = "That confirmation expired or was already used.";
@@ -893,6 +906,38 @@ pub fn confirm_prompt(summary: &str, token: &str, batch: bool) -> CreateMessage 
         .content(clip_discord(summary))
         .components(vec![CreateActionRow::Buttons(vec![confirm, cancel])])
         .allowed_mentions(no_mentions())
+}
+
+fn confirm_action_count(action: &crate::tools::PendingAction) -> usize {
+    match action {
+        crate::tools::PendingAction::DiscordAdminBatch(batch) => batch.actions.len().max(1),
+        _ => 1,
+    }
+}
+
+fn applying_text(count: usize) -> String {
+    if count > 1 {
+        format!("Applying {count} server changes...")
+    } else {
+        "Applying...".to_string()
+    }
+}
+
+async fn acknowledge_applying(ctx: &Context, component: &ComponentInteraction, count: usize) {
+    if let Err(err) = component
+        .create_response(
+            ctx,
+            CreateInteractionResponse::UpdateMessage(
+                CreateInteractionResponseMessage::new()
+                    .content(applying_text(count))
+                    .components(Vec::new())
+                    .allowed_mentions(no_mentions()),
+            ),
+        )
+        .await
+    {
+        tracing::warn!("confirm acknowledge failed: {err}");
+    }
 }
 
 fn clip_discord(text: &str) -> String {

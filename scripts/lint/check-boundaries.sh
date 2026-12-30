@@ -188,6 +188,7 @@ discord_files=(
   src/discord_admin/tools.rs
   src/discord_admin/cache.rs
   src/discord_admin/members.rs
+  src/discord_admin/confirm.rs
 )
 
 integration_files=()

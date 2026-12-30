@@ -251,9 +251,15 @@ impl Handler {
             &self.data.manifests,
             &self.data.executor,
             &self.data.store,
-            std::sync::Arc::new(crate::discord_admin::SerenityGuildAdmin::new(
-                ctx.http.clone(),
-            )),
+            crate::discord_admin::AdminDeps {
+                gateway: std::sync::Arc::new(crate::discord_admin::SerenityGuildAdmin::new(
+                    ctx.http.clone(),
+                )),
+                store: self.data.store.clone(),
+                limit: std::sync::Arc::new(crate::discord_admin::RedisWriteLimit {
+                    redis: self.data.redis.clone(),
+                }),
+            },
         )
         .await;
         let output = llm::run_chat(
