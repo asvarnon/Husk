@@ -502,6 +502,16 @@ mod proptest_invariants {
                             TakeResult::Taken(taken) => {
                                 prop_assert_eq!(taken.invoker_id, clicker);
                                 prop_assert!(guild_matches(taken.action.guild_id(), guild));
+                                let click_guild = guild.expect("matching guild click");
+                                let proof = crate::discord_admin::VerifiedConfirm::verify(
+                                    &taken.action,
+                                    clicker,
+                                    click_guild,
+                                );
+                                prop_assert!(
+                                    proof.is_ok(),
+                                    "taken token must produce VerifiedConfirm"
+                                );
                                 let count = applied.entry(key.clone()).or_insert(0);
                                 *count += 1;
                                 prop_assert!(*count <= 1, "token {key} applied more than once");
@@ -581,6 +591,24 @@ mod proptest_invariants {
                 TakeResult::Taken(taken) => {
                     prop_assert_eq!(taken.invoker_id, invoker);
                     prop_assert_eq!(taken.action.guild_id(), guild);
+                    prop_assert!(crate::discord_admin::VerifiedConfirm::verify(
+                        &taken.action,
+                        invoker,
+                        guild
+                    )
+                    .is_ok());
+                    prop_assert!(crate::discord_admin::VerifiedConfirm::verify(
+                        &taken.action,
+                        other,
+                        guild
+                    )
+                    .is_err());
+                    prop_assert!(crate::discord_admin::VerifiedConfirm::verify(
+                        &taken.action,
+                        invoker,
+                        other_guild
+                    )
+                    .is_err());
                 }
                 other => prop_assert!(false, "real invoker should take, got {other:?}"),
             }

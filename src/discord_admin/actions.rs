@@ -3,6 +3,7 @@
 //! Summaries are generated from the bound action. Model-written summary text is
 //! never stored or shown. Confirm re-fetches Discord state and re-runs policy.
 
+use super::confirm::VerifiedConfirm;
 use super::gateway::GatewayError;
 use super::gateway::{
     CreateChannelRequest, CreateEventRequest, CreateInviteRequest, CreateThreadRequest,
@@ -1528,12 +1529,12 @@ pub trait WriteLimit: Send + Sync {
     async fn ensure_capacity(&self, guild_id: u64, needed: u32) -> Result<(), String>;
 }
 
-pub struct RedisWriteLimit<'a> {
-    pub redis: &'a tokio::sync::Mutex<crate::redis::RedisState>,
+pub struct RedisWriteLimit {
+    pub redis: std::sync::Arc<tokio::sync::Mutex<crate::redis::RedisState>>,
 }
 
 #[async_trait]
-impl WriteLimit for RedisWriteLimit<'_> {
+impl WriteLimit for RedisWriteLimit {
     async fn count_write(&self, guild_id: u64) -> Result<(), String> {
         let mut redis = self.redis.lock().await;
         redis
@@ -1612,13 +1613,27 @@ impl WriteLimit for MemoryWriteLimit {
     }
 }
 
+/// Apply one routine AutoWrite immediately. Confirm is not required. Opt-in,
+/// live permissions, hierarchy, rate limits, and audit-log reasons still run.
+pub async fn execute_auto_write(
+    gateway: &dyn GuildAdmin,
+    store: &IntegrationStore,
+    limit: &dyn WriteLimit,
+    pending: &AdminPending,
+    bot_id: u64,
+) -> Result<String, PolicyError> {
+    execute_one(gateway, store, limit, pending, bot_id, pending.guild_id).await
+}
+
+/// Apply one ConfirmWrite. [`VerifiedConfirm`] proves the clicker and guild
+/// matched the pending plan after the token was taken.
 pub async fn execute_confirmed(
     gateway: &dyn GuildAdmin,
     store: &IntegrationStore,
     limit: &dyn WriteLimit,
     pending: &AdminPending,
     bot_id: u64,
-    component_guild: u64,
+    verified: VerifiedConfirm,
 ) -> Result<String, PolicyError> {
     execute_confirmed_batch(
         gateway,
@@ -1626,7 +1641,7 @@ pub async fn execute_confirmed(
         limit,
         std::slice::from_ref(pending),
         bot_id,
-        component_guild,
+        verified,
     )
     .await
 }
@@ -1635,13 +1650,15 @@ pub async fn execute_confirmed(
 /// Discord permissions, and the per-guild write limit. A multi-action plan is
 /// refused up front when the remaining rate-limit window cannot fit every step.
 /// If a later step fails, earlier steps stay applied and the report names both.
+/// [`VerifiedConfirm`] is required so this entrypoint cannot run without a
+/// verified invoker and guild.
 pub async fn execute_confirmed_batch(
     gateway: &dyn GuildAdmin,
     store: &IntegrationStore,
     limit: &dyn WriteLimit,
     actions: &[AdminPending],
     bot_id: u64,
-    component_guild: u64,
+    verified: VerifiedConfirm,
 ) -> Result<String, PolicyError> {
     let Some(first) = actions.first() else {
         return Err(PolicyError::Invalid("no server changes to apply".into()));
@@ -1654,11 +1671,12 @@ pub async fn execute_confirmed_batch(
             "that confirmation mixes servers or invokers".into(),
         ));
     }
-    if first.guild_id != component_guild {
+    if first.guild_id != verified.guild_id() || first.invoker_id != verified.invoker_id() {
         return Err(PolicyError::Denied(
             "that confirmation belongs to a different server".into(),
         ));
     }
+    let component_guild = verified.guild_id();
     if actions.len() > 1 {
         limit
             .ensure_capacity(first.guild_id, actions.len() as u32)
@@ -2501,6 +2519,7 @@ pub fn names_to_bits(value: Option<&serde_json::Value>) -> Result<u64, PolicyErr
 pub struct AdminDeps {
     pub gateway: Arc<dyn GuildAdmin>,
     pub store: Arc<IntegrationStore>,
+    pub limit: Arc<dyn WriteLimit>,
 }
 
 #[cfg(test)]
