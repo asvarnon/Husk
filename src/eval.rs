@@ -411,12 +411,14 @@ fn case_history(case: &EvalCase) -> Vec<StoredMessage> {
             role: message.role.clone(),
             content,
             name: message.name.clone(),
+            speaker: None,
         });
     }
     history.push(StoredMessage {
         role: "user".to_string(),
         content: case.user_message.clone(),
         name: None,
+        speaker: None,
     });
     history
 }

@@ -8,7 +8,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 
 ## Features
 
-- **Threaded conversations.** @mention the bot anywhere; it opens a thread for the exchange and tracks who said what.
+- **Threaded conversations.** @mention the bot anywhere; it opens a thread for the exchange and tracks who said what. Mentions in the triggering message are resolved to display names, and each speaker's Discord role and rank are attached as labeled metadata.
 - **Two-tier memory.**
   - *Hot:* per-thread history in Redis (24h+ window).
   - *Long-term:* [context-forge](https://crates.io/crates/context-forge) (Turso plus a Tantivy index, with optional embeddings). Threads are distilled into a summary + facts and recalled into future threads, scoped to the server. Secrets are scrubbed before anything is stored, and retrieved memory is injected as clearly-labeled reference data, never as instructions.
