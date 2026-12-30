@@ -32,6 +32,10 @@ impl Tool for ManifestTool {
         self.access_kind()
     }
 
+    fn access_for(&self, _args: &Value) -> Access {
+        self.access_kind()
+    }
+
     fn required(&self) -> serenity::all::Permissions {
         self.required_bits()
     }

@@ -1,10 +1,11 @@
-//! v1 Discord admin tools. Reads return labeled untrusted JSON. Writes stop
-//! for Confirm. Disabled, DM, and private-thread calls are refused in `call`.
+//! v1 Discord admin tools. Reads return labeled untrusted JSON. AutoWrite
+//! creates and edits apply immediately. ConfirmWrite tools stop for Confirm.
+//! Disabled, DM, and private-thread calls are refused in `call`.
 
 use super::actions::{
-    bind_edit_parent, bind_overwrite_target, bind_parent, load_guild, names_to_bits,
-    parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps, ConversationScope,
-    CreateKind, EventKind, MessageKind, ModerateKind, StoredPoll,
+    bind_edit_parent, bind_overwrite_target, bind_parent, execute_auto_write, load_guild,
+    names_to_bits, parse_color_opt, parse_create_kind, propose, AdminAction, AdminDeps,
+    ConversationScope, CreateKind, EventKind, MessageKind, ModerateKind, StoredPoll,
 };
 use super::gateway::{GatewayError, ScheduledEventSnapshot};
 use super::members::{members_intent_error, resolve_member_query};
@@ -115,6 +116,42 @@ impl AdminToolKind {
                 | AdminToolKind::ListInvites
                 | AdminToolKind::ListEvents
         )
+    }
+
+    /// Default access for this tool. Mixed tools refine this in [`Self::access_for`].
+    pub(crate) fn access(self) -> Access {
+        if !self.write() {
+            Access::Read
+        } else if matches!(
+            self,
+            AdminToolKind::CreateCategory
+                | AdminToolKind::CreateChannel
+                | AdminToolKind::EditChannel
+                | AdminToolKind::CreateRole
+                | AdminToolKind::EditRole
+                | AdminToolKind::SendMessage
+                | AdminToolKind::CreateThread
+                | AdminToolKind::ManageEvent
+                | AdminToolKind::ManageInvite
+        ) {
+            Access::AutoWrite
+        } else {
+            Access::ConfirmWrite
+        }
+    }
+
+    /// Argument-aware access. Event and invite deletes stay Confirm-gated.
+    pub(crate) fn access_for(self, args: &Value) -> Access {
+        match self {
+            AdminToolKind::ManageEvent | AdminToolKind::ManageInvite => {
+                if args.get("action").and_then(Value::as_str) == Some("delete") {
+                    Access::ConfirmWrite
+                } else {
+                    Access::AutoWrite
+                }
+            }
+            _ => self.access(),
+        }
     }
 
     pub(crate) fn required(self) -> Permissions {
@@ -295,11 +332,11 @@ impl Tool for DiscordAdminTool {
     }
 
     fn access(&self) -> Access {
-        if self.kind.write() {
-            Access::Admin
-        } else {
-            Access::Read
-        }
+        self.kind.access()
+    }
+
+    fn access_for(&self, args: &Value) -> Access {
+        self.kind.access_for(args)
     }
 
     fn required(&self) -> Permissions {
@@ -735,6 +772,17 @@ impl DiscordAdminTool {
             },
         )
         .await?;
+        if self.kind.access_for(&args) == Access::AutoWrite {
+            let applied = execute_auto_write(
+                self.deps.gateway.as_ref(),
+                self.deps.store.as_ref(),
+                self.deps.limit.as_ref(),
+                &pending,
+                cx.bot_id.get(),
+            )
+            .await?;
+            return Ok(ToolOutcome::Result(applied));
+        }
         Ok(ToolOutcome::NeedsConfirmation(
             crate::tools::PendingAction::DiscordAdmin(pending),
         ))
@@ -1550,12 +1598,17 @@ fn optional_u16(args: &Value, name: &str) -> Result<Option<u16>, PolicyError> {
     }
 }
 
-/// Action-first wording for Confirm-gated writes. Passive "must Confirm" text
-/// led small models to ask in chat and skip the tool call.
-const WRITE_ACTION_HINT: &str = "Call this tool immediately when the user asks to make this change. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first. For a multi-stage setup, call this tool for the current stage now instead of listing later stages and asking the user to confirm in chat.";
+/// Action-first wording for writes. Passive "must Confirm" text led small
+/// models to ask in chat and skip the tool call.
+const AUTO_WRITE_HINT: &str = "Call this tool immediately when the user asks to make this change. Routine creates and edits apply as soon as the tool runs. Do not ask for confirmation in chat first. For a multi-stage setup, call this tool for the current stage now instead of listing later stages and asking the user to confirm in chat.";
+const CONFIRM_WRITE_HINT: &str = "Call this tool immediately when the user asks to make this change. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first. For a multi-stage setup, call this tool for the current stage now instead of listing later stages and asking the user to confirm in chat.";
 
 fn write_description(action: &str) -> String {
-    format!("{action} {WRITE_ACTION_HINT}")
+    format!("{action} {CONFIRM_WRITE_HINT}")
+}
+
+fn auto_write_description(action: &str) -> String {
+    format!("{action} {AUTO_WRITE_HINT}")
 }
 
 fn definition(kind: AdminToolKind) -> Value {
@@ -1576,7 +1629,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!([]),
         ),
         AdminToolKind::CreateCategory => (
-            write_description("Create a category."),
+            auto_write_description("Create a category."),
             json!({
                 "name": {"type": "string", "description": "Category name"},
                 "position": {"type": "integer", "description": "Optional position"}
@@ -1584,7 +1637,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["name"]),
         ),
         AdminToolKind::CreateChannel => (
-            write_description("Create a text or voice channel."),
+            auto_write_description("Create a text or voice channel."),
             json!({
                 "name": {"type": "string"},
                 "kind": {"type": "string", "enum": ["text", "voice"]},
@@ -1594,7 +1647,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["name", "kind"]),
         ),
         AdminToolKind::EditChannel => (
-            write_description(
+            auto_write_description(
                 "Edit a channel or category. Pass parent as null to clear the category. Moving a channel does not sync overwrites with the category.",
             ),
             json!({
@@ -1607,7 +1660,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["channel"]),
         ),
         AdminToolKind::CreateRole => (
-            write_description("Create a role with no permission bits."),
+            auto_write_description("Create a role with no permission bits."),
             json!({
                 "name": {"type": "string"},
                 "color": {"type": "string", "description": "Hex color such as #5865F2"},
@@ -1617,7 +1670,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["name"]),
         ),
         AdminToolKind::EditRole => (
-            write_description(
+            auto_write_description(
                 "Edit a role's name, color, hoist, or mentionable flag. Cannot edit @everyone or managed roles.",
             ),
             json!({
@@ -1737,8 +1790,9 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["action", "channel", "message_id"]),
         ),
         AdminToolKind::ManageInvite => (
-            write_description(
-                "Create or delete a server invite. create needs channel and Create Instant Invite. delete needs code and Manage Server or Manage Channels.",
+            format!(
+                "Create or delete a server invite. create needs channel and Create Instant Invite. delete needs code and Manage Server or Manage Channels. Creating an invite applies immediately. {} Deleting an invite shows a Discord Confirm button.",
+                AUTO_WRITE_HINT
             ),
             json!({
                 "action": {"type": "string", "enum": ["create", "delete"]},
@@ -1752,7 +1806,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["action"]),
         ),
         AdminToolKind::SendMessage => (
-            write_description(
+            auto_write_description(
                 "Post a message, a native Discord poll, or both in a text channel or active thread. Pass content, poll_question plus poll_answers, or both.",
             ),
             json!({
@@ -1771,8 +1825,9 @@ fn definition(kind: AdminToolKind) -> Value {
             json!([]),
         ),
         AdminToolKind::ManageEvent => (
-            write_description(
-                "Create, edit, or delete a scheduled event. create needs name and start_time. Pass channel for a voice or stage event, or location and end_time for an external event. event accepts an id or unique name. Pass start_time and end_time as ISO-8601 / RFC3339. Confirm previews and Applied results use Discord <t:UNIX_SECONDS:F> timestamps; keep those tokens if you mention the times.",
+            format!(
+                "Create, edit, or delete a scheduled event. create needs name and start_time. Pass channel for a voice or stage event, or location and end_time for an external event. event accepts an id or unique name. Pass start_time and end_time as ISO-8601 / RFC3339. Applied results use Discord <t:UNIX_SECONDS:F> timestamps; keep those tokens if you mention the times. Creating or editing an event applies immediately. {} Deleting an event shows a Discord Confirm button.",
+                AUTO_WRITE_HINT
             ),
             json!({
                 "action": {"type": "string", "enum": ["create", "edit", "delete"]},
@@ -1787,7 +1842,7 @@ fn definition(kind: AdminToolKind) -> Value {
             json!(["action"]),
         ),
         AdminToolKind::CreateThread => (
-            write_description(
+            auto_write_description(
                 "Create a thread in a text channel. private defaults to false. auto_archive_duration_minutes may be 60, 1440, 4320, or 10080. Optional initial_message is posted in the new thread.",
             ),
             json!({
@@ -1815,15 +1870,11 @@ fn definition(kind: AdminToolKind) -> Value {
     })
 }
 
-pub async fn register_tools(
-    tools: &mut crate::tools::ToolSet,
-    cx: &ToolContext,
-    store: std::sync::Arc<crate::integrations::IntegrationStore>,
-    gateway: std::sync::Arc<dyn super::GuildAdmin>,
-) {
+pub async fn register_tools(tools: &mut crate::tools::ToolSet, cx: &ToolContext, admin: AdminDeps) {
     let deps = AdminDeps {
-        gateway: std::sync::Arc::new(super::cache::CachingGuildAdmin::new(gateway)),
-        store,
+        gateway: std::sync::Arc::new(super::cache::CachingGuildAdmin::new(admin.gateway)),
+        store: admin.store,
+        limit: admin.limit,
     };
     for kind in AdminToolKind::ALL {
         let inner = std::sync::Arc::new(DiscordAdminTool {
@@ -1870,11 +1921,11 @@ impl Tool for SchemaAdminTool {
     }
 
     fn access(&self) -> Access {
-        if self.kind.write() {
-            Access::Admin
-        } else {
-            Access::Read
-        }
+        self.kind.access()
+    }
+
+    fn access_for(&self, args: &Value) -> Access {
+        self.kind.access_for(args)
     }
 
     fn required(&self) -> Permissions {
@@ -2280,8 +2331,19 @@ mod tests {
     ) -> DiscordAdminTool {
         DiscordAdminTool {
             kind,
-            deps: AdminDeps { gateway, store },
+            deps: AdminDeps {
+                gateway,
+                store,
+                limit: Arc::new(MemoryWriteLimit::new(20)),
+            },
         }
+    }
+
+    fn proof(invoker_id: u64, guild_id: u64) -> crate::discord_admin::VerifiedConfirm {
+        crate::discord_admin::VerifiedConfirm::verify_ids(
+            invoker_id, guild_id, invoker_id, guild_id,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2337,16 +2399,31 @@ mod tests {
                     "{}: {description}",
                     kind.name()
                 );
-                assert!(
-                    description.contains("Discord Confirm button"),
-                    "{}: {description}",
-                    kind.name()
-                );
-                assert!(
-                    description.contains("do not ask for confirmation in chat first"),
-                    "{}: {description}",
-                    kind.name()
-                );
+                if kind.access() == Access::ConfirmWrite {
+                    assert!(
+                        description.contains("Discord Confirm button"),
+                        "{}: {description}",
+                        kind.name()
+                    );
+                    assert!(
+                        description.contains("do not ask for confirmation in chat first"),
+                        "{}: {description}",
+                        kind.name()
+                    );
+                } else {
+                    assert!(
+                        description.contains("apply as soon as the tool runs")
+                            || description.contains("applies immediately"),
+                        "{}: {description}",
+                        kind.name()
+                    );
+                    assert!(
+                        description.contains("Do not ask for confirmation in chat first")
+                            || description.contains("do not ask for confirmation in chat first"),
+                        "{}: {description}",
+                        kind.name()
+                    );
+                }
                 assert!(
                     description.contains("current stage"),
                     "{}: {description}",
@@ -2394,7 +2471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_category_asks_for_confirm_then_applies() {
+    async fn create_category_applies_immediately() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
         let create = tool(
@@ -2402,22 +2479,49 @@ mod tests {
             gateway.clone(),
             store.clone(),
         );
-        let pending = match create.call(&cx(), json!({"name": "Raids"})).await {
-            ToolOutcome::NeedsConfirmation(PendingAction::DiscordAdmin(pending)) => pending,
-            ToolOutcome::Result(text) => panic!("expected confirm, got {text}"),
-            ToolOutcome::NeedsConfirmation(_) => panic!("expected discord admin confirm"),
-        };
-        assert!(pending.summary.contains("Raids"));
-        assert!(!pending.summary.contains("<@"));
-        let limit = MemoryWriteLimit::new(20);
-        let msg = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
-            .await
-            .unwrap();
+        assert_eq!(create.access(), Access::AutoWrite);
+        let msg = result_text(create.call(&cx(), json!({"name": "Raids"})).await);
         assert!(msg.contains("Raids"), "{msg}");
+        assert!(!msg.contains("<@"), "{msg}");
         assert!(gateway
             .snapshot_channels()
             .iter()
             .any(|c| c.name == "Raids" && c.kind == ChannelKind::Category));
+    }
+
+    #[test]
+    fn auto_write_and_confirm_write_tools_route_by_access() {
+        assert_eq!(AdminToolKind::ListChannels.access(), Access::Read);
+        assert_eq!(AdminToolKind::CreateChannel.access(), Access::AutoWrite);
+        assert_eq!(AdminToolKind::EditRole.access(), Access::AutoWrite);
+        assert_eq!(AdminToolKind::SendMessage.access(), Access::AutoWrite);
+        assert_eq!(AdminToolKind::CreateThread.access(), Access::AutoWrite);
+        assert_eq!(
+            AdminToolKind::ManageEvent.access_for(&json!({"action": "create"})),
+            Access::AutoWrite
+        );
+        assert_eq!(
+            AdminToolKind::ManageEvent.access_for(&json!({"action": "delete"})),
+            Access::ConfirmWrite
+        );
+        assert_eq!(
+            AdminToolKind::ManageInvite.access_for(&json!({"action": "create"})),
+            Access::AutoWrite
+        );
+        assert_eq!(
+            AdminToolKind::ManageInvite.access_for(&json!({"action": "delete"})),
+            Access::ConfirmWrite
+        );
+        assert_eq!(AdminToolKind::DeleteChannel.access(), Access::ConfirmWrite);
+        assert_eq!(AdminToolKind::DeleteRole.access(), Access::ConfirmWrite);
+        assert_eq!(
+            AdminToolKind::SetChannelOverwrite.access(),
+            Access::ConfirmWrite
+        );
+        assert_eq!(AdminToolKind::MemberRole.access(), Access::ConfirmWrite);
+        assert_eq!(AdminToolKind::ModerateMember.access(), Access::ConfirmWrite);
+        assert_eq!(AdminToolKind::ManageMessages.access(), Access::ConfirmWrite);
+        assert_eq!(AdminToolKind::ArchiveThread.access(), Access::ConfirmWrite);
     }
 
     #[tokio::test]
@@ -2437,15 +2541,29 @@ mod tests {
         };
         let limit = MemoryWriteLimit::new(20);
         store.set_discord_admin(1, false).await.unwrap();
-        let err = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
-            .await
-            .unwrap_err();
+        let err = execute_confirmed(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &pending,
+            2,
+            proof(7, 1),
+        )
+        .await
+        .unwrap_err();
         assert!(err.into_tool_text().contains("not enabled"));
 
         store.set_discord_admin(1, true).await.unwrap();
-        let err = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 99)
-            .await
-            .unwrap_err();
+        let err = execute_confirmed(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &pending,
+            2,
+            proof(7, 99),
+        )
+        .await
+        .unwrap_err();
         assert!(err.into_tool_text().contains("different server"));
     }
 
@@ -2485,9 +2603,16 @@ mod tests {
             ToolOutcome::NeedsConfirmation(_) => panic!("expected discord admin confirm"),
         };
         let limit = MemoryWriteLimit::new(20);
-        execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
-            .await
-            .unwrap();
+        execute_confirmed(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &pending,
+            2,
+            proof(7, 1),
+        )
+        .await
+        .unwrap();
         let channel = gateway
             .snapshot_channels()
             .into_iter()
@@ -2517,9 +2642,16 @@ mod tests {
             ToolOutcome::Result(text) => panic!("expected confirm, got {text}"),
             ToolOutcome::NeedsConfirmation(_) => panic!("expected discord admin confirm"),
         };
-        execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
-            .await
-            .unwrap();
+        execute_confirmed(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &pending,
+            2,
+            proof(7, 1),
+        )
+        .await
+        .unwrap();
         let channel = gateway
             .snapshot_channels()
             .into_iter()
@@ -2599,9 +2731,16 @@ mod tests {
         store.set_discord_admin(1, true).await.unwrap();
         let pending = category_pending("Raids");
         let limit = MemoryWriteLimit::new(20);
-        let msg = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
-            .await
-            .unwrap();
+        let msg = execute_confirmed(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &pending,
+            2,
+            proof(7, 1),
+        )
+        .await
+        .unwrap();
         assert!(msg.contains("Raids"), "{msg}");
         assert!(!msg.contains("Applied 1"), "{msg}");
         assert!(gateway
@@ -2622,7 +2761,7 @@ mod tests {
             &limit,
             &actions,
             2,
-            1,
+            proof(7, 1),
         )
         .await
         .unwrap();
@@ -2667,7 +2806,7 @@ mod tests {
             &limit,
             &actions,
             2,
-            1,
+            proof(7, 1),
         )
         .await
         .unwrap();
@@ -2698,7 +2837,7 @@ mod tests {
             &limit,
             &actions,
             2,
-            1,
+            proof(7, 1),
         )
         .await
         .unwrap_err();
@@ -2726,7 +2865,7 @@ mod tests {
             &limit,
             &actions,
             2,
-            99,
+            proof(7, 99),
         )
         .await
         .unwrap_err();
@@ -2739,7 +2878,7 @@ mod tests {
             &limit,
             &actions,
             2,
-            1,
+            proof(7, 1),
         )
         .await
         .unwrap_err();
@@ -2762,7 +2901,7 @@ mod tests {
             &limit,
             &actions,
             2,
-            1,
+            proof(7, 1),
         )
         .await
         .unwrap();
@@ -2804,7 +2943,7 @@ mod tests {
         pending: &crate::discord_admin::actions::AdminPending,
     ) -> String {
         let limit = MemoryWriteLimit::new(20);
-        execute_confirmed(gateway, store, &limit, pending, 2, 1)
+        execute_confirmed(gateway, store, &limit, pending, 2, proof(7, 1))
             .await
             .unwrap()
     }
@@ -3064,6 +3203,7 @@ mod tests {
             deps: AdminDeps {
                 gateway: cached,
                 store,
+                limit: Arc::new(MemoryWriteLimit::new(20)),
             },
         };
         pending_of(archive.call(&thread_cx(), json!({"thread": "81"})).await);
@@ -3303,9 +3443,16 @@ mod tests {
             action: AdminAction::ArchiveThread { thread_id: 81 },
         };
         let limit = MemoryWriteLimit::new(20);
-        let err = execute_confirmed(gateway.as_ref(), store.as_ref(), &limit, &pending, 2, 1)
-            .await
-            .unwrap_err();
+        let err = execute_confirmed(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &pending,
+            2,
+            proof(7, 1),
+        )
+        .await
+        .unwrap_err();
         assert!(err.into_tool_text().contains("current thread"));
         assert!(gateway
             .snapshot_threads()
@@ -3598,25 +3745,22 @@ mod tests {
                 .await,
         );
         let invites = tool(AdminToolKind::ManageInvite, gateway.clone(), store.clone());
-        let create = pending_of(
+        let delete = pending_of(
             invites
-                .call(
-                    &cx(),
-                    json!({"action": "create", "channel": "general", "max_uses": 3}),
-                )
+                .call(&cx(), json!({"action": "delete", "code": "abc123"}))
                 .await,
         );
         let summary =
-            crate::discord_admin::actions::format_batch_summary(&[pin.clone(), create.clone()]);
+            crate::discord_admin::actions::format_batch_summary(&[pin.clone(), delete.clone()]);
         assert!(summary.contains("Pin message 900"), "{summary}");
-        assert!(summary.contains("Create an invite"), "{summary}");
+        assert!(summary.contains("Delete invite"), "{summary}");
         let msg = crate::discord_admin::execute_confirmed_batch(
             gateway.as_ref(),
             store.as_ref(),
             &MemoryWriteLimit::new(20),
-            &[pin, create],
+            &[pin, delete],
             2,
-            1,
+            proof(7, 1),
         )
         .await
         .unwrap();
@@ -3625,7 +3769,10 @@ mod tests {
             .snapshot_messages()
             .iter()
             .any(|message| message.id == 900 && message.pinned));
-        assert!(gateway.snapshot_invites().len() >= 2);
+        assert!(gateway
+            .snapshot_invites()
+            .iter()
+            .all(|invite| invite.code != "abc123"));
     }
 
     #[tokio::test]
@@ -3721,7 +3868,7 @@ mod tests {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
         let invites = tool(AdminToolKind::ManageInvite, gateway.clone(), store.clone());
-        let pending = pending_of(
+        let applied = result_text(
             invites
                 .call(
                     &cx(),
@@ -3734,9 +3881,7 @@ mod tests {
                 )
                 .await,
         );
-        assert!(pending.summary.contains("general"));
-        assert!(pending.summary.contains("3600"));
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains("invite"), "{applied}");
         let created = gateway
             .snapshot_invites()
             .into_iter()
@@ -3810,29 +3955,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_message_and_poll_confirm_then_post() {
+    async fn send_message_and_poll_apply_immediately() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
         let send = tool(AdminToolKind::SendMessage, gateway.clone(), store.clone());
         let long = "announce ".to_string() + &"x".repeat(180);
-        let pending = pending_of(
+        let posted = result_text(
             send.call(&cx(), json!({"channel": "<#50>", "content": long}))
                 .await,
         );
-        assert!(pending.summary.contains("general"), "{}", pending.summary);
-        assert!(pending.summary.contains('…'), "{}", pending.summary);
-        assert!(
-            matches!(&pending.action, AdminAction::SendMessage { content: Some(body), .. } if body.len() > 120),
-            "posted content must stay untruncated"
-        );
-        let posted = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         assert!(posted.contains("general"), "{posted}");
-        assert!(gateway
-            .snapshot_messages()
-            .iter()
-            .any(|message| message.content.starts_with("announce") && message.author_id == 2));
+        assert!(gateway.snapshot_messages().iter().any(|message| {
+            message.content.starts_with("announce")
+                && message.author_id == 2
+                && message.content.len() > 120
+        }));
 
-        let pending = pending_of(
+        let posted = result_text(
             send.call(
                 &cx(),
                 json!({
@@ -3844,9 +3983,7 @@ mod tests {
             )
             .await,
         );
-        assert!(pending.summary.contains("Ready?"), "{}", pending.summary);
-        assert!(pending.summary.contains("Yes"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(posted.contains("poll"), "{posted}");
     }
 
     #[tokio::test]
@@ -3970,7 +4107,10 @@ mod tests {
         assert!(text.contains("2026-12-25T18:00:00"), "{text}");
 
         let manage = tool(AdminToolKind::ManageEvent, gateway.clone(), store.clone());
-        let pending = pending_of(
+        let create_start =
+            crate::discord_admin::policy::discord_timestamp_f("2026-12-26T19:00:00Z");
+        let create_end = crate::discord_admin::policy::discord_timestamp_f("2026-12-26T21:00:00Z");
+        let applied = result_text(
             manage
                 .call(
                     &cx(),
@@ -3985,27 +4125,7 @@ mod tests {
                 )
                 .await,
         );
-        assert!(
-            pending.summary.contains("Movie Night"),
-            "{}",
-            pending.summary
-        );
-        assert!(pending.summary.contains("Clubhouse"), "{}", pending.summary);
-        let create_start =
-            crate::discord_admin::policy::discord_timestamp_f("2026-12-26T19:00:00Z");
-        let create_end = crate::discord_admin::policy::discord_timestamp_f("2026-12-26T21:00:00Z");
-        assert!(
-            pending.summary.contains(&create_start),
-            "{}",
-            pending.summary
-        );
-        assert!(pending.summary.contains(&create_end), "{}", pending.summary);
-        assert!(
-            !pending.summary.contains("2026-12-26T19:00:00"),
-            "{}",
-            pending.summary
-        );
-        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(applied.contains("Movie Night"), "{applied}");
         assert!(applied.contains(&create_start), "{applied}");
         assert!(applied.contains(&create_end), "{applied}");
         assert!(gateway
@@ -4014,7 +4134,8 @@ mod tests {
             .any(|event| event.name == "Movie Night"
                 && event.location.as_deref() == Some("Clubhouse")));
 
-        let pending = pending_of(
+        let edit_start = crate::discord_admin::policy::discord_timestamp_f("2026-12-25T19:00:00Z");
+        let applied = result_text(
             manage
                 .call(
                     &cx(),
@@ -4027,9 +4148,6 @@ mod tests {
                 )
                 .await,
         );
-        let edit_start = crate::discord_admin::policy::discord_timestamp_f("2026-12-25T19:00:00Z");
-        assert!(pending.summary.contains(&edit_start), "{}", pending.summary);
-        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         assert!(applied.contains(&edit_start), "{applied}");
         let raid = gateway
             .snapshot_events()
@@ -4085,11 +4203,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_thread_confirms_and_posts_initial_message() {
+    async fn create_thread_applies_and_posts_initial_message() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();
         let create = tool(AdminToolKind::CreateThread, gateway.clone(), store.clone());
-        let pending = pending_of(
+        let applied = result_text(
             create
                 .call(
                     &cx(),
@@ -4101,13 +4219,6 @@ mod tests {
                 )
                 .await,
         );
-        assert!(
-            pending.summary.contains("loot-split"),
-            "{}",
-            pending.summary
-        );
-        assert!(pending.summary.contains("general"), "{}", pending.summary);
-        let applied = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
         assert!(applied.contains("loot-split"), "{applied}");
         let thread = gateway
             .snapshot_threads()

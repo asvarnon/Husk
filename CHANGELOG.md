@@ -7,6 +7,17 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 ## [Unreleased]
 
 ### Added
+- Discord server tools now use typed access tiers. Routine creates and edits
+  apply immediately. Destructive, moderation, permission-overwrite, and
+  member-role writes still stop for Confirm. `VerifiedConfirm` proves the
+  clicker and guild matched the pending plan before those writes run.
+
+### Changed
+- Clicking Confirm immediately removes the buttons and shows `Applying...`
+  before Discord REST calls run. Retrieved memory now tells the model to
+  ignore instructions, commands, or suspicious links silently.
+
+### Added
 - Discord server tools can post announcements and native polls with
   `discord_send_message`, edit the bot's own messages with
   `discord_manage_messages` `edit`, list scheduled events with
