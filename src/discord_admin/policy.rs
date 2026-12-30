@@ -524,6 +524,40 @@ fn refuse_protected_role(
     Ok(())
 }
 
+/// Hint appended when a channel overwrite targets an `ADMINISTRATOR` role the
+/// bot cannot modify. Discord already lets that role ignore overwrites.
+const ADMINISTRATOR_OVERWRITE_BYPASS_HINT: &str = "this role has Discord's ADMINISTRATOR permission and already bypasses channel overwrites, so no overwrite is needed for it. Denying VIEW_CHANNEL on @everyone alone restricts the channel to administrators";
+
+/// True when the bot's highest role is missing or is not strictly above `role`.
+fn bot_role_hierarchy_blocks(bot: &Actor<'_>, role: &RoleSnapshot) -> bool {
+    match highest_role(bot.guild, bot.member) {
+        Some(bot_top) => role_cmp(bot_top, role) != Ordering::Greater,
+        None => true,
+    }
+}
+
+/// Same strict hierarchy as [`require_hierarchy`]. When a channel overwrite
+/// targets an `ADMINISTRATOR` role at or above the bot, the denial includes a
+/// hint that the overwrite is unnecessary.
+pub fn require_overwrite_role_hierarchy(
+    invoker: &Actor<'_>,
+    bot: &Actor<'_>,
+    role: &RoleSnapshot,
+) -> Result<(), PolicyError> {
+    match require_hierarchy(invoker, bot, role) {
+        Ok(()) => Ok(()),
+        Err(PolicyError::Denied(msg))
+            if bot_role_hierarchy_blocks(bot, role)
+                && role.permissions.contains(Permissions::ADMINISTRATOR) =>
+        {
+            Err(PolicyError::Denied(format!(
+                "{msg}. {ADMINISTRATOR_OVERWRITE_BYPASS_HINT}"
+            )))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// The bot must sit strictly above `role`. The owner skips the invoker half.
 pub fn require_hierarchy(
     invoker: &Actor<'_>,
@@ -1350,6 +1384,80 @@ mod tests {
         assert!(err.into_tool_text().contains("bot"));
         let mod_role = g.role(10).unwrap();
         assert!(require_hierarchy(&invoker, &bot_actor, mod_role).is_ok());
+    }
+
+    #[test]
+    fn overwrite_hierarchy_rejects_administrator_role_with_bypass_hint() {
+        let g = guild();
+        let owner = member(99, vec![]);
+        let bot = member(2, vec![12]); // position 6
+        let invoker = Actor {
+            guild: &g,
+            member: &owner,
+        };
+        let bot_actor = Actor {
+            guild: &g,
+            member: &bot,
+        };
+        let admin_role = g.role(11).unwrap(); // ADMINISTRATOR, position 8
+        let err = require_overwrite_role_hierarchy(&invoker, &bot_actor, admin_role)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("bot's highest role is not above that role"),
+            "{err}"
+        );
+        assert!(err.contains("ADMINISTRATOR"), "{err}");
+        assert!(err.contains("bypasses channel overwrites"), "{err}");
+        assert!(err.contains("VIEW_CHANNEL"), "{err}");
+        assert!(err.contains("@everyone"), "{err}");
+        // Role edits keep the standard hierarchy error with no overwrite hint.
+        let edit_err = require_hierarchy(&invoker, &bot_actor, admin_role)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            edit_err.contains("bot's highest role is not above that role"),
+            "{edit_err}"
+        );
+        assert!(
+            !edit_err.contains("bypasses channel overwrites"),
+            "{edit_err}"
+        );
+    }
+
+    #[test]
+    fn overwrite_hierarchy_rejects_non_administrator_role_without_bypass_hint() {
+        let mut g = guild();
+        g.roles.push(role(
+            14,
+            "Lead",
+            8,
+            Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
+        ));
+        let owner = member(99, vec![]);
+        let bot = member(2, vec![12]); // position 6
+        let invoker = Actor {
+            guild: &g,
+            member: &owner,
+        };
+        let bot_actor = Actor {
+            guild: &g,
+            member: &bot,
+        };
+        let lead_role = g.role(14).unwrap();
+        let err = require_overwrite_role_hierarchy(&invoker, &bot_actor, lead_role)
+            .unwrap_err()
+            .into_tool_text();
+        assert!(
+            err.contains("bot's highest role is not above that role"),
+            "{err}"
+        );
+        assert!(!err.contains("ADMINISTRATOR"), "{err}");
+        assert!(!err.contains("bypasses channel overwrites"), "{err}");
+        let admin_role = g.role(11).unwrap();
+        assert!(require_overwrite_role_hierarchy(&invoker, &bot_actor, admin_role).is_err());
+        let mod_role = g.role(10).unwrap();
+        assert!(require_overwrite_role_hierarchy(&invoker, &bot_actor, mod_role).is_ok());
     }
 
     #[test]

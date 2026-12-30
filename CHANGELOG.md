@@ -6,6 +6,13 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ## [Unreleased]
 
+### Fixed
+- Restricting a channel to admins only no longer needs an overwrite on an
+  `ADMINISTRATOR` role. `discord_set_channel_overwrite` tells the model that
+  those roles already bypass channel overwrites, and a bot-hierarchy denial
+  for such a role explains that denying `VIEW_CHANNEL` on `@everyone` is
+  enough. Role hierarchy stays strict.
+
 ### Added
 - Inbound chat turns and auto-created thread titles resolve Discord user,
   channel, and role mentions to sanitized display names before history or

@@ -1689,7 +1689,7 @@ fn definition(kind: AdminToolKind) -> Value {
             });
             (
                 write_description(
-                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions.",
+                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions. Roles with Discord's ADMINISTRATOR permission already bypass channel overwrites, so restricting a channel to admins only requires denying VIEW_CHANNEL on @everyone. Skip adding an overwrite for ADMINISTRATOR roles.",
                 ),
                 json!({
                     "channel": {"type": "string"},
@@ -2384,6 +2384,16 @@ mod tests {
                 });
             }
         }
+        let description = schema["function"]["description"]
+            .as_str()
+            .unwrap_or_else(|| panic!("overwrite schema must carry a description"));
+        assert!(description.contains("ADMINISTRATOR"), "{description}");
+        assert!(description.contains("VIEW_CHANNEL"), "{description}");
+        assert!(description.contains("@everyone"), "{description}");
+        assert!(
+            description.contains("bypass channel overwrites"),
+            "{description}"
+        );
     }
 
     #[test]
@@ -3881,6 +3891,60 @@ mod tests {
             text.contains("highest role") || text.contains("above"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn overwrite_of_administrator_role_above_bot_is_denied_with_bypass_hint() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let set = tool(
+            AdminToolKind::SetChannelOverwrite,
+            gateway.clone(),
+            store.clone(),
+        );
+        let mut owner = cx();
+        owner.invoker_id = UserId::new(99);
+        let text = result_text(
+            set.call(
+                &owner,
+                json!({
+                    "channel": "general",
+                    "target_type": "role",
+                    "target": "Admin",
+                    "allow": ["VIEW_CHANNEL"]
+                }),
+            )
+            .await,
+        );
+        assert!(text.starts_with("denied:"), "{text}");
+        assert!(
+            text.contains("bot's highest role is not above that role"),
+            "{text}"
+        );
+        assert!(text.contains("ADMINISTRATOR"), "{text}");
+        assert!(text.contains("bypasses channel overwrites"), "{text}");
+        assert!(text.contains("VIEW_CHANNEL"), "{text}");
+        assert!(text.contains("@everyone"), "{text}");
+
+        let text = result_text(
+            set.call(
+                &owner,
+                json!({
+                    "channel": "general",
+                    "target_type": "role",
+                    "target": "Husk",
+                    "deny": ["SEND_MESSAGES"]
+                }),
+            )
+            .await,
+        );
+        assert!(text.starts_with("denied:"), "{text}");
+        assert!(
+            text.contains("bot's highest role is not above that role"),
+            "{text}"
+        );
+        assert!(!text.contains("bypasses channel overwrites"), "{text}");
+        assert!(!text.contains("ADMINISTRATOR"), "{text}");
     }
 
     #[tokio::test]
