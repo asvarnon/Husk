@@ -62,6 +62,16 @@ impl TokenBook {
         );
     }
 
+    /// Read a live record without consuming it. Expired rows are treated as missing.
+    pub fn peek(&self, token: &str, now: Instant) -> Option<PendingRecord> {
+        let entries = self.entries.lock().expect("token book");
+        let entry = entries.get(token)?;
+        if entry.expires <= now {
+            return None;
+        }
+        Some(entry.record.clone())
+    }
+
     /// Atomic with respect to this book: a wrong user does not delete, and the
     /// invoker's second call finds nothing.
     pub fn take_if_invoker(&self, token: &str, invoker: u64, now: Instant) -> TakeResult {
@@ -341,5 +351,286 @@ mod tests {
             other => panic!("expected take, got {other:?}"),
         }
         assert_eq!(book.take_if_invoker("batch", 7, now), TakeResult::Missing);
+    }
+}
+
+/// Property checks for the Confirm-token lifecycle. Production peek / guild
+/// match / `take_if_invoker` run in that order; this module drives the same
+/// in-memory book so a click path can be replayed without Redis.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    fn record(invoker: u64, guild: u64) -> PendingRecord {
+        PendingRecord {
+            invoker_id: invoker,
+            action: PendingAction::Integration(crate::tools::IntegrationPending {
+                integration_id: "raidhelper".into(),
+                op_name: "add_signup".into(),
+                guild_id: guild,
+                invoker_id: invoker,
+                summary: "Sign you up".into(),
+                params: std::collections::BTreeMap::new(),
+            }),
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Click {
+        Confirm {
+            token: u8,
+            clicker: u64,
+            guild: Option<u64>,
+        },
+        Cancel {
+            token: u8,
+            clicker: u64,
+            guild: Option<u64>,
+        },
+        Store {
+            token: u8,
+            invoker: u64,
+            guild: u64,
+            ttl_secs: u64,
+        },
+        Advance {
+            secs: u64,
+        },
+    }
+
+    fn click_strategy() -> impl Strategy<Value = Click> {
+        prop_oneof![
+            (0u8..4, 1u64..6, prop::option::of(1u64..4)).prop_map(|(token, clicker, guild)| {
+                Click::Confirm {
+                    token,
+                    clicker,
+                    guild,
+                }
+            }),
+            (0u8..4, 1u64..6, prop::option::of(1u64..4)).prop_map(|(token, clicker, guild)| {
+                Click::Cancel {
+                    token,
+                    clicker,
+                    guild,
+                }
+            }),
+            (0u8..4, 1u64..6, 1u64..4, 1u64..8).prop_map(|(token, invoker, guild, ttl_secs)| {
+                Click::Store {
+                    token,
+                    invoker,
+                    guild,
+                    ttl_secs,
+                }
+            }),
+            (0u64..10).prop_map(|secs| Click::Advance { secs }),
+        ]
+    }
+
+    fn token_key(id: u8) -> String {
+        format!("t{id}")
+    }
+
+    /// Peek, refuse a foreign invoker or guild without consuming, then take.
+    fn try_click(
+        book: &TokenBook,
+        token: &str,
+        clicker: u64,
+        guild: Option<u64>,
+        now: Instant,
+    ) -> TakeResult {
+        let Some(record) = book.peek(token, now) else {
+            let _ = book.take_if_invoker(token, clicker, now);
+            return TakeResult::Missing;
+        };
+        if record.invoker_id != clicker {
+            return TakeResult::WrongUser;
+        }
+        if !guild_matches(record.action.guild_id(), guild) {
+            return TakeResult::WrongUser;
+        }
+        book.take_if_invoker(token, clicker, now)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn confirm_token_lifecycle_holds_for_arbitrary_clicks(
+            ops in prop::collection::vec(click_strategy(), 1..40)
+        ) {
+            let book = TokenBook::new();
+            let mut now = Instant::now();
+            let mut applied: HashMap<String, u32> = HashMap::new();
+            let mut spent: HashMap<String, bool> = HashMap::new();
+
+            for op in ops {
+                match op {
+                    Click::Store {
+                        token,
+                        invoker,
+                        guild,
+                        ttl_secs,
+                    } => {
+                        let key = token_key(token);
+                        book.insert(
+                            &key,
+                            record(invoker, guild),
+                            Duration::from_secs(ttl_secs),
+                            now,
+                        );
+                        applied.insert(key.clone(), 0);
+                        spent.insert(key, false);
+                    }
+                    Click::Advance { secs } => {
+                        now += Duration::from_secs(secs);
+                    }
+                    Click::Confirm {
+                        token,
+                        clicker,
+                        guild,
+                    } => {
+                        let key = token_key(token);
+                        let before = book.peek(&key, now);
+                        let result = try_click(&book, &key, clicker, guild, now);
+                        match result {
+                            TakeResult::Taken(taken) => {
+                                prop_assert_eq!(taken.invoker_id, clicker);
+                                prop_assert!(guild_matches(taken.action.guild_id(), guild));
+                                let count = applied.entry(key.clone()).or_insert(0);
+                                *count += 1;
+                                prop_assert!(*count <= 1, "token {key} applied more than once");
+                                prop_assert!(book.peek(&key, now).is_none());
+                                spent.insert(key, true);
+                            }
+                            TakeResult::WrongUser => {
+                                let live = before.expect("wrong-user click still has a live token");
+                                prop_assert_eq!(book.peek(&key, now), Some(live));
+                            }
+                            TakeResult::Missing => {
+                                if spent.get(&key).copied().unwrap_or(false) {
+                                    prop_assert!(book.peek(&key, now).is_none());
+                                }
+                            }
+                        }
+                    }
+                    Click::Cancel {
+                        token,
+                        clicker,
+                        guild,
+                    } => {
+                        let key = token_key(token);
+                        let before = book.peek(&key, now);
+                        let result = try_click(&book, &key, clicker, guild, now);
+                        match result {
+                            TakeResult::Taken(_) => {
+                                spent.insert(key.clone(), true);
+                                prop_assert_eq!(
+                                    try_click(&book, &key, clicker, guild, now),
+                                    TakeResult::Missing
+                                );
+                                prop_assert_eq!(applied.get(&key).copied().unwrap_or(0), 0);
+                            }
+                            TakeResult::WrongUser => {
+                                let live = before.expect("wrong-user cancel still has a live token");
+                                prop_assert_eq!(book.peek(&key, now), Some(live));
+                            }
+                            TakeResult::Missing => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn wrong_invoker_or_guild_never_consumes(
+            invoker in 1u64..1_000,
+            other in 1u64..1_000,
+            guild in 1u64..1_000,
+            other_guild in 1u64..1_000,
+            token in "[a-f0-9]{8}",
+        ) {
+            prop_assume!(invoker != other);
+            prop_assume!(guild != other_guild);
+            let book = TokenBook::new();
+            let now = Instant::now();
+            let rec = record(invoker, guild);
+            book.insert(&token, rec.clone(), Duration::from_secs(300), now);
+
+            prop_assert_eq!(
+                try_click(&book, &token, other, Some(guild), now),
+                TakeResult::WrongUser
+            );
+            prop_assert_eq!(book.peek(&token, now), Some(rec.clone()));
+            prop_assert_eq!(
+                try_click(&book, &token, invoker, Some(other_guild), now),
+                TakeResult::WrongUser
+            );
+            prop_assert_eq!(book.peek(&token, now), Some(rec.clone()));
+            prop_assert_eq!(
+                try_click(&book, &token, invoker, None, now),
+                TakeResult::WrongUser
+            );
+            prop_assert_eq!(book.peek(&token, now), Some(rec.clone()));
+            match try_click(&book, &token, invoker, Some(guild), now) {
+                TakeResult::Taken(taken) => {
+                    prop_assert_eq!(taken.invoker_id, invoker);
+                    prop_assert_eq!(taken.action.guild_id(), guild);
+                }
+                other => prop_assert!(false, "real invoker should take, got {other:?}"),
+            }
+            prop_assert_eq!(
+                try_click(&book, &token, invoker, Some(guild), now),
+                TakeResult::Missing
+            );
+        }
+
+        #[test]
+        fn cancel_or_expiry_makes_confirm_fail_without_apply(
+            invoker in 1u64..500,
+            guild in 1u64..50,
+            ttl_secs in 1u64..5,
+            expire in any::<bool>(),
+        ) {
+            let book = TokenBook::new();
+            let now = Instant::now();
+            let rec = record(invoker, guild);
+            book.insert("tok", rec, Duration::from_secs(ttl_secs), now);
+
+            if expire {
+                let later = now + Duration::from_secs(ttl_secs + 1);
+                prop_assert_eq!(
+                    try_click(&book, "tok", invoker, Some(guild), later),
+                    TakeResult::Missing
+                );
+            } else {
+                match try_click(&book, "tok", invoker, Some(guild), now) {
+                    TakeResult::Taken(_) => {}
+                    other => prop_assert!(false, "cancel should take, got {other:?}"),
+                }
+                prop_assert_eq!(
+                    try_click(&book, "tok", invoker, Some(guild), now),
+                    TakeResult::Missing
+                );
+            }
+        }
+
+        #[test]
+        fn pending_record_json_keeps_invoker_id_first_for_lua(
+            invoker in any::<u64>(),
+            guild in any::<u64>(),
+        ) {
+            let rec = record(invoker, guild);
+            let json = serde_json::to_string(&rec).expect("serialize pending record");
+            prop_assert!(
+                json.starts_with(&format!("{{\"invoker_id\":{invoker}")),
+                "Lua take_if_invoker matches the first invoker_id: {json}"
+            );
+        }
     }
 }

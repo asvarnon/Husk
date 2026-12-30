@@ -2455,4 +2455,71 @@ mod tests {
         assert!(text.contains("HTTP 400"), "{text}");
         assert!(text.contains("Conversation roles must alternate"), "{text}");
     }
+
+    #[test]
+    fn admin_write_bursts_never_exceed_the_batch_cap() {
+        use proptest::prelude::*;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        proptest!(ProptestConfig { cases: 16, failure_persistence: None, ..ProptestConfig::default() }, |(burst in 0usize..16)| {
+            rt.block_on(async {
+                let hits = Arc::new(AtomicUsize::new(0));
+                let mut tools = ToolSet::new();
+                tools.push(Arc::new(ConfirmWrite { hits: hits.clone() }));
+                let calls: Vec<(String, serde_json::Value)> = (0..burst)
+                    .map(|i| {
+                        (
+                            format!("c{i}"),
+                            serde_json::json!({"name": format!("Cat{i}")}),
+                        )
+                    })
+                    .collect();
+                let call_refs: Vec<(&str, &str, serde_json::Value)> = calls
+                    .iter()
+                    .map(|(id, args)| (id.as_str(), "confirm_write", args.clone()))
+                    .collect();
+                let responses = if burst == 0 {
+                    vec![r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"none"}}]}"#.into()]
+                } else {
+                    vec![
+                        tool_reply_calls(&call_refs),
+                        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"split the plan"}}]}"#.into(),
+                    ]
+                };
+                let out = chat_once(&tools, responses).await;
+                let dispatched = hits.load(Ordering::SeqCst);
+                prop_assert!(dispatched <= MAX_ADMIN_BATCH);
+                if burst > MAX_ADMIN_BATCH {
+                    prop_assert_eq!(dispatched, MAX_ADMIN_BATCH);
+                    match out {
+                        ChatOutput::Reply(_) => {}
+                        ChatOutput::Confirm(_) => {
+                            prop_assert!(false, "overflow batch asked for confirm");
+                        }
+                    }
+                } else if burst == 0 {
+                    prop_assert_eq!(dispatched, 0);
+                } else {
+                    prop_assert_eq!(dispatched, burst);
+                    match out {
+                        ChatOutput::Confirm(action) => {
+                            let count = match action {
+                                PendingAction::DiscordAdmin(_) => 1,
+                                PendingAction::DiscordAdminBatch(batch) => batch.actions.len(),
+                                PendingAction::Integration(_) => 0,
+                            };
+                            prop_assert!(count <= MAX_ADMIN_BATCH);
+                            prop_assert_eq!(count, burst);
+                        }
+                        ChatOutput::Reply(text) => {
+                            prop_assert!(false, "expected confirm, got {text}");
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        });
+    }
 }
