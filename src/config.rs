@@ -23,6 +23,7 @@ pub(crate) struct StartupConfig {
     pub(crate) secrets_key: Option<[u8; 32]>,
     pub(crate) state_path: PathBuf,
     pub(crate) webhook_addr: Option<SocketAddr>,
+    pub(crate) guardrails: LlmGuardrails,
 }
 
 impl StartupConfig {
@@ -134,6 +135,7 @@ impl StartupConfig {
             ),
             _ => None,
         };
+        let guardrails = LlmGuardrails::from_env(&get);
 
         Ok(Self {
             token,
@@ -152,6 +154,7 @@ impl StartupConfig {
             secrets_key,
             state_path,
             webhook_addr,
+            guardrails,
         })
     }
 }
@@ -161,6 +164,7 @@ pub(crate) struct EvalEndpoint {
     pub(crate) base_url: String,
     pub(crate) model: String,
     pub(crate) api_key: Option<String>,
+    pub(crate) guardrails: LlmGuardrails,
 }
 
 impl EvalEndpoint {
@@ -185,7 +189,138 @@ impl EvalEndpoint {
             base_url,
             model,
             api_key,
+            guardrails: LlmGuardrails::from_env(&get),
         })
+    }
+}
+
+/// Generation limits shared by live chat and `husk --eval`.
+///
+/// `max_tokens: None` means the cap is disabled and omitted from the request.
+/// `presence_penalty: None` means the field is omitted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LlmGuardrails {
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) presence_penalty: Option<f32>,
+    pub(crate) timeout_secs: u64,
+}
+
+impl LlmGuardrails {
+    pub(crate) const DEFAULT_MAX_TOKENS: u32 = 4096;
+    pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 120;
+    const MIN_MAX_TOKENS: u32 = 256;
+    const MAX_MAX_TOKENS: u32 = 65_536;
+    const MIN_TIMEOUT_SECS: u64 = 10;
+    const MAX_TIMEOUT_SECS: u64 = 600;
+
+    pub(crate) fn from_env(get: &impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            max_tokens: parse_max_tokens(get),
+            presence_penalty: parse_presence_penalty(get),
+            timeout_secs: parse_timeout_secs(get),
+        }
+    }
+}
+
+impl Default for LlmGuardrails {
+    fn default() -> Self {
+        Self::from_env(&|_| None)
+    }
+}
+
+fn parse_max_tokens(get: &impl Fn(&str) -> Option<String>) -> Option<u32> {
+    const NAME: &str = "LLM_MAX_TOKENS";
+    let Some(raw) = get(NAME) else {
+        return Some(LlmGuardrails::DEFAULT_MAX_TOKENS);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(LlmGuardrails::DEFAULT_MAX_TOKENS);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(0) => None,
+        Ok(n) if (LlmGuardrails::MIN_MAX_TOKENS..=LlmGuardrails::MAX_MAX_TOKENS).contains(&n) => {
+            Some(n)
+        }
+        Ok(n) => {
+            tracing::warn!(
+                name = NAME,
+                value = n,
+                default = LlmGuardrails::DEFAULT_MAX_TOKENS,
+                min = LlmGuardrails::MIN_MAX_TOKENS,
+                max = LlmGuardrails::MAX_MAX_TOKENS,
+                "env var out of range; using default"
+            );
+            Some(LlmGuardrails::DEFAULT_MAX_TOKENS)
+        }
+        Err(_) => {
+            tracing::warn!(
+                name = NAME,
+                value = trimmed,
+                default = LlmGuardrails::DEFAULT_MAX_TOKENS,
+                "invalid integer env var; using default"
+            );
+            Some(LlmGuardrails::DEFAULT_MAX_TOKENS)
+        }
+    }
+}
+
+fn parse_presence_penalty(get: &impl Fn(&str) -> Option<String>) -> Option<f32> {
+    const NAME: &str = "LLM_PRESENCE_PENALTY";
+    let raw = get(NAME)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<f32>() {
+        Ok(n) if n.is_finite() && (-2.0..=2.0).contains(&n) => Some(n),
+        other => {
+            tracing::warn!(
+                name = NAME,
+                value = trimmed,
+                parsed = ?other.ok(),
+                "LLM_PRESENCE_PENALTY must be finite and in -2.0..=2.0; omitting it"
+            );
+            None
+        }
+    }
+}
+
+fn parse_timeout_secs(get: &impl Fn(&str) -> Option<String>) -> u64 {
+    const NAME: &str = "LLM_TIMEOUT_SECS";
+    let Some(raw) = get(NAME) else {
+        return LlmGuardrails::DEFAULT_TIMEOUT_SECS;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return LlmGuardrails::DEFAULT_TIMEOUT_SECS;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(n)
+            if (LlmGuardrails::MIN_TIMEOUT_SECS..=LlmGuardrails::MAX_TIMEOUT_SECS).contains(&n) =>
+        {
+            n
+        }
+        Ok(n) => {
+            tracing::warn!(
+                name = NAME,
+                value = n,
+                default = LlmGuardrails::DEFAULT_TIMEOUT_SECS,
+                min = LlmGuardrails::MIN_TIMEOUT_SECS,
+                max = LlmGuardrails::MAX_TIMEOUT_SECS,
+                "env var out of range; using default"
+            );
+            LlmGuardrails::DEFAULT_TIMEOUT_SECS
+        }
+        Err(_) => {
+            tracing::warn!(
+                name = NAME,
+                value = trimmed,
+                default = LlmGuardrails::DEFAULT_TIMEOUT_SECS,
+                "invalid integer env var; using default"
+            );
+            LlmGuardrails::DEFAULT_TIMEOUT_SECS
+        }
     }
 }
 
@@ -485,6 +620,121 @@ mod tests {
             "http://localhost:11434"
         );
     }
+
+    fn both_guardrails(extra: &[(&str, &str)]) -> (LlmGuardrails, LlmGuardrails) {
+        let mut startup = sample();
+        let mut eval = HashMap::from([
+            (
+                "LLM_BASE_URL".to_string(),
+                "http://127.0.0.1:8080/v1".to_string(),
+            ),
+            ("LLM_MODEL".to_string(), "husk-model".to_string()),
+        ]);
+        for (key, value) in extra {
+            startup.insert((*key).to_string(), (*value).to_string());
+            eval.insert((*key).to_string(), (*value).to_string());
+        }
+        let cfg = parse(&startup).expect("startup");
+        let endpoint = EvalEndpoint::from_vars(|key| eval.get(key).cloned()).expect("eval");
+        (cfg.guardrails, endpoint.guardrails)
+    }
+
+    fn assert_same_guardrails(extra: &[(&str, &str)], expected: LlmGuardrails) {
+        let (startup, eval) = both_guardrails(extra);
+        assert_eq!(startup, expected);
+        assert_eq!(eval, expected);
+    }
+
+    #[test]
+    fn llm_guardrails_default_when_unset() {
+        assert_same_guardrails(&[], LlmGuardrails::default());
+        assert_eq!(
+            LlmGuardrails::default(),
+            LlmGuardrails {
+                max_tokens: Some(4096),
+                presence_penalty: None,
+                timeout_secs: 120,
+            }
+        );
+    }
+
+    #[test]
+    fn llm_max_tokens_zero_disables_the_cap() {
+        assert_same_guardrails(
+            &[("LLM_MAX_TOKENS", "0")],
+            LlmGuardrails {
+                max_tokens: None,
+                presence_penalty: None,
+                timeout_secs: 120,
+            },
+        );
+        assert_same_guardrails(
+            &[("LLM_MAX_TOKENS", " 0 ")],
+            LlmGuardrails {
+                max_tokens: None,
+                presence_penalty: None,
+                timeout_secs: 120,
+            },
+        );
+    }
+
+    #[test]
+    fn llm_guardrails_accept_custom_values() {
+        assert_same_guardrails(
+            &[
+                ("LLM_MAX_TOKENS", "256"),
+                ("LLM_PRESENCE_PENALTY", " 0.25 "),
+                ("LLM_TIMEOUT_SECS", "10"),
+            ],
+            LlmGuardrails {
+                max_tokens: Some(256),
+                presence_penalty: Some(0.25),
+                timeout_secs: 10,
+            },
+        );
+        assert_same_guardrails(
+            &[
+                ("LLM_MAX_TOKENS", "65536"),
+                ("LLM_PRESENCE_PENALTY", "-2"),
+                ("LLM_TIMEOUT_SECS", "600"),
+            ],
+            LlmGuardrails {
+                max_tokens: Some(65536),
+                presence_penalty: Some(-2.0),
+                timeout_secs: 600,
+            },
+        );
+        assert_same_guardrails(
+            &[("LLM_PRESENCE_PENALTY", "2.0")],
+            LlmGuardrails {
+                max_tokens: Some(4096),
+                presence_penalty: Some(2.0),
+                timeout_secs: 120,
+            },
+        );
+    }
+
+    #[test]
+    fn llm_guardrails_reject_out_of_range_and_garbage() {
+        let fallback = LlmGuardrails::default();
+        for raw in ["255", "65537", "abc", "", "  ", "-1", "1.5"] {
+            assert_same_guardrails(&[("LLM_MAX_TOKENS", raw)], fallback);
+        }
+        for raw in ["9", "601", "nope", "", "  ", "-5", "120.5"] {
+            assert_same_guardrails(&[("LLM_TIMEOUT_SECS", raw)], fallback);
+        }
+        for raw in [
+            "2.1", "-2.1", "NaN", "nan", "inf", "-inf", "Infinity", "1e39", "nope", "",
+        ] {
+            assert_same_guardrails(
+                &[("LLM_PRESENCE_PENALTY", raw)],
+                LlmGuardrails {
+                    presence_penalty: None,
+                    ..fallback
+                },
+            );
+        }
+    }
 }
 
 /// Property checks that startup URL and socket parsing fail closed.
@@ -574,5 +824,59 @@ mod proptest_invariants {
             search.insert("SEARXNG_URL".to_string(), raw);
             let _ = parse(&search);
         }
+
+        #[test]
+        fn garbage_llm_guardrails_stay_in_range(
+            max_tokens in ".{0,40}",
+            penalty in ".{0,40}",
+            timeout in ".{0,40}",
+        ) {
+            let guardrails = LlmGuardrails::from_env(&|name| match name {
+                "LLM_MAX_TOKENS" => Some(max_tokens.clone()),
+                "LLM_PRESENCE_PENALTY" => Some(penalty.clone()),
+                "LLM_TIMEOUT_SECS" => Some(timeout.clone()),
+                _ => None,
+            });
+            prop_assert!(guardrail_in_range(&guardrails), "{guardrails:?}");
+
+            let mut startup = sample();
+            startup.insert("LLM_MAX_TOKENS".to_string(), max_tokens.clone());
+            startup.insert("LLM_PRESENCE_PENALTY".to_string(), penalty.clone());
+            startup.insert("LLM_TIMEOUT_SECS".to_string(), timeout.clone());
+            let cfg = parse(&startup).expect("startup");
+            prop_assert!(guardrail_in_range(&cfg.guardrails), "{:?}", cfg.guardrails);
+            prop_assert_eq!(cfg.guardrails, guardrails);
+
+            let eval_vars = HashMap::from([
+                (
+                    "LLM_BASE_URL".to_string(),
+                    "http://127.0.0.1:8080/v1".to_string(),
+                ),
+                ("LLM_MODEL".to_string(), "husk-model".to_string()),
+                ("LLM_MAX_TOKENS".to_string(), max_tokens),
+                ("LLM_PRESENCE_PENALTY".to_string(), penalty),
+                ("LLM_TIMEOUT_SECS".to_string(), timeout),
+            ]);
+            let endpoint =
+                EvalEndpoint::from_vars(|key| eval_vars.get(key).cloned()).expect("eval");
+            prop_assert!(
+                guardrail_in_range(&endpoint.guardrails),
+                "{:?}",
+                endpoint.guardrails
+            );
+            prop_assert_eq!(endpoint.guardrails, guardrails);
+        }
+    }
+
+    fn guardrail_in_range(guardrails: &LlmGuardrails) -> bool {
+        let tokens_ok = match guardrails.max_tokens {
+            None => true,
+            Some(n) => (256..=65_536).contains(&n),
+        };
+        let penalty_ok = match guardrails.presence_penalty {
+            None => true,
+            Some(n) => n.is_finite() && (-2.0..=2.0).contains(&n),
+        };
+        tokens_ok && penalty_ok && (10..=600).contains(&guardrails.timeout_secs)
     }
 }

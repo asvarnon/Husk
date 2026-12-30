@@ -8,6 +8,9 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `LLM_BASE_URL` | OpenAI-compatible backend base URL — the **full base including the version path**, exactly as you'd give an OpenAI SDK. Husk appends only `/chat/completions`; it does not assume `/v1`. Examples: `http://host.docker.internal:11434/v1` (Ollama), `http://host:8080/v1` (llama.cpp), `https://api.openai.com/v1` (OpenAI), `https://api.z.ai/api/paas/v4` (Z.ai / GLM). |
 | `LLM_MODEL` | Model name — used for both chat and distillation. e.g. `gemma2:latest` (Ollama), or the model id your runner reports. |
 | `LLM_API_KEY` | Optional. Bearer token for hosted gateways (OpenAI, LM Studio, …). Local runners (Ollama, llama.cpp) ignore it. Applies to **both** chat and distillation. |
+| `LLM_MAX_TOKENS` | Optional. Max completion tokens per chat round. Default `4096`. `0` omits the cap. Values outside `256`–`65536` are ignored and the default is used. |
+| `LLM_PRESENCE_PENALTY` | Optional. OpenAI `presence_penalty`, finite and in `-2.0`–`2.0`. Unset omits the field. Invalid values are ignored. A small value (`0.2`–`0.4`) helps small local thinking models avoid runaway `<think>` loops. |
+| `LLM_TIMEOUT_SECS` | Optional. Per-round chat HTTP timeout in seconds. Default `120`. Valid range `10`–`600`; other values are ignored and the default is used. |
 | `REDIS_URL` | Redis connection string, e.g. `redis://redis:6379` |
 | `SEARXNG_URL` | Optional. SearXNG JSON search endpoint, e.g. `http://<host>:8888/search`. Omit to disable web search (see [Web search](#web-search-optional)). |
 | `HUSK_FETCH_MAX_CHARS` | Optional. Character cap on text returned by `fetch_url`. Default `28000`. Values outside `1000`–`100000` are ignored and the default is used. |
@@ -129,4 +132,4 @@ llama-server --jinja -m <model.gguf> --port 8080
 # LLM_BASE_URL=http://<host>:8080/v1
 ```
 
-For thinking/reasoning models (such as Qwen3.5), also pass `--reasoning-format deepseek --reasoning on` so reasoning stays separated from tool calls and final replies.
+For thinking/reasoning models (such as Qwen3.5), also pass `--reasoning-format deepseek --reasoning on` so reasoning stays separated from tool calls and final replies. Small local thinking models can loop inside `<think>` without a token cap; keep `LLM_MAX_TOKENS` at the default `4096` (or set `LLM_PRESENCE_PENALTY` around `0.2`–`0.4`). Hosted models can raise `LLM_MAX_TOKENS` or set it to `0`. `LLM_TIMEOUT_SECS` drops a stalled round instead of hanging the turn.

@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::config::LlmGuardrails;
 use crate::redis::{self, StoredMessage};
 use crate::tools::{PendingAction, ToolContext, ToolOutcome, ToolSet};
 
@@ -77,6 +78,12 @@ struct ChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'a str>,
     stream: bool,
+    /// Omitted when `LLM_MAX_TOKENS=0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    /// Omitted unless `LLM_PRESENCE_PENALTY` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
 }
 
 // OpenAI returns the reply nested under `choices[0].message`, not a top-level `message`.
@@ -229,6 +236,7 @@ pub async fn run_chat(
     tool_cx: &ToolContext,
     memory_block: Option<&str>,
     api_key: Option<&str>,
+    guardrails: &LlmGuardrails,
 ) -> Result<ChatOutput> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     // Advertise only the tools this invoker may use. Dispatch still sees the full set,
@@ -303,6 +311,8 @@ pub async fn run_chat(
             tools: advertised.clone(),
             tool_choice: if force_answer { Some("none") } else { None },
             stream: false,
+            max_tokens: guardrails.max_tokens,
+            presence_penalty: guardrails.presence_penalty,
         };
 
         // Diagnostic: the exact wire body, to diff against a known-good curl when a runner's
@@ -326,12 +336,31 @@ pub async fn run_chat(
         );
 
         // Attach the bearer token only when configured — local runners need no auth.
+        // The per-round timeout overrides the shared client timeout so a stalled
+        // generation drops this request instead of holding the turn.
         let started = Instant::now();
-        let mut request = client.post(&url).json(&req);
+        let mut request = client
+            .post(&url)
+            .timeout(Duration::from_secs(guardrails.timeout_secs))
+            .json(&req);
         if let Some(key) = api_key {
             request = request.bearer_auth(key);
         }
-        let resp = decode_chat_response(request.send().await?).await?;
+        let sent = match request.send().await {
+            Ok(resp) => resp,
+            Err(err) if err.is_timeout() => {
+                tracing::warn!(
+                    timeout_secs = guardrails.timeout_secs,
+                    "LLM request timed out; the round was dropped"
+                );
+                return Err(anyhow!(
+                    "LLM request timed out after {}s (LLM_TIMEOUT_SECS)",
+                    guardrails.timeout_secs
+                ));
+            }
+            Err(err) => return Err(anyhow!(err)),
+        };
+        let resp = decode_chat_response(sent).await?;
         tracing::debug!(
             round = round + 1,
             elapsed_ms = started.elapsed().as_millis(),
@@ -344,6 +373,12 @@ pub async fn run_chat(
             .next()
             .ok_or_else(|| anyhow!("chat response had no choices"))?;
         let finish_reason = choice.finish_reason;
+        if finish_reason.as_deref() == Some("length") {
+            tracing::warn!(
+                max_tokens = ?guardrails.max_tokens,
+                "LLM round hit LLM_MAX_TOKENS; raise LLM_MAX_TOKENS if the model needs a larger reasoning budget"
+            );
+        }
         let mut assistant_msg = choice.message;
         round += 1;
 
@@ -1258,9 +1293,35 @@ mod tests {
             &cx,
             None,
             None,
+            &LlmGuardrails::default(),
         )
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn chat_request_includes_guardrails_only_when_set() {
+        let bare = ChatRequest {
+            model: "m",
+            messages: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            stream: false,
+            max_tokens: None,
+            presence_penalty: None,
+        };
+        let omitted = serde_json::to_value(&bare).expect("serialize");
+        assert!(omitted.get("max_tokens").is_none(), "{omitted}");
+        assert!(omitted.get("presence_penalty").is_none(), "{omitted}");
+
+        let set = ChatRequest {
+            max_tokens: Some(4096),
+            presence_penalty: Some(0.25),
+            ..bare
+        };
+        let included = serde_json::to_value(&set).expect("serialize");
+        assert_eq!(included["max_tokens"], 4096, "{included}");
+        assert_eq!(included["presence_penalty"], 0.25, "{included}");
     }
 
     #[test]
@@ -1492,6 +1553,7 @@ mod tests {
             &cx,
             None,
             None,
+            &LlmGuardrails::default(),
         )
         .await
         .unwrap();
@@ -1516,6 +1578,7 @@ mod tests {
             &cx,
             None,
             None,
+            &LlmGuardrails::default(),
         )
         .await
         .unwrap();
@@ -2136,6 +2199,7 @@ mod tests {
             &cx,
             None,
             None,
+            &LlmGuardrails::default(),
         )
         .await;
         let bodies = seen.lock().await.clone();
@@ -2562,6 +2626,7 @@ mod tests {
             &cx,
             None,
             None,
+            &LlmGuardrails::default(),
         )
         .await;
         match out {
