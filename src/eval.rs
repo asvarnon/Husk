@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::EvalEndpoint;
+use crate::config::{EvalEndpoint, LlmGuardrails};
 use crate::llm::{run_chat, ChatOutput};
 use crate::redis::StoredMessage;
 use crate::tools::{
@@ -161,6 +161,7 @@ struct EvalJob {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    guardrails: LlmGuardrails,
     persona: String,
     runs: u32,
     out: Option<PathBuf>,
@@ -332,6 +333,7 @@ pub(crate) async fn run_from_env(
         base_url: endpoint.base_url,
         model: endpoint.model,
         api_key: endpoint.api_key,
+        guardrails: endpoint.guardrails,
         persona,
         runs,
         out,
@@ -536,6 +538,7 @@ async fn run_case(case: &EvalCase, job: &EvalJob) -> anyhow::Result<CaseResult> 
             &cx,
             case.memory_block.as_deref(),
             job.api_key.as_deref(),
+            &job.guardrails,
         )
         .await;
         total_ms += started.elapsed().as_millis();
@@ -1010,6 +1013,7 @@ mod tests {
             base_url,
             model: "eval-model".to_string(),
             api_key: None,
+            guardrails: LlmGuardrails::default(),
             persona: DEFAULT_EVAL_PERSONA.to_string(),
             runs,
             out,

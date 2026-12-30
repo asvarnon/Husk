@@ -48,6 +48,8 @@ pub struct BotData {
     pub llm_model: String,
     /// Optional bearer token for the chat endpoint and for distillation. Local runners ignore it.
     pub llm_api_key: Option<String>,
+    /// Token cap, presence penalty, and per-round timeout for chat completions.
+    pub llm_guardrails: crate::config::LlmGuardrails,
     /// Discord user id allowed to edit the global persona lexicon. `None` disables `/lexicon`.
     /// Default member permissions can be overridden by server admins, so the handler checks this
     /// itself. The lexicon file is global, not per guild.
@@ -272,6 +274,7 @@ impl Handler {
             &tool_cx,
             memory_block.as_deref(),
             self.data.llm_api_key.as_deref(),
+            &self.data.llm_guardrails,
         )
         .await?;
 

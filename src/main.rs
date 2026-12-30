@@ -164,6 +164,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         secrets_key,
         state_path,
         webhook_addr,
+        guardrails,
     } = config;
 
     // Client::new() sets no request timeout. Bound the shared LLM and SearXNG
@@ -322,6 +323,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         llm_base_url,
         llm_model,
         llm_api_key,
+        llm_guardrails: guardrails,
         searxng_url,
         system_prompt,
         http,
