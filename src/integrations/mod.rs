@@ -33,7 +33,7 @@ pub async fn tools_for(
     manifests: &[Arc<Manifest>],
     executor: &Arc<Executor>,
     store: &Arc<IntegrationStore>,
-    guild_admin: Arc<dyn crate::discord_admin::GuildAdmin>,
+    admin: crate::discord_admin::actions::AdminDeps,
 ) -> ToolSet {
     let mut tools = ToolSet::new();
     if let Some(url) = searxng_url {
@@ -55,6 +55,6 @@ pub async fn tools_for(
             tools.push(Arc::new(OfferedTool { inner, show }));
         }
     }
-    crate::discord_admin::register_tools(&mut tools, cx, store.clone(), guild_admin).await;
+    crate::discord_admin::register_tools(&mut tools, cx, admin).await;
     tools
 }

@@ -24,9 +24,33 @@ pub use web_search::WebSearchTool;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
+    /// Routine Discord creates and edits. `call` applies them immediately.
+    AutoWrite,
+    /// Destructive or security-sensitive Discord writes. `call` stops for Confirm.
+    ConfirmWrite,
     WriteSelf,
     WriteOthers,
     Admin,
+}
+
+impl Access {
+    /// True when this access class changes Discord or an integration.
+    pub fn is_write(self) -> bool {
+        !matches!(self, Access::Read)
+    }
+
+    /// True when `run_chat` must hold the write for a Discord Confirm button.
+    pub fn needs_confirm(self) -> bool {
+        matches!(
+            self,
+            Access::ConfirmWrite | Access::WriteSelf | Access::WriteOthers | Access::Admin
+        )
+    }
+
+    /// True when Discord admin Confirm batching applies to this tool.
+    pub fn is_confirm_write(self) -> bool {
+        matches!(self, Access::ConfirmWrite)
+    }
 }
 
 /// Integration write waiting for Confirm. Parameters are already bound.
@@ -100,6 +124,10 @@ impl Tool for OfferedTool {
         self.inner.access()
     }
 
+    fn access_for(&self, args: &serde_json::Value) -> Access {
+        self.inner.access_for(args)
+    }
+
     fn required(&self) -> Permissions {
         self.inner.required()
     }
@@ -169,6 +197,10 @@ pub trait Tool: Send + Sync {
     #[allow(dead_code)]
     fn access(&self) -> Access {
         Access::Read
+    }
+    /// Access for one invocation. Mixed tools override this from the arguments.
+    fn access_for(&self, _args: &serde_json::Value) -> Access {
+        self.access()
     }
     #[allow(dead_code)]
     fn required(&self) -> Permissions {
@@ -249,13 +281,9 @@ impl ToolSet {
 
     /// True when this turn is offering a tool that changes Discord or an integration.
     pub fn advertises_write(&self, cx: &ToolContext) -> bool {
-        self.tools.iter().any(|tool| {
-            tool.advertise(cx)
-                && matches!(
-                    tool.access(),
-                    Access::WriteSelf | Access::WriteOthers | Access::Admin
-                )
-        })
+        self.tools
+            .iter()
+            .any(|tool| tool.advertise(cx) && tool.access().is_write())
     }
 
     pub async fn dispatch(

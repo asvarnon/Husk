@@ -1,11 +1,13 @@
 //! Native Discord server-management tools.
 //!
 //! A guild opts in with `/server-tools`. Reads list channels, roles, and
-//! threads. Writes wait for the invoker's Confirm click and are re-validated
-//! against fresh Discord state before they run.
+//! threads. Routine creates and edits apply immediately. Destructive and
+//! security-sensitive writes wait for the invoker's Confirm click and are
+//! re-validated against fresh Discord state before they run.
 
 pub(crate) mod actions;
 mod cache;
+mod confirm;
 mod gateway;
 pub(crate) mod members;
 mod policy;
@@ -14,9 +16,10 @@ mod tools;
 #[cfg(test)]
 pub use actions::AdminAction;
 pub use actions::{
-    execute_confirmed, execute_confirmed_batch, AdminBatchPending, AdminPending, RedisWriteLimit,
-    ADMIN_BATCH_MAX,
+    execute_confirmed, execute_confirmed_batch, AdminBatchPending, AdminDeps, AdminPending,
+    RedisWriteLimit, ADMIN_BATCH_MAX,
 };
+pub use confirm::VerifiedConfirm;
 pub(crate) use policy::discord_timestamp_f;
 pub(crate) use tools::{is_admin_tool_name, schema_tool};
 
