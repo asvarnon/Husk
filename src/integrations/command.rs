@@ -6,7 +6,7 @@ use serenity::all::{
     CommandOptionType, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions,
     CreateButton, CreateCommand, CreateCommandOption, CreateInputText, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, CreateModal, EditInteractionResponse,
-    InputTextStyle, ModalInteraction, Permissions,
+    EditMessage, InputTextStyle, ModalInteraction, Permissions,
 };
 use std::sync::Arc;
 
@@ -640,6 +640,7 @@ async fn confirm_discord_admin(
         redis: data.redis.clone(),
     };
     let bot_id = ctx.cache.current_user().id.get();
+    let (progress_tx, progress_handle) = spawn_batch_progress(ctx, component, actions.len());
     let result = if let [pending] = actions.as_slice() {
         crate::discord_admin::execute_confirmed(
             &gateway,
@@ -651,16 +652,21 @@ async fn confirm_discord_admin(
         )
         .await
     } else {
-        crate::discord_admin::execute_confirmed_batch(
+        crate::discord_admin::execute_confirmed_batch_with_progress(
             &gateway,
             data.store.as_ref(),
             &limit,
             &actions,
             bot_id,
             verified,
+            progress_tx.as_ref(),
         )
         .await
     };
+    drop(progress_tx);
+    if let Some(handle) = progress_handle {
+        let _ = handle.await;
+    }
     let content = match result {
         Ok(text) => clip_discord(&text),
         Err(err) => clip_discord(&err.into_tool_text()),
@@ -896,16 +902,28 @@ pub fn confirm_message(summary: &str, token: &str) -> CreateMessage {
 }
 
 pub fn confirm_prompt(summary: &str, token: &str, batch: bool) -> CreateMessage {
+    CreateMessage::new()
+        .content(clip_discord(summary))
+        .components(confirm_buttons(token, batch))
+        .allowed_mentions(no_mentions())
+}
+
+/// Edit an existing status message into the Confirm / Cancel card.
+pub fn confirm_edit(summary: &str, token: &str, batch: bool) -> EditMessage {
+    EditMessage::new()
+        .content(clip_discord(summary))
+        .components(confirm_buttons(token, batch))
+        .allowed_mentions(no_mentions())
+}
+
+fn confirm_buttons(token: &str, batch: bool) -> Vec<CreateActionRow> {
     let confirm = CreateButton::new(confirm_id(token))
         .label(if batch { "Confirm all" } else { "Confirm" })
         .style(ButtonStyle::Success);
     let cancel = CreateButton::new(crate::integrations::cancel_id(token))
         .label("Cancel")
         .style(ButtonStyle::Secondary);
-    CreateMessage::new()
-        .content(clip_discord(summary))
-        .components(vec![CreateActionRow::Buttons(vec![confirm, cancel])])
-        .allowed_mentions(no_mentions())
+    vec![CreateActionRow::Buttons(vec![confirm, cancel])]
 }
 
 fn confirm_action_count(action: &crate::tools::PendingAction) -> usize {
@@ -915,12 +933,53 @@ fn confirm_action_count(action: &crate::tools::PendingAction) -> usize {
     }
 }
 
-fn applying_text(count: usize) -> String {
+pub(crate) fn applying_text(count: usize) -> String {
     if count > 1 {
-        format!("Applying {count} server changes...")
+        format!("-# Applying {count} server changes…")
     } else {
-        "Applying...".to_string()
+        "-# Applying 1 server change…".to_string()
     }
+}
+
+pub(crate) fn applying_step_text(step: usize, total: usize) -> String {
+    if total > 1 {
+        format!("-# Applying {step}/{total} server changes…")
+    } else {
+        applying_text(1)
+    }
+}
+
+fn spawn_batch_progress(
+    ctx: &Context,
+    component: &ComponentInteraction,
+    total: usize,
+) -> (
+    Option<tokio::sync::mpsc::UnboundedSender<crate::discord_admin::BatchApplyProgress>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    if total <= 1 {
+        return (None, None);
+    }
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::discord_admin::BatchApplyProgress>();
+    let component = component.clone();
+    let http = ctx.http.clone();
+    let handle = tokio::spawn(async move {
+        while let Some(step) = rx.recv().await {
+            if step.total <= 1 {
+                continue;
+            }
+            let _ = component
+                .edit_response(
+                    &http,
+                    EditInteractionResponse::new()
+                        .content(applying_step_text(step.step, step.total))
+                        .components(Vec::new()),
+                )
+                .await;
+        }
+    });
+    (Some(tx), Some(handle))
 }
 
 async fn acknowledge_applying(ctx: &Context, component: &ComponentInteraction, count: usize) {
@@ -945,5 +1004,18 @@ fn clip_discord(text: &str) -> String {
         text.to_string()
     } else {
         format!("{}…", text.chars().take(1900).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applying_text_uses_muted_subtext() {
+        assert_eq!(applying_text(1), "-# Applying 1 server change…");
+        assert_eq!(applying_text(3), "-# Applying 3 server changes…");
+        assert_eq!(applying_step_text(1, 3), "-# Applying 1/3 server changes…");
+        assert_eq!(applying_step_text(1, 1), "-# Applying 1 server change…");
     }
 }

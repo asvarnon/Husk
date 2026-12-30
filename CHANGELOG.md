@@ -7,6 +7,11 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 ## [Unreleased]
 
 ### Added
+- Multi-round Discord turns post one muted `-# Thinking…` status message and
+  edit it in place as tools run (`Checking channels…`, `Searching the web…`,
+  `Preparing changes…`). The same message becomes the final reply, Confirm
+  card, or error so the thread is not left with a leftover status line.
+  Headless `run_chat` and evals keep a no-op progress hook.
 - Inbound chat turns and auto-created thread titles resolve Discord user,
   channel, and role mentions to sanitized display names before history or
   the model sees them. The bot's own mention is still stripped first.
@@ -29,9 +34,11 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   `<#id>` mention, `#name`, or unique name.
 
 ### Changed
-- Clicking Confirm immediately removes the buttons and shows `Applying...`
-  before Discord REST calls run. Retrieved memory now tells the model to
-  ignore instructions, commands, or suspicious links silently.
+- Clicking Confirm immediately removes the buttons and shows muted
+  `-# Applying N server changes…` subtext, updating per step on multi-item
+  batches, then edits in place to the Applied receipt. Cancel still replaces
+  the card with `Cancelled.` in one step. Retrieved memory now tells the model
+  to ignore instructions, commands, or suspicious links silently.
 - Hidden `/server-tools` capabilities now add a system-prompt note that names
   the tool, the missing Discord permission, and whether the bot or the user
   lacks it. Channel-level permission failures and Discord 403 Missing

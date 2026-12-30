@@ -14,10 +14,12 @@ mod policy;
 mod tools;
 
 #[cfg(test)]
+pub use actions::execute_confirmed_batch;
+#[cfg(test)]
 pub use actions::AdminAction;
 pub use actions::{
-    execute_confirmed, execute_confirmed_batch, AdminBatchPending, AdminDeps, AdminPending,
-    RedisWriteLimit, ADMIN_BATCH_MAX,
+    execute_confirmed, execute_confirmed_batch_with_progress, AdminBatchPending, AdminDeps,
+    AdminPending, BatchApplyProgress, RedisWriteLimit, ADMIN_BATCH_MAX,
 };
 pub use confirm::VerifiedConfirm;
 pub(crate) use policy::discord_timestamp_f;

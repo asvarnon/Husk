@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::LlmGuardrails;
 use crate::redis::{self, StoredMessage};
@@ -11,6 +12,98 @@ use crate::tools::{PendingAction, ToolContext, ToolOutcome, ToolSet};
 pub enum ChatOutput {
     Reply(String),
     Confirm(PendingAction),
+}
+
+/// Optional sink for human-friendly turn progress. Discord posts these as muted
+/// subtext. Headless tests and evals pass `None`.
+pub type ChatProgressTx = UnboundedSender<ChatProgressEvent>;
+
+/// Phase update from [`run_chat`]. Labels stay Discord-agnostic; the handler
+/// maps them onto `-#` subtext.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatProgressEvent {
+    Thinking,
+    Tool(String),
+    PreparingChanges,
+}
+
+/// Map a tool name onto a short progress label.
+pub fn tool_progress_label(name: &str) -> &'static str {
+    match name {
+        "discord_list_channels" => "Checking channels…",
+        "discord_list_roles" => "Checking roles…",
+        "discord_list_threads" => "Checking threads…",
+        "discord_list_members" => "Checking members…",
+        "discord_list_messages" => "Checking messages…",
+        "discord_list_invites" => "Checking invites…",
+        "discord_list_events" => "Checking events…",
+        "web_search" => "Searching the web…",
+        "fetch_url" => "Fetching page…",
+        "discord_create_category"
+        | "discord_create_channel"
+        | "discord_edit_channel"
+        | "discord_create_role"
+        | "discord_edit_role"
+        | "discord_set_channel_overwrite"
+        | "discord_archive_thread"
+        | "discord_delete_channel"
+        | "discord_delete_role"
+        | "discord_member_role"
+        | "discord_moderate_member"
+        | "discord_manage_messages"
+        | "discord_manage_invite"
+        | "discord_send_message"
+        | "discord_manage_event"
+        | "discord_create_thread" => "Updating server…",
+        _ if name.starts_with("discord_") => "Updating server…",
+        _ => "Working…",
+    }
+}
+
+/// Human-friendly label for a progress event.
+pub fn progress_event_label(event: &ChatProgressEvent) -> &'static str {
+    match event {
+        ChatProgressEvent::Thinking => "Thinking…",
+        ChatProgressEvent::Tool(name) => tool_progress_label(name),
+        ChatProgressEvent::PreparingChanges => "Preparing changes…",
+    }
+}
+
+/// Discord muted subtext for a progress label.
+pub fn muted_subtext(label: &str) -> String {
+    format!("-# {label}")
+}
+
+/// Drops a progress label when it matches the last accepted label.
+#[derive(Debug, Default)]
+pub struct ProgressDeduper {
+    last: Option<String>,
+}
+
+impl ProgressDeduper {
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// True when `label` differs from the last accepted label.
+    pub fn accept(&mut self, label: &str) -> bool {
+        if self.last.as_deref() == Some(label) {
+            false
+        } else {
+            self.last = Some(label.to_string());
+            true
+        }
+    }
+
+    pub fn last_label(&self) -> Option<&str> {
+        self.last.as_deref()
+    }
+}
+
+fn emit_progress(progress: Option<&ChatProgressTx>, event: ChatProgressEvent) {
+    if let Some(tx) = progress {
+        let _ = tx.send(event);
+    }
 }
 
 /// Cap on Confirm-gated Discord admin writes collected from one assistant turn.
@@ -237,6 +330,7 @@ pub async fn run_chat(
     memory_block: Option<&str>,
     api_key: Option<&str>,
     guardrails: &LlmGuardrails,
+    progress: Option<&ChatProgressTx>,
 ) -> Result<ChatOutput> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     // Advertise only the tools this invoker may use. Dispatch still sees the full set,
@@ -285,6 +379,7 @@ pub async fn run_chat(
         if round >= MAX_TOOL_ROUNDS {
             break;
         }
+        emit_progress(progress, ChatProgressEvent::Thinking);
         // Last permitted round: forbid further tool calls so the model must produce a final
         // answer from the results it already has, instead of looping into the iteration cap.
         // Skip it when nothing is advertised so we never send `tool_choice` with an empty
@@ -514,6 +609,10 @@ pub async fn run_chat(
                 tool_name = %call.function.name,
                 "dispatching tool call"
             );
+            emit_progress(
+                progress,
+                ChatProgressEvent::Tool(call.function.name.clone()),
+            );
             let args = match serde_json::from_str::<serde_json::Value>(&call.function.arguments) {
                 Ok(value) => value,
                 Err(_) => {
@@ -590,6 +689,7 @@ pub async fn run_chat(
                     // If Discord admin writes were already collected, keep going so
                     // the model can separate the two kinds of confirmation.
                     if held_admin.is_empty() && !saw_error {
+                        emit_progress(progress, ChatProgressEvent::PreparingChanges);
                         return Ok(ChatOutput::Confirm(action));
                     }
                     saw_error = true;
@@ -602,6 +702,7 @@ pub async fn run_chat(
         }
 
         if !held_admin.is_empty() && !saw_error {
+            emit_progress(progress, ChatProgressEvent::PreparingChanges);
             let actions: Vec<_> = held_admin.into_iter().map(|held| held.pending).collect();
             return Ok(ChatOutput::Confirm(confirm_admin_actions(actions)?));
         }
@@ -1294,6 +1395,7 @@ mod tests {
             None,
             None,
             &LlmGuardrails::default(),
+            None,
         )
         .await
         .unwrap()
@@ -1554,6 +1656,7 @@ mod tests {
             None,
             None,
             &LlmGuardrails::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1579,6 +1682,7 @@ mod tests {
             None,
             None,
             &LlmGuardrails::default(),
+            None,
         )
         .await
         .unwrap();
@@ -2200,6 +2304,7 @@ mod tests {
             None,
             None,
             &LlmGuardrails::default(),
+            None,
         )
         .await;
         let bodies = seen.lock().await.clone();
@@ -2627,6 +2732,7 @@ mod tests {
             None,
             None,
             &LlmGuardrails::default(),
+            None,
         )
         .await;
         match out {
@@ -2804,5 +2910,128 @@ mod tests {
                 Ok(())
             })?;
         });
+    }
+
+    #[test]
+    fn tool_progress_labels_match_known_tools() {
+        assert_eq!(
+            tool_progress_label("discord_list_channels"),
+            "Checking channels…"
+        );
+        assert_eq!(tool_progress_label("discord_list_roles"), "Checking roles…");
+        assert_eq!(tool_progress_label("web_search"), "Searching the web…");
+        assert_eq!(tool_progress_label("fetch_url"), "Fetching page…");
+        assert_eq!(
+            tool_progress_label("discord_create_role"),
+            "Updating server…"
+        );
+        assert_eq!(
+            tool_progress_label("discord_set_channel_overwrite"),
+            "Updating server…"
+        );
+        assert_eq!(tool_progress_label("signup_add"), "Working…");
+        assert_eq!(
+            progress_event_label(&ChatProgressEvent::Thinking),
+            "Thinking…"
+        );
+        assert_eq!(
+            progress_event_label(&ChatProgressEvent::PreparingChanges),
+            "Preparing changes…"
+        );
+        assert_eq!(
+            progress_event_label(&ChatProgressEvent::Tool("web_search".into())),
+            "Searching the web…"
+        );
+        assert_eq!(muted_subtext("Thinking…"), "-# Thinking…");
+    }
+
+    #[test]
+    fn progress_deduper_skips_repeated_labels() {
+        let mut deduper = ProgressDeduper::new();
+        assert!(deduper.accept("Checking channels…"));
+        assert!(!deduper.accept("Checking channels…"));
+        assert!(deduper.accept("Checking roles…"));
+        assert!(!deduper.accept("Checking roles…"));
+        assert!(deduper.accept("Checking channels…"));
+    }
+
+    async fn drain_progress(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ChatProgressEvent>,
+    ) -> Vec<ChatProgressEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn run_chat_without_progress_hook_still_replies() {
+        let tools = ToolSet::new();
+        let out = chat_once(
+            &tools,
+            vec![r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"hello"}}]}"#.into()],
+        )
+        .await;
+        match out {
+            ChatOutput::Reply(text) => assert_eq!(text, "hello"),
+            ChatOutput::Confirm(_) => panic!("plain reply asked for confirm"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_chat_with_progress_hook_emits_thinking_and_tool_labels() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolSet::new();
+        tools.push(Arc::new(EchoTool { hits: hits.clone() }));
+        let cx = ToolContext::bare(crate::fetch::test_client());
+        let history = [StoredMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            name: None,
+            speaker: None,
+        }];
+        let base = serve(vec![
+            tool_reply("echo", serde_json::json!({"n": 1})),
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"echoed"}}]}"#.into(),
+        ])
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let out = run_chat(
+            &crate::fetch::test_client(),
+            &base,
+            "m",
+            &history,
+            "persona",
+            &tools,
+            &cx,
+            None,
+            None,
+            &LlmGuardrails::default(),
+            Some(&tx),
+        )
+        .await
+        .unwrap();
+        match out {
+            ChatOutput::Reply(text) => assert_eq!(text, "echoed"),
+            ChatOutput::Confirm(_) => panic!("echo asked for confirm"),
+        }
+        let events = drain_progress(&mut rx).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ChatProgressEvent::Thinking)),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ChatProgressEvent::Tool(name) if name == "echo")),
+            "{events:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let labels: Vec<&str> = events.iter().map(progress_event_label).collect();
+        assert!(labels.contains(&"Thinking…"), "{labels:?}");
+        assert!(labels.contains(&"Working…"), "{labels:?}");
     }
 }

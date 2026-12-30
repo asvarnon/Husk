@@ -2828,6 +2828,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_progress_reports_each_step() {
+        let (gateway, store) = fixture();
+        store.set_discord_admin(1, true).await.unwrap();
+        let actions = [category_pending("Raids"), category_pending("Ops")];
+        let limit = MemoryWriteLimit::new(20);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let msg = crate::discord_admin::execute_confirmed_batch_with_progress(
+            gateway.as_ref(),
+            store.as_ref(),
+            &limit,
+            &actions,
+            2,
+            proof(7, 1),
+            Some(&tx),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut steps = Vec::new();
+        while let Ok(step) = rx.try_recv() {
+            steps.push(step);
+        }
+        assert!(msg.contains("Applied 2 server changes"), "{msg}");
+        assert_eq!(
+            steps,
+            vec![
+                crate::discord_admin::BatchApplyProgress { step: 1, total: 2 },
+                crate::discord_admin::BatchApplyProgress { step: 2, total: 2 },
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn mid_batch_failure_stops_and_reports_partial_progress() {
         let (gateway, store) = fixture();
         store.set_discord_admin(1, true).await.unwrap();

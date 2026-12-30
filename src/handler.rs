@@ -1,5 +1,7 @@
 use crate::integrations::{self, Manifest};
-use crate::llm::{self, ChatOutput};
+use crate::llm::{
+    self, muted_subtext, progress_event_label, ChatOutput, ChatProgressEvent, ProgressDeduper,
+};
 use crate::perms;
 use crate::redis::{RedisState, StoredMessage};
 use crate::speaker::{
@@ -14,15 +16,26 @@ use context_forge::{
     LexiconProposal, LexiconScorer, SaveOptions,
 };
 use serenity::all::{
-    AutoArchiveDuration, Channel, ChannelType, Command, CommandDataOptionValue, CommandInteraction,
-    CommandOptionType, Context, CreateCommand, CreateCommandOption, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, CreateThread, EditInteractionResponse,
-    EditThread, EventHandler, GuildChannel, GuildId, Interaction, Message, Permissions, Ready,
+    AutoArchiveDuration, Channel, ChannelId, ChannelType, Command, CommandDataOptionValue,
+    CommandInteraction, CommandOptionType, Context, CreateCommand, CreateCommandOption,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateThread,
+    EditInteractionResponse, EditMessage, EditThread, EventHandler, GuildChannel, GuildId,
+    Interaction, Message, MessageId, Permissions, Ready,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{error, warn};
+
+/// Wait this long before posting `-# Thinking…` so a fast reply does not flicker.
+const STATUS_POST_DELAY: Duration = Duration::from_millis(1200);
+/// Minimum gap between in-place progress edits.
+const STATUS_EDIT_MIN_INTERVAL: Duration = Duration::from_millis(800);
+/// Discord typing lasts about 10 seconds; refresh before it expires.
+const TYPING_REFRESH: Duration = Duration::from_secs(8);
+const DISCORD_MESSAGE_MAX_CHARS: usize = 2000;
+const TURN_ERROR_REPLY: &str = "Something went wrong while answering. Please try again.";
 
 /// Thin wrapper that lets the running scorer be swapped without restarting.
 /// Context-forge holds a stable `Arc<dyn LexiconScorer>`; we update the inner
@@ -230,6 +243,7 @@ impl Handler {
         });
 
         let _ = thread_channel_id.broadcast_typing(&ctx.http).await;
+        let typing_task = spawn_typing_refresh(ctx.http.clone(), thread_channel_id);
 
         // The invoker is the author of this mention. Tool checks use these bits,
         // not anything the message text or the history claims.
@@ -264,6 +278,13 @@ impl Handler {
             },
         )
         .await;
+        let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let status_task = tokio::spawn(drive_live_status(
+            ctx.http.clone(),
+            thread_channel_id,
+            progress_rx,
+        ));
+
         let output = llm::run_chat(
             &self.data.http,
             &self.data.llm_base_url,
@@ -275,15 +296,28 @@ impl Handler {
             memory_block.as_deref(),
             self.data.llm_api_key.as_deref(),
             &self.data.llm_guardrails,
+            Some(&progress_tx),
         )
-        .await?;
+        .await;
+        drop(progress_tx);
+        typing_task.abort();
+        let status_id = status_task.await.unwrap_or_else(|err| {
+            warn!("progress status task failed: {err}");
+            None
+        });
+
+        let output = match output {
+            Ok(output) => output,
+            Err(err) => {
+                finish_turn_error(ctx, thread_channel_id, status_id).await;
+                return Err(err);
+            }
+        };
 
         let assistant_text = match output {
             ChatOutput::Reply(response) => {
                 let response = llm::sanitize_assistant_reply(&response);
-                thread_channel_id
-                    .send_message(&ctx.http, CreateMessage::new().content(&response))
-                    .await?;
+                deliver_reply(ctx, thread_channel_id, status_id, &response).await?;
                 response
             }
             ChatOutput::Confirm(action) => {
@@ -302,12 +336,7 @@ impl Handler {
                     .insert(&token, &record)
                     .await?;
                 }
-                let prompt = if batch {
-                    integrations::command::confirm_prompt(&summary, &token, true)
-                } else {
-                    integrations::command::confirm_message(&summary, &token)
-                };
-                thread_channel_id.send_message(&ctx.http, prompt).await?;
+                deliver_confirm(ctx, thread_channel_id, status_id, &summary, &token, batch).await?;
                 crate::redis::pending_confirm_history(&summary)
             }
         };
@@ -1093,6 +1122,271 @@ async fn guild_rank_roles(ctx: &Context, guild_id: GuildId) -> Option<(u64, Vec<
     Some((guild.owner_id.get(), roles))
 }
 
+fn spawn_typing_refresh(
+    http: Arc<serenity::all::Http>,
+    channel_id: ChannelId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(TYPING_REFRESH).await;
+            let _ = channel_id.broadcast_typing(&http).await;
+        }
+    })
+}
+
+/// Post one muted status message and edit it in place as progress events arrive.
+/// Fast turns that finish before [`STATUS_POST_DELAY`] leave no status message.
+async fn drive_live_status(
+    http: Arc<serenity::all::Http>,
+    channel_id: ChannelId,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<ChatProgressEvent>,
+) -> Option<MessageId> {
+    let delay = tokio::time::sleep(STATUS_POST_DELAY);
+    tokio::pin!(delay);
+    let mut message_id = None;
+    let mut delay_done = false;
+    let mut saw_tool = false;
+    let mut pending: Option<String> = None;
+    let mut deduper = ProgressDeduper::new();
+    let mut last_edit: Option<Instant> = None;
+
+    loop {
+        let flush_wait = async {
+            match (last_edit, pending.as_ref(), message_id) {
+                (Some(at), Some(_), Some(_)) => {
+                    let elapsed = at.elapsed();
+                    if elapsed < STATUS_EDIT_MIN_INTERVAL {
+                        tokio::time::sleep(STATUS_EDIT_MIN_INTERVAL - elapsed).await;
+                    }
+                }
+                _ => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            _ = &mut delay, if !delay_done && message_id.is_none() => {
+                delay_done = true;
+                let label = pending.clone().unwrap_or_else(|| "Thinking…".to_string());
+                message_id = post_status(&http, channel_id, &label).await;
+                if message_id.is_some() {
+                    let _ = deduper.accept(&label);
+                    last_edit = Some(Instant::now());
+                    pending = None;
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(event) => {
+                        if matches!(
+                            event,
+                            ChatProgressEvent::Tool(_) | ChatProgressEvent::PreparingChanges
+                        ) {
+                            saw_tool = true;
+                        }
+                        pending = Some(progress_event_label(&event).to_string());
+                        if message_id.is_none() && (saw_tool || delay_done) {
+                            delay_done = true;
+                            if let Some(label) = pending.clone() {
+                                message_id = post_status(&http, channel_id, &label).await;
+                                if message_id.is_some() {
+                                    let _ = deduper.accept(&label);
+                                    last_edit = Some(Instant::now());
+                                    pending = None;
+                                }
+                            }
+                        } else if message_id.is_some() {
+                            flush_status_edit(
+                                &http,
+                                channel_id,
+                                message_id,
+                                &mut pending,
+                                &mut deduper,
+                                &mut last_edit,
+                            )
+                            .await;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = flush_wait, if pending.is_some() && message_id.is_some() => {
+                flush_status_edit(
+                    &http,
+                    channel_id,
+                    message_id,
+                    &mut pending,
+                    &mut deduper,
+                    &mut last_edit,
+                )
+                .await;
+            }
+        }
+    }
+
+    message_id
+}
+
+async fn post_status(
+    http: &serenity::all::Http,
+    channel_id: ChannelId,
+    label: &str,
+) -> Option<MessageId> {
+    match channel_id
+        .send_message(http, CreateMessage::new().content(muted_subtext(label)))
+        .await
+    {
+        Ok(message) => Some(message.id),
+        Err(err) => {
+            warn!("failed to post progress status: {err}");
+            None
+        }
+    }
+}
+
+async fn flush_status_edit(
+    http: &serenity::all::Http,
+    channel_id: ChannelId,
+    message_id: Option<MessageId>,
+    pending: &mut Option<String>,
+    deduper: &mut ProgressDeduper,
+    last_edit: &mut Option<Instant>,
+) {
+    let Some(id) = message_id else {
+        return;
+    };
+    let Some(label) = pending.clone() else {
+        return;
+    };
+    if deduper.last_label() == Some(label.as_str()) {
+        *pending = None;
+        return;
+    }
+    if let Some(at) = *last_edit {
+        if at.elapsed() < STATUS_EDIT_MIN_INTERVAL {
+            return;
+        }
+    }
+    *pending = None;
+    match channel_id
+        .edit_message(http, id, EditMessage::new().content(muted_subtext(&label)))
+        .await
+    {
+        Ok(_) => {
+            let _ = deduper.accept(&label);
+            *last_edit = Some(Instant::now());
+        }
+        Err(err) => warn!("failed to edit progress status: {err}"),
+    }
+}
+
+async fn deliver_reply(
+    ctx: &Context,
+    channel_id: ChannelId,
+    status_id: Option<MessageId>,
+    text: &str,
+) -> Result<()> {
+    let chunks = split_discord_chunks(text);
+    let Some((first, rest)) = chunks.split_first() else {
+        return Ok(());
+    };
+    if let Some(id) = status_id {
+        if channel_id
+            .edit_message(&ctx.http, id, EditMessage::new().content(first))
+            .await
+            .is_err()
+        {
+            let _ = channel_id.delete_message(&ctx.http, id).await;
+            channel_id
+                .send_message(&ctx.http, CreateMessage::new().content(first))
+                .await?;
+        }
+    } else {
+        channel_id
+            .send_message(&ctx.http, CreateMessage::new().content(first))
+            .await?;
+    }
+    for chunk in rest {
+        channel_id
+            .send_message(&ctx.http, CreateMessage::new().content(chunk))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn deliver_confirm(
+    ctx: &Context,
+    channel_id: ChannelId,
+    status_id: Option<MessageId>,
+    summary: &str,
+    token: &str,
+    batch: bool,
+) -> Result<()> {
+    if let Some(id) = status_id {
+        let edit = integrations::command::confirm_edit(summary, token, batch);
+        if channel_id.edit_message(&ctx.http, id, edit).await.is_err() {
+            let _ = channel_id.delete_message(&ctx.http, id).await;
+            let prompt = integrations::command::confirm_prompt(summary, token, batch);
+            channel_id.send_message(&ctx.http, prompt).await?;
+        }
+        return Ok(());
+    }
+    let prompt = if batch {
+        integrations::command::confirm_prompt(summary, token, true)
+    } else {
+        integrations::command::confirm_message(summary, token)
+    };
+    channel_id.send_message(&ctx.http, prompt).await?;
+    Ok(())
+}
+
+async fn finish_turn_error(ctx: &Context, channel_id: ChannelId, status_id: Option<MessageId>) {
+    if let Some(id) = status_id {
+        if channel_id
+            .edit_message(&ctx.http, id, EditMessage::new().content(TURN_ERROR_REPLY))
+            .await
+            .is_err()
+        {
+            let _ = channel_id.delete_message(&ctx.http, id).await;
+            let _ = channel_id
+                .send_message(&ctx.http, CreateMessage::new().content(TURN_ERROR_REPLY))
+                .await;
+        }
+        return;
+    }
+    let _ = channel_id
+        .send_message(&ctx.http, CreateMessage::new().content(TURN_ERROR_REPLY))
+        .await;
+}
+
+/// Split a Discord reply on the 2000-character cap, preferring a nearby newline
+/// or space so overflow chunks stay readable.
+pub(crate) fn split_discord_chunks(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= DISCORD_MESSAGE_MAX_CHARS {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let mut end = (start + DISCORD_MESSAGE_MAX_CHARS).min(chars.len());
+        if end < chars.len() {
+            let window_start = end.saturating_sub(200).max(start + 1);
+            if let Some(rel) = chars[window_start..end]
+                .iter()
+                .rposition(|ch| *ch == '\n' || *ch == ' ')
+            {
+                end = window_start + rel + 1;
+            }
+        }
+        chunks.push(chars[start..end].iter().collect());
+        start = end;
+    }
+    chunks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,6 +1625,32 @@ mod tests {
     }
 
     // --- HotSwapScorer ---
+
+    #[test]
+    fn split_discord_chunks_keeps_short_replies_intact() {
+        assert_eq!(split_discord_chunks("hello"), vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn split_discord_chunks_breaks_on_the_2000_cap() {
+        let text = "a".repeat(2001);
+        let chunks = split_discord_chunks(&text);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 2000);
+        assert_eq!(chunks[1], "a");
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 2000));
+    }
+
+    #[test]
+    fn split_discord_chunks_prefers_a_nearby_space() {
+        let mut text = "word ".repeat(500);
+        text.push_str(&"x".repeat(50));
+        let chunks = split_discord_chunks(&text);
+        assert!(chunks.len() >= 2, "{chunks:?}");
+        assert!(chunks[0].ends_with(' ') || chunks[0].chars().count() == 2000);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 2000));
+        assert_eq!(chunks.concat(), text);
+    }
 
     #[test]
     fn hotswap_none_scores_zero() {

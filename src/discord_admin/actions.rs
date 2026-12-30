@@ -1645,6 +1645,13 @@ pub async fn execute_confirmed(
     .await
 }
 
+/// 1-based step index while a Confirm batch is applying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchApplyProgress {
+    pub step: usize,
+    pub total: usize,
+}
+
 /// Apply a Confirm plan in order. Each step re-checks opt-in, guild, live
 /// Discord permissions, and the per-guild write limit. A multi-action plan is
 /// refused up front when the remaining rate-limit window cannot fit every step.
@@ -1658,6 +1665,20 @@ pub async fn execute_confirmed_batch(
     actions: &[AdminPending],
     bot_id: u64,
     verified: VerifiedConfirm,
+) -> Result<String, PolicyError> {
+    execute_confirmed_batch_with_progress(gateway, store, limit, actions, bot_id, verified, None)
+        .await
+}
+
+/// Same as [`execute_confirmed_batch`], reporting each step on `progress`.
+pub async fn execute_confirmed_batch_with_progress(
+    gateway: &dyn GuildAdmin,
+    store: &IntegrationStore,
+    limit: &dyn WriteLimit,
+    actions: &[AdminPending],
+    bot_id: u64,
+    verified: VerifiedConfirm,
+    progress: Option<&tokio::sync::mpsc::UnboundedSender<BatchApplyProgress>>,
 ) -> Result<String, PolicyError> {
     let Some(first) = actions.first() else {
         return Err(PolicyError::Invalid("no server changes to apply".into()));
@@ -1684,7 +1705,14 @@ pub async fn execute_confirmed_batch(
     }
 
     let mut applied = Vec::new();
+    let total = actions.len();
     for (index, pending) in actions.iter().enumerate() {
+        if let Some(tx) = progress {
+            let _ = tx.send(BatchApplyProgress {
+                step: index + 1,
+                total,
+            });
+        }
         match execute_one(gateway, store, limit, pending, bot_id, component_guild).await {
             Ok(result) => applied.push(result),
             Err(err) => {
