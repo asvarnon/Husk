@@ -486,3 +486,93 @@ mod tests {
         );
     }
 }
+
+/// Property checks that startup URL and socket parsing fail closed.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+
+    fn sample() -> HashMap<String, String> {
+        HashMap::from([
+            ("DISCORD_TOKEN".to_string(), "token".to_string()),
+            (
+                "LLM_BASE_URL".to_string(),
+                "http://127.0.0.1:8080/v1/".to_string(),
+            ),
+            ("LLM_MODEL".to_string(), "husk-model".to_string()),
+            (
+                "REDIS_URL".to_string(),
+                "rediss://127.0.0.1:6379".to_string(),
+            ),
+            ("PERSONA".to_string(), "persona".to_string()),
+        ])
+    }
+
+    fn parse(vars: &HashMap<String, String>) -> anyhow::Result<StartupConfig> {
+        StartupConfig::from_vars(|key| vars.get(key).cloned())
+    }
+
+    fn scheme_strategy() -> impl Strategy<Value = String> {
+        "[a-z][a-z0-9+.-]{0,12}"
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn non_http_llm_and_searxng_schemes_are_rejected(scheme in scheme_strategy()) {
+            prop_assume!(!matches!(scheme.as_str(), "http" | "https"));
+            let url = format!("{scheme}://127.0.0.1:8080/v1");
+
+            let mut llm = sample();
+            llm.insert("LLM_BASE_URL".to_string(), url.clone());
+            prop_assert!(parse(&llm).is_err(), "LLM_BASE_URL accepted {url}");
+
+            let mut search = sample();
+            search.insert("SEARXNG_URL".to_string(), url.clone());
+            prop_assert!(parse(&search).is_err(), "SEARXNG_URL accepted {url}");
+        }
+
+        #[test]
+        fn non_redis_schemes_are_rejected(scheme in scheme_strategy()) {
+            prop_assume!(!matches!(scheme.as_str(), "redis" | "rediss"));
+            let url = format!("{scheme}://127.0.0.1:6379");
+            let mut vars = sample();
+            vars.insert("REDIS_URL".to_string(), url.clone());
+            prop_assert!(parse(&vars).is_err(), "REDIS_URL accepted {url}");
+        }
+
+        #[test]
+        fn non_socket_webhook_addrs_are_rejected(raw in ".{1,64}") {
+            prop_assume!(!raw.trim().is_empty());
+            prop_assume!(raw.trim().parse::<SocketAddr>().is_err());
+            let mut vars = sample();
+            vars.insert("HUSK_WEBHOOK_ADDR".to_string(), raw.clone());
+            prop_assert!(
+                parse(&vars).is_err(),
+                "HUSK_WEBHOOK_ADDR accepted {raw:?}"
+            );
+        }
+
+        #[test]
+        fn garbage_urls_do_not_panic(raw in ".{0,48}") {
+            let mut llm = sample();
+            llm.insert("LLM_BASE_URL".to_string(), raw.clone());
+            let _ = parse(&llm);
+
+            let mut redis = sample();
+            redis.insert("REDIS_URL".to_string(), raw.clone());
+            let _ = parse(&redis);
+
+            let mut search = sample();
+            search.insert("SEARXNG_URL".to_string(), raw);
+            let _ = parse(&search);
+        }
+    }
+}

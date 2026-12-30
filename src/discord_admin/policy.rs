@@ -1932,3 +1932,288 @@ mod tests {
         assert!(capped.len() < long.len());
     }
 }
+
+/// Property checks for Discord role hierarchy, permission bits, and guild scope.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn role(id: u64, name: &str, position: u16, permissions: Permissions) -> RoleSnapshot {
+        RoleSnapshot {
+            id,
+            name: name.into(),
+            position,
+            permissions,
+            color: 0,
+            hoist: false,
+            mentionable: false,
+            managed: false,
+            tags_present: false,
+        }
+    }
+
+    fn member(id: u64, roles: Vec<u64>) -> MemberSnapshot {
+        MemberSnapshot {
+            id,
+            username: format!("user{id}"),
+            global_name: None,
+            nick: None,
+            roles,
+            is_bot: false,
+        }
+    }
+
+    fn bits(raw: u64) -> Permissions {
+        Permissions::from_bits_truncate(raw)
+    }
+
+    struct Scene {
+        guild: GuildSnapshot,
+        invoker: MemberSnapshot,
+        bot: MemberSnapshot,
+        target_role: RoleSnapshot,
+        target_member: MemberSnapshot,
+    }
+
+    struct SceneInput {
+        guild_id: u64,
+        owner_id: u64,
+        invoker_id: u64,
+        bot_id: u64,
+        target_id: u64,
+        invoker_pos: u16,
+        bot_pos: u16,
+        role_pos: u16,
+        target_pos: u16,
+        invoker_bits: u64,
+        bot_bits: u64,
+        invoker_is_owner: bool,
+    }
+
+    fn scene(input: SceneInput) -> Scene {
+        let SceneInput {
+            guild_id,
+            owner_id,
+            invoker_id,
+            bot_id,
+            target_id,
+            invoker_pos,
+            bot_pos,
+            role_pos,
+            target_pos,
+            invoker_bits,
+            bot_bits,
+            invoker_is_owner,
+        } = input;
+        let invoker_id = if invoker_is_owner {
+            owner_id
+        } else {
+            invoker_id
+        };
+        let guild = GuildSnapshot {
+            id: guild_id,
+            owner_id,
+            roles: vec![
+                role(guild_id, "@everyone", 0, Permissions::VIEW_CHANNEL),
+                role(10, "Invoker", invoker_pos.max(1), bits(invoker_bits)),
+                role(11, "Bot", bot_pos.max(1), bits(bot_bits)),
+                role(12, "Target", role_pos.max(1), Permissions::empty()),
+                role(13, "TargetMember", target_pos.max(1), Permissions::empty()),
+            ],
+        };
+        Scene {
+            target_role: guild.roles[3].clone(),
+            invoker: member(invoker_id, vec![10]),
+            bot: member(bot_id, vec![11]),
+            target_member: member(target_id, vec![13]),
+            guild,
+        }
+    }
+
+    fn actors<'a>(scene: &'a Scene) -> (Actor<'a>, Actor<'a>) {
+        (
+            Actor {
+                guild: &scene.guild,
+                member: &scene.invoker,
+            },
+            Actor {
+                guild: &scene.guild,
+                member: &scene.bot,
+            },
+        )
+    }
+
+    fn strictly_above(top: &RoleSnapshot, role: &RoleSnapshot) -> bool {
+        role_cmp(top, role) == Ordering::Greater
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn hierarchy_and_permissions_hold_for_arbitrary_roles(
+            guild_id in 1u64..10_000,
+            owner_id in 90u64..120,
+            invoker_id in 1u64..80,
+            bot_id in 200u64..240,
+            target_id in 300u64..340,
+            invoker_pos in 1u16..20,
+            bot_pos in 1u16..20,
+            role_pos in 1u16..20,
+            target_pos in 1u16..20,
+            invoker_bits in any::<u64>(),
+            bot_bits in any::<u64>(),
+            invoker_is_owner in any::<bool>(),
+        ) {
+            prop_assume!(invoker_id != owner_id);
+            prop_assume!(bot_id != owner_id && bot_id != invoker_id);
+            prop_assume!(target_id != owner_id && target_id != invoker_id && target_id != bot_id);
+            prop_assume!(!matches!(guild_id, 10..=13));
+
+            let scene = scene(SceneInput {
+                guild_id,
+                owner_id,
+                invoker_id,
+                bot_id,
+                target_id,
+                invoker_pos,
+                bot_pos,
+                role_pos,
+                target_pos,
+                invoker_bits,
+                bot_bits,
+                invoker_is_owner,
+            });
+            let (invoker, bot) = actors(&scene);
+            let invoker_top = highest_role(&scene.guild, &scene.invoker).expect("invoker role");
+            let bot_top = highest_role(&scene.guild, &scene.bot).expect("bot role");
+            let needed = Permissions::MANAGE_ROLES;
+
+            let edit = authorize_edit_role(&invoker, &bot, &scene.target_role);
+            let delete = authorize_delete_role(&invoker, &bot, &scene.target_role);
+            let assign = authorize_member_role(&invoker, &bot, &scene.target_role);
+
+            if !strictly_above(bot_top, &scene.target_role) {
+                prop_assert!(edit.is_err(), "bot edited a role at or above itself");
+                prop_assert!(delete.is_err());
+                prop_assert!(assign.is_err());
+                prop_assert!(require_hierarchy(&invoker, &bot, &scene.target_role).is_err());
+            }
+            if !invoker.is_owner() && !strictly_above(invoker_top, &scene.target_role) {
+                prop_assert!(edit.is_err(), "non-owner edited a role at or above itself");
+                prop_assert!(delete.is_err());
+                prop_assert!(assign.is_err());
+            }
+
+            let user_has = invoker.is_owner() || invoker.guild_permissions().contains(needed);
+            let bot_has = bot.guild_permissions().contains(needed);
+            if !user_has || !bot_has {
+                prop_assert!(
+                    authorize_guild_action(&invoker, &bot, needed).is_err(),
+                    "missing required permission was accepted"
+                );
+                prop_assert!(edit.is_err());
+            }
+
+            if user_has
+                && bot_has
+                && strictly_above(bot_top, &scene.target_role)
+                && (invoker.is_owner() || strictly_above(invoker_top, &scene.target_role))
+            {
+                prop_assert!(edit.is_ok(), "allowed edit was rejected");
+            }
+
+            let kick = Permissions::KICK_MEMBERS;
+            let user_kick = invoker.is_owner() || invoker.guild_permissions().contains(kick);
+            let bot_kick = bot.guild_permissions().contains(kick);
+            let moderate =
+                authorize_moderate_member(&invoker, &bot, &scene.target_member, kick);
+            if !user_kick || !bot_kick {
+                prop_assert!(moderate.is_err());
+            }
+            if scene.target_member.id == scene.guild.owner_id {
+                prop_assert!(moderate.is_err());
+            }
+            let target_top =
+                highest_role(&scene.guild, &scene.target_member).expect("target role");
+            if !strictly_above(bot_top, target_top) {
+                prop_assert!(moderate.is_err(), "bot moderated a member at or above itself");
+            }
+            if !invoker.is_owner() && !strictly_above(invoker_top, target_top) {
+                prop_assert!(
+                    moderate.is_err(),
+                    "non-owner moderated a member at or above itself"
+                );
+            }
+        }
+
+        #[test]
+        fn channel_actions_stay_inside_the_invoker_guild(
+            guild_id in 1u64..1_000,
+            other_guild in 1u64..1_000,
+            channel_id in 1u64..1_000,
+        ) {
+            prop_assume!(guild_id != other_guild);
+            prop_assume!(guild_id != 10);
+            let guild = GuildSnapshot {
+                id: guild_id,
+                owner_id: 99,
+                roles: vec![
+                    role(guild_id, "@everyone", 0, Permissions::VIEW_CHANNEL),
+                    role(
+                        10,
+                        "Mod",
+                        5,
+                        Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES,
+                    ),
+                ],
+            };
+            let invoker_m = member(7, vec![10]);
+            let bot_m = member(2, vec![10]);
+            let invoker = Actor {
+                guild: &guild,
+                member: &invoker_m,
+            };
+            let bot = Actor {
+                guild: &guild,
+                member: &bot_m,
+            };
+            let foreign = ChannelSnapshot {
+                id: channel_id,
+                guild_id: other_guild,
+                name: "elsewhere".into(),
+                kind: ChannelKind::Text,
+                parent_id: None,
+                position: 0,
+                topic: None,
+                overwrites: vec![],
+            };
+            let err = authorize_channel_action(
+                &invoker,
+                &bot,
+                &foreign,
+                Permissions::MANAGE_CHANNELS,
+            )
+            .expect_err("foreign channel");
+            prop_assert!(err.into_tool_text().contains("not in this server"));
+
+            let local = ChannelSnapshot {
+                guild_id,
+                name: "here".into(),
+                ..foreign
+            };
+            prop_assert!(authorize_channel_action(
+                &invoker,
+                &bot,
+                &local,
+                Permissions::MANAGE_CHANNELS,
+            )
+            .is_ok());
+        }
+    }
+}

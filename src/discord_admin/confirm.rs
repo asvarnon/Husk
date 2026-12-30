@@ -98,3 +98,56 @@ mod tests {
         assert!(err.into_tool_text().contains("different server"));
     }
 }
+
+/// Property checks that a Confirm proof exists only for the stored invoker and guild.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use crate::discord_admin::AdminPending;
+    use crate::tools::PendingAction;
+    use proptest::prelude::*;
+
+    fn pending(invoker_id: u64, guild_id: u64) -> PendingAction {
+        PendingAction::DiscordAdmin(AdminPending {
+            invoker_id,
+            guild_id,
+            channel_id: 50,
+            perm_channel_id: 50,
+            summary: "Delete channel `scratch`.".into(),
+            action: crate::discord_admin::actions::AdminAction::DeleteChannel { channel_id: 51 },
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn verified_confirm_holds_for_arbitrary_ids(
+            pending_invoker in any::<u64>(),
+            pending_guild in any::<u64>(),
+            clicker in any::<u64>(),
+            click_guild in any::<u64>(),
+        ) {
+            let action = pending(pending_invoker, pending_guild);
+            let result = VerifiedConfirm::verify(&action, clicker, click_guild);
+            let ids = VerifiedConfirm::verify_ids(
+                pending_invoker,
+                pending_guild,
+                clicker,
+                click_guild,
+            );
+            prop_assert_eq!(ids.is_ok(), result.is_ok());
+            if pending_invoker == clicker && pending_guild == click_guild {
+                let proof = result.expect("matching click");
+                prop_assert_eq!(proof.invoker_id(), clicker);
+                prop_assert_eq!(proof.guild_id(), click_guild);
+            } else {
+                prop_assert!(result.is_err(), "mismatched click produced VerifiedConfirm");
+            }
+        }
+    }
+}

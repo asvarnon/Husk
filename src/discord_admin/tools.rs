@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use serenity::all::Permissions;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum AdminToolKind {
     ListChannels,
     ListRoles,
@@ -2522,6 +2522,55 @@ mod tests {
         assert_eq!(AdminToolKind::ModerateMember.access(), Access::ConfirmWrite);
         assert_eq!(AdminToolKind::ManageMessages.access(), Access::ConfirmWrite);
         assert_eq!(AdminToolKind::ArchiveThread.access(), Access::ConfirmWrite);
+    }
+
+    /// Property checks that every Discord admin tool stays in Read, AutoWrite, or ConfirmWrite.
+    mod access_proptest {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn kind_strategy() -> impl Strategy<Value = AdminToolKind> {
+            prop::sample::select(AdminToolKind::ALL.to_vec())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn admin_tool_access_stays_in_the_three_tiers(
+                kind in kind_strategy(),
+                delete in any::<bool>(),
+            ) {
+                let args = if delete {
+                    serde_json::json!({"action": "delete"})
+                } else {
+                    serde_json::json!({"action": "create"})
+                };
+                let access = kind.access_for(&args);
+                prop_assert!(matches!(
+                    access,
+                    Access::Read | Access::AutoWrite | Access::ConfirmWrite
+                ));
+                if !kind.write() {
+                    prop_assert_eq!(access, Access::Read);
+                    prop_assert!(!access.needs_confirm());
+                } else if access == Access::AutoWrite {
+                    prop_assert!(!access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                } else {
+                    prop_assert_eq!(access, Access::ConfirmWrite);
+                    prop_assert!(access.needs_confirm());
+                    prop_assert!(access.is_confirm_write());
+                }
+                if matches!(kind, AdminToolKind::ManageEvent | AdminToolKind::ManageInvite) && delete {
+                    prop_assert_eq!(access, Access::ConfirmWrite);
+                }
+            }
+        }
     }
 
     #[tokio::test]

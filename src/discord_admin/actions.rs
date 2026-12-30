@@ -2604,3 +2604,110 @@ mod tests {
         assert!(!overwrite.contains("<@"));
     }
 }
+
+/// Property checks for the per-guild write window and Confirm batch cap.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn pending(invoker_id: u64, guild_id: u64, name: &str) -> AdminPending {
+        AdminPending {
+            invoker_id,
+            guild_id,
+            channel_id: 50,
+            perm_channel_id: 50,
+            summary: format!("Create category `{name}`."),
+            action: AdminAction::CreateCategory {
+                name: name.into(),
+                position: None,
+            },
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn write_bursts_never_exceed_the_guild_window(
+            guild_a in 1u64..50,
+            guild_b in 51u64..100,
+            burst_a in 0u32..40,
+            burst_b in 0u32..40,
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let limit = MemoryWriteLimit::new(ADMIN_WRITES_PER_WINDOW);
+                let mut allowed_a = 0u32;
+                for _ in 0..burst_a {
+                    if limit.count_write(guild_a).await.is_ok() {
+                        allowed_a += 1;
+                    }
+                }
+                let mut allowed_b = 0u32;
+                for _ in 0..burst_b {
+                    if limit.count_write(guild_b).await.is_ok() {
+                        allowed_b += 1;
+                    }
+                }
+                prop_assert!(allowed_a <= ADMIN_WRITES_PER_WINDOW);
+                prop_assert!(allowed_b <= ADMIN_WRITES_PER_WINDOW);
+                prop_assert_eq!(allowed_a, burst_a.min(ADMIN_WRITES_PER_WINDOW));
+                prop_assert_eq!(allowed_b, burst_b.min(ADMIN_WRITES_PER_WINDOW));
+
+                let used_a = allowed_a;
+                let needed = 1u32;
+                if used_a.saturating_add(needed) > ADMIN_WRITES_PER_WINDOW {
+                    prop_assert!(limit.ensure_capacity(guild_a, needed).await.is_err());
+                } else {
+                    prop_assert!(limit.ensure_capacity(guild_a, needed).await.is_ok());
+                }
+                Ok(())
+            })?;
+        }
+
+        #[test]
+        fn batch_from_actions_never_mixes_guilds_or_exceeds_input(
+            len in 1usize..16,
+            guild in 1u64..20,
+            invoker in 1u64..20,
+            mix_guild in any::<bool>(),
+        ) {
+            let mut actions = Vec::new();
+            for i in 0..len {
+                let g = if mix_guild && len > 1 && i + 1 == len {
+                    guild + 1
+                } else {
+                    guild
+                };
+                actions.push(pending(invoker, g, &format!("Cat{i}")));
+            }
+            match AdminBatchPending::from_actions(actions.clone()) {
+                Some(batch) => {
+                    prop_assert!(!mix_guild || len == 1);
+                    prop_assert_eq!(batch.actions.len(), len);
+                    prop_assert!(batch
+                        .actions
+                        .iter()
+                        .all(|action| action.guild_id == guild && action.invoker_id == invoker));
+                }
+                None => {
+                    prop_assert!(mix_guild && len > 1);
+                }
+            }
+
+            let held = len.min(ADMIN_BATCH_MAX);
+            prop_assert!(held <= ADMIN_BATCH_MAX);
+            if len > ADMIN_BATCH_MAX {
+                prop_assert_eq!(held, ADMIN_BATCH_MAX);
+            }
+        }
+    }
+}

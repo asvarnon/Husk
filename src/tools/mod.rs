@@ -440,3 +440,55 @@ mod pending_tests {
         assert!(serde_json::from_str::<PendingAction>(legacy).is_err());
     }
 }
+
+/// Property checks for the 3-tier Discord access classes used by Confirm routing.
+#[cfg(test)]
+mod proptest_invariants {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn access_strategy() -> impl Strategy<Value = Access> {
+        prop_oneof![
+            Just(Access::Read),
+            Just(Access::AutoWrite),
+            Just(Access::ConfirmWrite),
+            Just(Access::WriteSelf),
+            Just(Access::WriteOthers),
+            Just(Access::Admin),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn access_tiers_route_confirm_and_batching(access in access_strategy()) {
+            match access {
+                Access::Read => {
+                    prop_assert!(!access.is_write());
+                    prop_assert!(!access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                }
+                Access::AutoWrite => {
+                    prop_assert!(access.is_write());
+                    prop_assert!(!access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                }
+                Access::ConfirmWrite => {
+                    prop_assert!(access.is_write());
+                    prop_assert!(access.needs_confirm());
+                    prop_assert!(access.is_confirm_write());
+                }
+                Access::WriteSelf | Access::WriteOthers | Access::Admin => {
+                    prop_assert!(access.is_write());
+                    prop_assert!(access.needs_confirm());
+                    prop_assert!(!access.is_confirm_write());
+                }
+            }
+        }
+    }
+}
