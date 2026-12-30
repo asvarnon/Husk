@@ -2,6 +2,10 @@ use crate::integrations::{self, Manifest};
 use crate::llm::{self, ChatOutput};
 use crate::perms;
 use crate::redis::{RedisState, StoredMessage};
+use crate::speaker::{
+    self, derive_speaker_rank, resolve_mentions, sanitize_untrusted_label, sanitized_or_fallback,
+    MentionMaps, RankRole,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use context_forge::distill::openai_compat::OpenAiCompatDistiller;
@@ -202,13 +206,15 @@ impl Handler {
     ) -> Result<()> {
         let thread_channel_id = self.resolve_thread(ctx, msg).await?;
 
-        let content = strip_bot_mention(&msg.content, ctx.cache.current_user().id.get());
+        let mention_maps = collect_mention_maps(ctx, msg).await;
+        let content = inbound_chat_content(
+            &msg.content,
+            ctx.cache.current_user().id.get(),
+            &mention_maps,
+        );
 
-        let author = msg
-            .member
-            .as_ref()
-            .and_then(|x| x.nick.clone())
-            .unwrap_or_else(|| msg.author.name.clone());
+        let author = speaker_display_name(msg);
+        let speaker_meta = speaker_meta_for_message(ctx, msg, self.data.owner_id).await;
 
         // Recall guild-scoped long-term memory relevant to this message (untrusted reference
         // data). Done before `content` is moved into the history below.
@@ -218,6 +224,7 @@ impl Handler {
             role: "user".to_string(),
             content,
             name: Some(author),
+            speaker: speaker_meta,
         });
 
         let _ = thread_channel_id.broadcast_typing(&ctx.http).await;
@@ -300,6 +307,7 @@ impl Handler {
             role: "assistant".to_string(),
             content: assistant_text,
             name: None,
+            speaker: None,
         });
 
         let mut redis = self.data.redis.lock().await;
@@ -605,9 +613,13 @@ impl Handler {
             return Ok(msg.channel_id);
         }
 
-        let stripped = strip_bot_mention(&msg.content, ctx.cache.current_user().id.get());
-        let mention_names = mention_display_names(ctx, msg).await;
-        let thread_name = truncate(&resolve_user_mentions(&stripped, &mention_names), 80);
+        let mention_maps = collect_mention_maps(ctx, msg).await;
+        let resolved = inbound_chat_content(
+            &msg.content,
+            ctx.cache.current_user().id.get(),
+            &mention_maps,
+        );
+        let thread_name = truncate(&collapse_ws(&resolved), 80);
         let thread_name = if thread_name.is_empty() {
             "New conversation".to_string()
         } else {
@@ -875,6 +887,10 @@ fn format_transcript(history: &[StoredMessage]) -> String {
             out.push('\n');
             continue;
         }
+        if let (Some(name), Some(meta)) = (m.name.as_deref(), m.speaker.as_ref()) {
+            out.push_str(&speaker::format_speaker_header(name, meta));
+            out.push('\n');
+        }
         let who = m.name.as_deref().unwrap_or(m.role.as_str());
         out.push_str(who);
         out.push_str(": ");
@@ -903,74 +919,169 @@ fn strip_bot_mention(content: &str, bot_id: u64) -> String {
         .to_string()
 }
 
-/// Discord thread titles do not render `<@id>` mentions, so replace them with
-/// the member's server nickname, global display name, or username.
-pub fn resolve_user_mentions(
-    content: &str,
-    names: &std::collections::HashMap<u64, String>,
-) -> String {
-    let mut out = String::with_capacity(content.len());
-    let mut rest = content;
-    while let Some(start) = rest.find("<@") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('>') else {
-            out.push_str(&rest[start..]);
-            return collapse_ws(&out);
-        };
-        let inner = &after[..end];
-        if inner.starts_with('&') {
-            out.push_str(&rest[start..start + 2 + end + 1]);
-        } else {
-            let digits = inner.strip_prefix('!').unwrap_or(inner);
-            if let Ok(id) = digits.parse::<u64>() {
-                if digits.chars().all(|c| c.is_ascii_digit()) && !digits.is_empty() {
-                    if let Some(name) = names.get(&id) {
-                        out.push_str(name);
-                    } else {
-                        out.push_str(&rest[start..start + 2 + end + 1]);
-                    }
-                } else {
-                    out.push_str(&rest[start..start + 2 + end + 1]);
-                }
-            } else {
-                out.push_str(&rest[start..start + 2 + end + 1]);
-            }
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    collapse_ws(&out)
+/// Strip the bot mention, then replace remaining user, channel, and role
+/// mentions with sanitized Discord labels.
+fn inbound_chat_content(content: &str, bot_id: u64, maps: &MentionMaps) -> String {
+    resolve_mentions(&strip_bot_mention(content, bot_id), maps)
 }
 
 fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-async fn mention_display_names(
+fn speaker_display_name(msg: &Message) -> String {
+    let raw = msg
+        .member
+        .as_ref()
+        .and_then(|member| member.nick.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            msg.author
+                .global_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or(msg.author.name.as_str());
+    sanitized_or_fallback(raw, "unknown")
+}
+
+async fn collect_mention_maps(ctx: &Context, msg: &Message) -> MentionMaps {
+    let mut maps = MentionMaps::default();
+    for channel in &msg.mention_channels {
+        maps.channels.insert(
+            channel.id.get(),
+            sanitized_or_fallback(&channel.name, "unknown-channel"),
+        );
+    }
+    if let Some(guild_id) = msg.guild_id {
+        fill_maps_from_guild_cache(ctx, guild_id, &mut maps);
+        if maps.roles.is_empty() {
+            fill_role_map_from_http(ctx, guild_id, &mut maps).await;
+        }
+    }
+    for user in &msg.mentions {
+        let display = mentioned_user_display_name(ctx, msg, user).await;
+        maps.users.insert(user.id.get(), display);
+    }
+    maps
+}
+
+fn fill_maps_from_guild_cache(ctx: &Context, guild_id: GuildId, maps: &mut MentionMaps) {
+    let Some(guild) = ctx.cache.guild(guild_id) else {
+        return;
+    };
+    for (role_id, role) in &guild.roles {
+        maps.roles.insert(
+            role_id.get(),
+            sanitized_or_fallback(&role.name, "unknown-role"),
+        );
+    }
+    for (channel_id, channel) in &guild.channels {
+        maps.channels
+            .entry(channel_id.get())
+            .or_insert_with(|| sanitized_or_fallback(&channel.name, "unknown-channel"));
+    }
+}
+
+async fn fill_role_map_from_http(ctx: &Context, guild_id: GuildId, maps: &mut MentionMaps) {
+    let Ok(guild) = ctx.http.get_guild(guild_id).await else {
+        return;
+    };
+    for (role_id, role) in guild.roles {
+        maps.roles.insert(
+            role_id.get(),
+            sanitized_or_fallback(&role.name, "unknown-role"),
+        );
+    }
+}
+
+async fn mentioned_user_display_name(
     ctx: &Context,
     msg: &Message,
-) -> std::collections::HashMap<u64, String> {
-    let mut names = std::collections::HashMap::new();
-    for user in &msg.mentions {
-        let fallback = user
-            .global_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(user.name.as_str())
-            .to_string();
-        let display = if let Some(guild_id) = msg.guild_id {
-            match guild_id.member(&ctx.http, user.id).await {
-                Ok(member) => member.display_name().to_string(),
-                Err(_) => fallback,
-            }
-        } else {
-            fallback
-        };
-        names.insert(user.id.get(), display);
+    user: &serenity::all::User,
+) -> String {
+    let fallback = user
+        .global_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(user.name.as_str());
+    if let Some(guild_id) = msg.guild_id {
+        if let Some(nick) = cached_member_nick(ctx, guild_id, user.id) {
+            return sanitized_or_fallback(&nick, fallback);
+        }
+        if let Ok(member) = guild_id.member(&ctx.http, user.id).await {
+            return sanitized_or_fallback(member.display_name(), fallback);
+        }
     }
-    names
+    sanitized_or_fallback(fallback, "unknown-user")
+}
+
+fn cached_member_nick(
+    ctx: &Context,
+    guild_id: GuildId,
+    user_id: serenity::all::UserId,
+) -> Option<String> {
+    let guild = ctx.cache.guild(guild_id)?;
+    let member = guild.members.get(&user_id)?;
+    member
+        .nick
+        .as_deref()
+        .map(str::trim)
+        .filter(|nick| !nick.is_empty())
+        .map(sanitize_untrusted_label)
+}
+
+async fn speaker_meta_for_message(
+    ctx: &Context,
+    msg: &Message,
+    husk_owner_id: Option<u64>,
+) -> Option<speaker::SpeakerMeta> {
+    let guild_id = msg.guild_id?;
+    let member_role_ids: Vec<u64> = msg
+        .member
+        .as_ref()
+        .map(|member| member.roles.iter().map(|role_id| role_id.get()).collect())
+        .unwrap_or_default();
+    let (owner_id, roles) = guild_rank_roles(ctx, guild_id).await?;
+    Some(derive_speaker_rank(
+        msg.author.id.get(),
+        guild_id.get(),
+        owner_id,
+        &member_role_ids,
+        &roles,
+        husk_owner_id,
+    ))
+}
+
+async fn guild_rank_roles(ctx: &Context, guild_id: GuildId) -> Option<(u64, Vec<RankRole>)> {
+    if let Some(guild) = ctx.cache.guild(guild_id) {
+        let roles = guild
+            .roles
+            .values()
+            .map(|role| RankRole {
+                id: role.id.get(),
+                name: role.name.clone(),
+                position: role.position,
+                administrator: role.permissions.contains(Permissions::ADMINISTRATOR),
+            })
+            .collect();
+        return Some((guild.owner_id.get(), roles));
+    }
+    let guild = ctx.http.get_guild(guild_id).await.ok()?;
+    let roles = guild
+        .roles
+        .values()
+        .map(|role| RankRole {
+            id: role.id.get(),
+            name: role.name.clone(),
+            position: role.position,
+            administrator: role.permissions.contains(Permissions::ADMINISTRATOR),
+        })
+        .collect();
+    Some((guild.owner_id.get(), roles))
 }
 
 #[cfg(test)]
@@ -1028,35 +1139,78 @@ mod tests {
         );
     }
 
+    fn mention_maps() -> MentionMaps {
+        let mut maps = MentionMaps::default();
+        maps.users.insert(92545432059658240, "Ausvarn".into());
+        maps.users.insert(7, "Countess".into());
+        maps.channels.insert(50, "bot-experiments".into());
+        maps.roles.insert(12, "Raid Lead".into());
+        maps
+    }
+
     #[test]
-    fn thread_titles_replace_user_mentions_with_display_names() {
-        let mut names = std::collections::HashMap::new();
-        names.insert(92545432059658240, "Ausvarn".into());
-        names.insert(7, "Countess".into());
-        let title = resolve_user_mentions(
-            "In bot-experiments, allow <@92545432059658240> to manage messages, and create a 1-hour invite",
-            &names,
+    fn inbound_content_strips_bot_mention_then_resolves_users() {
+        let maps = mention_maps();
+        let content = inbound_chat_content(
+            "<@123> In bot-experiments, allow <@92545432059658240> to manage messages",
+            123,
+            &maps,
         );
         assert_eq!(
+            content,
+            "In bot-experiments, allow @Ausvarn to manage messages"
+        );
+        assert!(!content.contains("<@"));
+        assert!(!content.contains("92545432059658240"));
+    }
+
+    #[test]
+    fn thread_titles_replace_user_mentions_with_display_names() {
+        let maps = mention_maps();
+        let title = collapse_ws(&inbound_chat_content(
+            "In bot-experiments, allow <@92545432059658240> to manage messages, and create a 1-hour invite",
+            1,
+            &maps,
+        ));
+        assert_eq!(
             title,
-            "In bot-experiments, allow Ausvarn to manage messages, and create a 1-hour invite"
+            "In bot-experiments, allow @Ausvarn to manage messages, and create a 1-hour invite"
         );
         assert!(!title.contains("<@"));
         assert!(!title.contains("92545432059658240"));
 
-        let nick = resolve_user_mentions("allow <@!7> to speak", &names);
-        assert_eq!(nick, "allow Countess to speak");
+        let nick = inbound_chat_content("allow <@!7> to speak", 1, &maps);
+        assert_eq!(nick, "allow @Countess to speak");
         assert!(!nick.contains("<@!"));
     }
 
     #[test]
-    fn thread_titles_leave_unknown_mentions_and_role_mentions() {
-        let names = std::collections::HashMap::new();
-        assert_eq!(resolve_user_mentions("ping <@999>", &names), "ping <@999>");
+    fn inbound_content_resolves_channel_and_role_mentions() {
+        let maps = mention_maps();
+        let content = inbound_chat_content("ask <#50> and <@&12>", 1, &maps);
+        assert_eq!(content, "ask #bot-experiments and @Raid Lead");
+        assert!(!content.contains("<#"));
+        assert!(!content.contains("<@&"));
+    }
+
+    #[test]
+    fn inbound_content_falls_back_for_unknown_mentions() {
+        let maps = MentionMaps::default();
+        let content = inbound_chat_content("ping <@999> <#888> <@&777>", 1, &maps);
+        assert_eq!(content, "ping @unknown-user #unknown-channel @unknown-role");
+        assert!(!content.contains("<@"));
+        assert!(!content.contains("999"));
+    }
+
+    #[test]
+    fn bot_self_mention_stripping_still_runs_before_resolution() {
+        let mut maps = mention_maps();
+        maps.users.insert(123, "Husk".into());
         assert_eq!(
-            resolve_user_mentions("allow <@&12> to view", &names),
-            "allow <@&12> to view"
+            inbound_chat_content("hey <@123> and <@!123> there", 123, &maps),
+            "hey  and  there"
         );
+        assert_eq!(strip_bot_mention("ping <@999>", 123), "ping <@999>");
     }
 
     // --- truncate ---
@@ -1093,23 +1247,27 @@ mod tests {
                 role: "user".into(),
                 content: "create the officer roles".into(),
                 name: Some("Austin".into()),
+                speaker: None,
             },
             StoredMessage {
                 role: "assistant".into(),
                 content: "Applied 4 server changes:\n1. Created role Guild Leader (1584681238260883466)."
                     .into(),
                 name: None,
+                speaker: None,
             },
             StoredMessage {
                 role: "user".into(),
                 content: "alright, next steps".into(),
                 name: Some("Austin".into()),
+                speaker: None,
             },
             StoredMessage {
                 role: "assistant".into(),
                 content: "Applied 3 server changes:\n1. Created category Warcraft General (1584681546244169829)."
                     .into(),
                 name: None,
+                speaker: None,
             },
         ];
         crate::redis::sanitize_confirm_history(&mut history);

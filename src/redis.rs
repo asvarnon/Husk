@@ -27,6 +27,10 @@ pub struct StoredMessage {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Server-derived speaker rank for this user turn. Absent on assistant
+    /// rows, confirmation events, and history written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<crate::speaker::SpeakerMeta>,
 }
 
 /// Prefix stored in thread history while a Discord Confirm button is pending.
@@ -183,6 +187,7 @@ pub fn record_confirm_outcome(
         role: CONFIRM_EVENT_ROLE.to_string(),
         content: note,
         name: None,
+        speaker: None,
     });
 }
 
@@ -433,7 +438,19 @@ mod tests {
             role: role.into(),
             content: content.into(),
             name: None,
+            speaker: None,
         }
+    }
+
+    #[test]
+    fn stored_message_without_speaker_still_deserializes() {
+        let parsed: StoredMessage =
+            serde_json::from_str(r#"{"role":"user","content":"hi","name":"Austin"}"#)
+                .expect("legacy history");
+        assert_eq!(parsed.role, "user");
+        assert_eq!(parsed.content, "hi");
+        assert_eq!(parsed.name.as_deref(), Some("Austin"));
+        assert!(parsed.speaker.is_none());
     }
 
     #[test]
@@ -727,6 +744,7 @@ mod tests {
                     "Applied 3 server changes:\n1. Created role Raid Lead (1).\n2. Created role Raider (2).\n3. Created category Raid Night (3).",
                 ),
                 name: None,
+                speaker: None,
             },
             msg("user", "great, do the next step"),
         ];

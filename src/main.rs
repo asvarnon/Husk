@@ -8,6 +8,7 @@ mod llm;
 mod perms;
 mod redis;
 mod search;
+mod speaker;
 mod tools;
 
 use anyhow::Context;

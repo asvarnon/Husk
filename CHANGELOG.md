@@ -7,6 +7,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 ## [Unreleased]
 
 ### Added
+- Inbound chat turns and auto-created thread titles resolve Discord user,
+  channel, and role mentions to sanitized display names before history or
+  the model sees them. The bot's own mention is still stripped first.
+- Each guild speaker turn now carries server-derived role and rank metadata
+  (`owner`, highest non-`@everyone` role position, optional admin / bot-owner
+  flags). The model is told to treat that header as untrusted speaker
+  metadata and to follow the higher-ranked participant when directives
+  conflict.
 - Discord server tools can post announcements and native polls with
   `discord_send_message`, edit the bot's own messages with
   `discord_manage_messages` `edit`, list scheduled events with
