@@ -304,9 +304,8 @@ impl From<StoredParent> for ParentEdit {
     }
 }
 
-/// Code-generated Confirm text. Channel, role, and member names are included as
-/// plain labels; Discord mention syntax and raw snowflake IDs are not emitted
-/// for people or roles.
+/// Code-generated Confirm text. Resource names are plain labels. A raw snowflake
+/// is included only when that resource has no name to show.
 pub fn format_summary(
     action: &AdminAction,
     channels: &[ChannelSnapshot],
@@ -463,8 +462,12 @@ pub fn format_summary(
                 .and_then(|id| channels.iter().find(|channel| channel.id == id))
                 .map(|channel| channel.name.as_str())
                 .unwrap_or("unknown");
+            let label = match thread {
+                Some(_) => format!("`{name}`"),
+                None => format!("`{name}` (`{thread_id}`)"),
+            };
             format!(
-                "Archive thread `{name}` (`{thread_id}`) in `{parent}`. The thread stays in Discord's archived threads."
+                "Archive thread {label} in `{parent}`. The thread stays in Discord's archived threads."
             )
         }
         AdminAction::DeleteChannel { channel_id } => {
@@ -476,7 +479,10 @@ pub fn format_summary(
                 Some(ChannelKind::Category) => "category",
                 _ => "channel",
             };
-            let mut text = format!("Delete {kind} `{name}` (`{channel_id}`).");
+            let mut text = match channel {
+                Some(_) => format!("Delete {kind} `{name}`."),
+                None => format!("Delete {kind} `{name}` (`{channel_id}`)."),
+            };
             if channel.is_some_and(|channel| channel.kind == ChannelKind::Category)
                 && channels
                     .iter()
@@ -487,13 +493,12 @@ pub fn format_summary(
             text.push_str(" This deletion is permanent.");
             text
         }
-        AdminAction::DeleteRole { role_id } => {
-            let name = guild
-                .role(*role_id)
-                .map(|role| role.name.as_str())
-                .unwrap_or("role");
-            format!("Delete role `{name}` (`{role_id}`). This deletion is permanent.")
-        }
+        AdminAction::DeleteRole { role_id } => match guild.role(*role_id) {
+            Some(role) => {
+                format!("Delete role `{}`. This deletion is permanent.", role.name)
+            }
+            None => format!("Delete role `role` (`{role_id}`). This deletion is permanent."),
+        },
         AdminAction::MemberRole {
             add,
             member_id,
@@ -746,18 +751,12 @@ fn destination_label(channels: &[ChannelSnapshot], threads: &[ThreadSnapshot], i
         .unwrap_or_else(|| "channel".into())
 }
 
-fn format_event_applied(
-    verb: &str,
-    name: &str,
-    id: u64,
-    start: Option<&str>,
-    end: Option<&str>,
-) -> String {
+fn format_event_applied(verb: &str, name: &str, start: Option<&str>, end: Option<&str>) -> String {
     let when = format_event_window(start, end);
     if when.is_empty() {
-        format!("{verb} event `{name}` (`{id}`).")
+        format!("{verb} event `{name}`.")
     } else {
-        format!("{verb} event `{name}` (`{id}`) {when}.")
+        format!("{verb} event `{name}` {when}.")
     }
 }
 
@@ -1823,10 +1822,7 @@ async fn apply(
                 )
                 .await
                 .map_err(|e| map_gateway_error(e, Permissions::MANAGE_CHANNELS, None))?;
-            Ok(format!(
-                "Created category `{}` (`{}`).",
-                created.name, created.id
-            ))
+            Ok(format!("Created category `{}`.", created.name))
         }
         AdminAction::CreateChannel {
             name,
@@ -1851,10 +1847,7 @@ async fn apply(
                 )
                 .await
                 .map_err(|e| map_gateway_error(e, Permissions::MANAGE_CHANNELS, None))?;
-            Ok(format!(
-                "Created channel `{}` (`{}`).",
-                created.name, created.id
-            ))
+            Ok(format!("Created channel `{}`.", created.name))
         }
         AdminAction::EditChannel {
             channel_id,
@@ -1882,7 +1875,7 @@ async fn apply(
                         loaded_channel_name(loaded, *channel_id),
                     )
                 })?;
-            Ok(format!("Updated `{}` (`{}`).", edited.name, edited.id))
+            Ok(format!("Updated `{}`.", edited.name))
         }
         AdminAction::CreateRole {
             name,
@@ -1903,10 +1896,7 @@ async fn apply(
                 )
                 .await
                 .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
-            Ok(format!(
-                "Created role `{}` (`{}`).",
-                created.name, created.id
-            ))
+            Ok(format!("Created role `{}`.", created.name))
         }
         AdminAction::EditRole {
             role_id,
@@ -1929,7 +1919,7 @@ async fn apply(
                 )
                 .await
                 .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
-            Ok(format!("Updated role `{}` (`{}`).", edited.name, edited.id))
+            Ok(format!("Updated role `{}`.", edited.name))
         }
         AdminAction::SetChannelOverwrite {
             channel_id,
@@ -1988,10 +1978,7 @@ async fn apply(
                 .archive_thread(pending.guild_id, *thread_id, reason)
                 .await
                 .map_err(|e| map_gateway_error(e, Permissions::MANAGE_THREADS, None))?;
-            Ok(format!(
-                "Archived thread `{}` (`{}`).",
-                thread.name, thread.id
-            ))
+            Ok(format!("Archived thread `{}`.", thread.name))
         }
         AdminAction::DeleteChannel { channel_id } => {
             let channel = gateway
@@ -2011,14 +1998,13 @@ async fn apply(
                     map_gateway_error(e, Permissions::MANAGE_CHANNELS, Some(&channel.name))
                 })?;
             Ok(format!(
-                "Deleted {} `{}` (`{}`).",
+                "Deleted {} `{}`.",
                 if channel.kind == ChannelKind::Category {
                     "category"
                 } else {
                     "channel"
                 },
-                channel.name,
-                channel.id
+                channel.name
             ))
         }
         AdminAction::DeleteRole { role_id } => {
@@ -2026,13 +2012,15 @@ async fn apply(
                 .guild(pending.guild_id)
                 .await
                 .ok()
-                .and_then(|guild| guild.role(*role_id).map(|role| role.name.clone()))
-                .unwrap_or_else(|| "role".into());
+                .and_then(|guild| guild.role(*role_id).map(|role| role.name.clone()));
             gateway
                 .delete_role(pending.guild_id, *role_id, reason)
                 .await
                 .map_err(|e| map_gateway_error(e, Permissions::MANAGE_ROLES, None))?;
-            Ok(format!("Deleted role `{name}` (`{role_id}`)."))
+            Ok(match name {
+                Some(name) => format!("Deleted role `{name}`."),
+                None => format!("Deleted role `role` (`{role_id}`)."),
+            })
         }
         AdminAction::MemberRole {
             add,
@@ -2236,7 +2224,6 @@ async fn apply(
                 Ok(format_event_applied(
                     "Created",
                     &created.name,
-                    created.id,
                     Some(created.scheduled_start_time.as_str()),
                     created.scheduled_end_time.as_deref(),
                 ))
@@ -2272,7 +2259,6 @@ async fn apply(
                 Ok(format_event_applied(
                     "Updated",
                     &edited.name,
-                    edited.id,
                     Some(edited.scheduled_start_time.as_str()),
                     edited.scheduled_end_time.as_deref(),
                 ))
@@ -2281,12 +2267,14 @@ async fn apply(
                 let event_id = event_id.ok_or_else(|| {
                     PolicyError::Invalid("event is required to delete an event".into())
                 })?;
-                let label = name.clone().unwrap_or_else(|| "event".into());
                 gateway
                     .delete_scheduled_event(pending.guild_id, event_id, reason)
                     .await
                     .map_err(|e| map_gateway_error(e, Permissions::MANAGE_EVENTS, None))?;
-                Ok(format!("Deleted event `{label}` (`{event_id}`)."))
+                Ok(match name.as_deref() {
+                    Some(label) => format!("Deleted event `{label}`."),
+                    None => format!("Deleted event `event` (`{event_id}`)."),
+                })
             }
         },
         AdminAction::CreateThread {
@@ -2334,10 +2322,7 @@ async fn apply(
                         }
                     })?;
             }
-            Ok(format!(
-                "Created thread `{}` (`{}`).",
-                thread.name, thread.id
-            ))
+            Ok(format!("Created thread `{}`.", thread.name))
         }
         AdminAction::ManageInvite {
             create,
@@ -2602,6 +2587,98 @@ mod tests {
         assert!(overwrite.contains("ChivalrousPoptart"));
         assert!(!overwrite.contains("member 8"));
         assert!(!overwrite.contains("<@"));
+    }
+
+    fn text_channel(id: u64, name: &str) -> ChannelSnapshot {
+        ChannelSnapshot {
+            id,
+            guild_id: 1,
+            name: name.into(),
+            kind: ChannelKind::Text,
+            parent_id: None,
+            position: 0,
+            topic: None,
+            overwrites: vec![],
+        }
+    }
+
+    #[test]
+    fn confirm_summaries_drop_snowflakes_when_a_name_exists() {
+        let channels = vec![text_channel(51, "scratch")];
+        let threads = vec![ThreadSnapshot {
+            id: 81,
+            guild_id: 1,
+            name: "old-thread".into(),
+            parent_id: Some(51),
+            archived: false,
+            locked: false,
+            private: false,
+        }];
+        let delete_channel = format_summary(
+            &AdminAction::DeleteChannel { channel_id: 51 },
+            &channels,
+            &guild(),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            delete_channel,
+            "Delete channel `scratch`. This deletion is permanent."
+        );
+        assert!(!delete_channel.contains("51"));
+
+        let missing_channel = format_summary(
+            &AdminAction::DeleteChannel { channel_id: 404 },
+            &channels,
+            &guild(),
+            &[],
+            &[],
+        );
+        assert!(missing_channel.contains("(`404`)"));
+
+        let delete_role = format_summary(
+            &AdminAction::DeleteRole { role_id: 15 },
+            &[],
+            &guild(),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            delete_role,
+            "Delete role `Lab Tester`. This deletion is permanent."
+        );
+        assert!(!delete_role.contains("15"));
+
+        let missing_role = format_summary(
+            &AdminAction::DeleteRole { role_id: 404 },
+            &[],
+            &guild(),
+            &[],
+            &[],
+        );
+        assert!(missing_role.contains("(`404`)"));
+
+        let archive = format_summary(
+            &AdminAction::ArchiveThread { thread_id: 81 },
+            &channels,
+            &guild(),
+            &threads,
+            &[],
+        );
+        assert_eq!(
+            archive,
+            "Archive thread `old-thread` in `scratch`. The thread stays in Discord's archived threads."
+        );
+        assert!(!archive.contains("81"));
+
+        let missing_thread = format_summary(
+            &AdminAction::ArchiveThread { thread_id: 404 },
+            &channels,
+            &guild(),
+            &[],
+            &[],
+        );
+        assert!(missing_thread.contains("(`404`)"));
     }
 }
 

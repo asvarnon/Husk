@@ -2481,7 +2481,8 @@ mod tests {
         );
         assert_eq!(create.access(), Access::AutoWrite);
         let msg = result_text(create.call(&cx(), json!({"name": "Raids"})).await);
-        assert!(msg.contains("Raids"), "{msg}");
+        assert!(msg.contains("Created category `Raids`."), "{msg}");
+        assert!(!msg.contains("(`"), "{msg}");
         assert!(!msg.contains("<@"), "{msg}");
         assert!(gateway
             .snapshot_channels()
@@ -2751,7 +2752,7 @@ mod tests {
             guild_id: 1,
             channel_id: 50,
             perm_channel_id: 50,
-            summary: format!("Archive thread `{name}` (`{thread_id}`)."),
+            summary: format!("Archive thread `{name}`."),
             action: AdminAction::ArchiveThread { thread_id },
         }
     }
@@ -3123,8 +3124,8 @@ mod tests {
             "summary names the thread"
         );
         assert!(
-            pending.summary.contains("81"),
-            "summary includes the thread id"
+            !pending.summary.contains("(`81`)"),
+            "summary omits the thread snowflake"
         );
         assert!(
             pending.summary.contains("general"),
@@ -3139,7 +3140,10 @@ mod tests {
             "archive summary is not a permanent delete"
         );
         let msg = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
-        assert!(msg.contains("old-thread"), "apply result names the thread");
+        assert!(
+            msg.contains("Archived thread `old-thread`."),
+            "apply result names the thread without its snowflake: {msg}"
+        );
         assert!(
             gateway
                 .snapshot_threads()
@@ -3322,7 +3326,16 @@ mod tests {
         let delete = tool(AdminToolKind::DeleteChannel, gateway.clone(), store.clone());
         let pending = pending_of(delete.call(&cx(), json!({"channel": "scratch"})).await);
         assert!(pending.summary.contains("scratch"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(
+            !pending.summary.contains("(`51`)"),
+            "summary omits the channel snowflake: {}",
+            pending.summary
+        );
+        let msg = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(
+            msg.contains("Deleted channel `scratch`."),
+            "receipt names the channel without its snowflake: {msg}"
+        );
         assert!(gateway
             .snapshot_channels()
             .iter()
@@ -3357,7 +3370,16 @@ mod tests {
         let delete = tool(AdminToolKind::DeleteRole, gateway.clone(), store.clone());
         let pending = pending_of(delete.call(&cx(), json!({"role": "Temp"})).await);
         assert!(pending.summary.contains("Temp"), "{}", pending.summary);
-        confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(
+            !pending.summary.contains("(`15`)"),
+            "summary omits the role snowflake: {}",
+            pending.summary
+        );
+        let msg = confirm(gateway.as_ref(), store.as_ref(), &pending).await;
+        assert!(
+            msg.contains("Deleted role `Temp`."),
+            "receipt names the role without its snowflake: {msg}"
+        );
         assert!(gateway.snapshot_roles().iter().all(|role| role.id != 15));
         let reason = gateway.last_reason().expect("audit reason");
         assert!(reason.contains("(7)"), "{reason}");
@@ -4174,7 +4196,11 @@ mod tests {
                 )
                 .await,
         );
-        assert!(applied.contains("Movie Night"), "{applied}");
+        assert!(applied.contains("Created event `Movie Night`"), "{applied}");
+        assert!(
+            !applied.contains("(`"),
+            "receipt omits the event snowflake: {applied}"
+        );
         assert!(applied.contains(&create_start), "{applied}");
         assert!(applied.contains(&create_end), "{applied}");
         assert!(gateway
@@ -4268,7 +4294,14 @@ mod tests {
                 )
                 .await,
         );
-        assert!(applied.contains("loot-split"), "{applied}");
+        assert!(
+            applied.contains("Created thread `loot-split`."),
+            "{applied}"
+        );
+        assert!(
+            !applied.contains("(`"),
+            "receipt omits the thread snowflake: {applied}"
+        );
         let thread = gateway
             .snapshot_threads()
             .into_iter()
