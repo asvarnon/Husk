@@ -1,16 +1,38 @@
 # Integrations
 
-Built-in services are TOML manifests compiled into the binary. A guild turns one on with `/integrate` (Manage Server, not available in DMs). Members do not upload manifests. The [README](../README.md) has the overview and the Compose quick start.
+Built-in services are TOML manifests compiled into the binary. Extra `.toml` or `.json` manifests load from `HUSK_MANIFESTS_DIR` at startup, so a new integration does not need a rebuild. A guild turns one on with `/integrate` (Manage Server, not available in DMs). Members do not upload manifests. The [README](../README.md) has the overview and the Compose quick start.
 
 Raid-Helper is the first manifest (`get_event`, `list_events`, and signing yourself up). The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
 
 ```
+/integrations
+/integrations integration:raidhelper
 /integrate list
 /integrate enable integration:raidhelper
 /integrate op integration:raidhelper op:add_signup enabled:false
 /integrate webhook integration:raidhelper event:event.create channel:#raids
 /integrate disable integration:raidhelper
 ```
+
+`/integrations` is Manage Server and guild-only. It lists each loaded integration as `active`, `disabled`, `misconfigured`, or `error`, then the tools, access tiers, timeout and output caps, and any configuration errors. Secret values are never shown. A missing API key on an enabled integration is `misconfigured`. A manifest that failed validation is `error` and names the file, tool, and field.
+
+## Manifest files and validation
+
+Startup and `husk --check-manifests` use the same validator. It rejects malformed TOML or JSON, unknown fields, invalid `access` values, `timeout_secs` outside `1`–`30`, `output_max_bytes` outside `1`–`1048576`, duplicate integration ids, tool names that collide with each other or with built-in tools (`web_search`, `fetch_url`, and `discord_*`), and the other invariants already required of a manifest (HTTPS `base_url`, declared secrets, path placeholders, response pointers, and so on).
+
+```bash
+husk --check-manifests
+husk --check-manifests ./manifests
+```
+
+The check does not connect to Discord, Redis, or an LLM. With no path it validates the built-in manifests and, when set, `HUSK_MANIFESTS_DIR`. A path argument validates that file or directory as well. Exit status is `0` when every checked file is valid and nonzero otherwise. Diagnostics name the file, integration, tool, and field. Parse errors omit source snippets so a misplaced secret is not printed.
+
+Startup behavior:
+
+- A bad built-in manifest refuses to boot. The compiled-in set must stay valid.
+- A bad file in `HUSK_MANIFESTS_DIR` is skipped. Husk still starts, logs the diagnostic, and `/integrations` shows that file as `error`.
+- A directory file whose `id` matches a built-in replaces that built-in when the file is valid. An invalid replacement is skipped and the compiled-in manifest stays loaded.
+- If `HUSK_MANIFESTS_DIR` is set and the path is missing, startup fails.
 
 `enable` opens a modal for the API key (`/apikey` in the Raid-Helper server) and, if you use webhooks, the Premium webhook key (`/webhooks show`). The reply names the fields that were stored and does not repeat the values. Set `HUSK_SECRETS_KEY` first (`openssl rand -base64 32`). The variable is documented in [Configuration](configuration.md).
 

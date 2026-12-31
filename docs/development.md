@@ -56,5 +56,6 @@ Create that directory first (`mkdir -p data`).
 
 ```bash
 set -a; source .env; set +a; cargo run -- --check
+set -a; source .env; set +a; cargo run -- --check-manifests
 set -a; source .env; set +a; cargo run
 ```

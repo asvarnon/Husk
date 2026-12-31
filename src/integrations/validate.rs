@@ -54,6 +54,9 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         if !tool_re.is_match(&tool) {
             errors.push(format!("tool name '{tool}' is not a valid function name"));
         }
+        if reserved_tool_name(&tool) {
+            errors.push(format!("tool '{tool}' conflicts with a built-in tool name"));
+        }
         errors.extend(validate_op(manifest, name, op));
     }
     if let Some(inbound) = &manifest.inbound {
@@ -423,6 +426,16 @@ fn validate_inbound(manifest: &Manifest, inbound: &Inbound) -> Vec<String> {
     if !valid_header_name(&inbound.header) {
         errors.push("inbound header name is missing or unsafe".into());
     }
+    if let Some(header) = &inbound.timestamp_header {
+        if !valid_header_name(header) {
+            errors.push("inbound timestamp_header is missing or unsafe".into());
+        }
+    }
+    if let Some(header) = &inbound.delivery_id_header {
+        if !valid_header_name(header) {
+            errors.push("inbound delivery_id_header is missing or unsafe".into());
+        }
+    }
     if !manifest.secrets.contains_key(&inbound.secret) {
         errors.push(format!(
             "inbound secret '{}' is not declared",
@@ -517,12 +530,30 @@ fn valid_param_name(name: &str) -> bool {
 }
 
 pub fn load_toml(source: &str) -> Result<Manifest, String> {
-    let mut manifest: Manifest = toml::from_str(source).map_err(|e| e.to_string())?;
+    let mut manifest: Manifest = toml::from_str(source)
+        .map_err(|e| super::diagnostic::summarize_parse_error(&e.to_string()))?;
     normalize_manifest(&mut manifest)?;
     validate_manifest(&manifest)?;
     Ok(manifest)
 }
 
+pub fn load_json(source: &str) -> Result<Manifest, String> {
+    let mut manifest: Manifest = serde_json::from_str(source)
+        .map_err(|e| super::diagnostic::summarize_parse_error(&e.to_string()))?;
+    normalize_manifest(&mut manifest)?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// Names the model already uses for built-in tools. A manifest tool must not
+/// reuse one of these, and must not start with `discord_`.
+pub fn reserved_tool_name(name: &str) -> bool {
+    matches!(name, "web_search" | "fetch_url")
+        || name.starts_with("discord_")
+        || crate::discord_admin::is_admin_tool_name(name)
+}
+
+#[cfg(test)]
 pub fn load_builtin() -> Result<Vec<Manifest>, String> {
     let sources = [(
         "raidhelper.toml",
@@ -586,6 +617,12 @@ mod tests {
         assert!(manifests[0].ops.contains_key("get_event"));
         assert!(manifests[0].ops.contains_key("list_events"));
         assert!(manifests[0].ops.contains_key("add_signup"));
+    }
+
+    #[test]
+    fn malformed_json_fails_without_echoing_values() {
+        let err = load_json(r#"{"id":"demo","api_key":"super-secret-value""#).unwrap_err();
+        assert!(!err.contains("super-secret-value"), "{err}");
     }
 
     #[test]

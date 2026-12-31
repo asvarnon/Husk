@@ -23,6 +23,7 @@ pub(crate) struct StartupConfig {
     pub(crate) secrets_key: Option<[u8; 32]>,
     pub(crate) state_path: PathBuf,
     pub(crate) webhook_addr: Option<SocketAddr>,
+    pub(crate) manifests_dir: Option<PathBuf>,
     pub(crate) guardrails: LlmGuardrails,
 }
 
@@ -135,6 +136,10 @@ impl StartupConfig {
             ),
             _ => None,
         };
+        let manifests_dir = get("HUSK_MANIFESTS_DIR")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         let guardrails = LlmGuardrails::from_env(&get);
 
         Ok(Self {
@@ -154,6 +159,7 @@ impl StartupConfig {
             secrets_key,
             state_path,
             webhook_addr,
+            manifests_dir,
             guardrails,
         })
     }

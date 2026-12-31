@@ -213,6 +213,25 @@ impl IntegrationStore {
         self.persist(&disk)
     }
 
+    /// Names of secrets stored for this guild integration. Values stay encrypted.
+    pub async fn stored_secret_names(&self, guild: u64, integration: &str) -> Vec<String> {
+        let disk = self.inner.lock().await;
+        disk.guilds
+            .get(&guild.to_string())
+            .and_then(|g| g.get(integration))
+            .map(|row| row.secrets.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn disabled_ops(&self, guild: u64, integration: &str) -> Vec<String> {
+        let disk = self.inner.lock().await;
+        disk.guilds
+            .get(&guild.to_string())
+            .and_then(|g| g.get(integration))
+            .map(|row| row.disabled_ops.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Decrypt one secret. The caller must not log the returned string.
     pub async fn reveal_secret(
         &self,

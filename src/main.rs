@@ -43,12 +43,15 @@ const DISTILL_CHUNK_CHARS: usize = 8_000;
 // headroom rather than failing and retrying next sweep (Husk issue #4).
 const DISTILL_TIMEOUT_SECS: u64 = 600;
 
-const USAGE: &str = "usage: husk [--check | --eval <cases.json> [--runs N] [--out <report.json>]]";
+const USAGE: &str = "usage: husk [--check | --check-manifests [path] | --eval <cases.json> [--runs N] [--out <report.json>]]";
 
 #[derive(Debug)]
 enum Mode {
     Run,
     Check,
+    CheckManifests {
+        path: Option<PathBuf>,
+    },
     Eval {
         cases: PathBuf,
         runs: u32,
@@ -68,10 +71,23 @@ fn parse_mode(args: &[String]) -> anyhow::Result<Mode> {
     if args.len() == 1 && args[0] == "--check" {
         return Ok(Mode::Check);
     }
+    if args[0] == "--check-manifests" {
+        return parse_check_manifests(&args[1..]);
+    }
     if args[0] == "--eval" {
         return parse_eval(&args[1..]);
     }
     anyhow::bail!("{USAGE}")
+}
+
+fn parse_check_manifests(args: &[String]) -> anyhow::Result<Mode> {
+    match args {
+        [] => Ok(Mode::CheckManifests { path: None }),
+        [path] if !path.starts_with('-') => Ok(Mode::CheckManifests {
+            path: Some(PathBuf::from(path)),
+        }),
+        _ => anyhow::bail!("{USAGE}"),
+    }
 }
 
 fn parse_eval(args: &[String]) -> anyhow::Result<Mode> {
@@ -126,10 +142,43 @@ fn parse_eval(args: &[String]) -> anyhow::Result<Mode> {
 }
 
 fn preflight() -> anyhow::Result<()> {
-    let _config = StartupConfig::from_env()?;
-    let manifests = integrations::load_builtin().map_err(|err| anyhow::anyhow!(err))?;
+    let config = StartupConfig::from_env()?;
+    let catalog = integrations::load_startup(config.manifests_dir.as_deref())
+        .map_err(|err| anyhow::anyhow!(err))?;
     integrations::Executor::new()?;
-    tracing::info!(manifests = manifests.len(), "startup check passed");
+    for failed in &catalog.failed {
+        for diagnostic in &failed.diagnostics {
+            tracing::warn!("{diagnostic}");
+        }
+    }
+    tracing::info!(
+        manifests = catalog.loaded.len(),
+        skipped = catalog.failed.len(),
+        "startup check passed"
+    );
+    Ok(())
+}
+
+fn check_manifests_cli(path: Option<PathBuf>) -> anyhow::Result<()> {
+    let env_dir = std::env::var("HUSK_MANIFESTS_DIR")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let report = integrations::check_manifests(path.as_deref(), env_dir.as_deref());
+    write_stdout(&report.text)?;
+    if report.ok {
+        Ok(())
+    } else {
+        std::process::exit(1);
+    }
+}
+
+fn write_stdout(text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
     Ok(())
 }
 
@@ -141,6 +190,7 @@ async fn main() -> anyhow::Result<()> {
 
     match mode_from_args()? {
         Mode::Check => preflight(),
+        Mode::CheckManifests { path } => check_manifests_cli(path),
         Mode::Run => run(StartupConfig::from_env()?).await,
         Mode::Eval { cases, runs, out } => eval::run_from_env(&cases, runs, out).await,
     }
@@ -164,6 +214,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         secrets_key,
         state_path,
         webhook_addr,
+        manifests_dir,
         guardrails,
     } = config;
 
@@ -310,8 +361,21 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
 
     let redis_state = Arc::new(Mutex::new(RedisState::connect(&redis_url).await?));
 
-    let manifests = integrations::load_builtin()
-        .map_err(|e| anyhow::anyhow!(e))?
+    let catalog =
+        integrations::load_startup(manifests_dir.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+    for failed in &catalog.failed {
+        for diagnostic in &failed.diagnostics {
+            tracing::warn!("{diagnostic}");
+        }
+    }
+    let manifest_files = catalog
+        .loaded
+        .iter()
+        .map(|item| item.file.clone())
+        .collect::<Vec<_>>();
+    let manifest_errors = catalog.failed.clone();
+    let manifests = catalog
+        .manifests()
         .into_iter()
         .map(Arc::new)
         .collect::<Vec<_>>();
@@ -335,6 +399,8 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         live_scorer,
         owner_id,
         manifests,
+        manifest_files,
+        manifest_errors,
         executor,
         store,
     });
@@ -431,6 +497,20 @@ mod tests {
     }
 
     #[test]
+    fn check_manifests_mode() {
+        assert!(matches!(
+            parse_mode(&args(&["--check-manifests"])).expect("mode"),
+            Mode::CheckManifests { path: None }
+        ));
+        match parse_mode(&args(&["--check-manifests", "manifests"])).expect("mode") {
+            Mode::CheckManifests { path } => {
+                assert_eq!(path, Some(PathBuf::from("manifests")));
+            }
+            _ => panic!("expected check-manifests"),
+        }
+    }
+
+    #[test]
     fn eval_flags_in_either_order() {
         let forward = parse_mode(&args(&[
             "--eval",
@@ -457,7 +537,9 @@ mod tests {
                     assert_eq!(runs, 3);
                     assert_eq!(out, Some(PathBuf::from("evals/results/run.json")));
                 }
-                Mode::Run | Mode::Check => panic!("expected eval mode"),
+                Mode::Run | Mode::Check | Mode::CheckManifests { .. } => {
+                    panic!("expected eval mode")
+                }
             }
         }
     }
