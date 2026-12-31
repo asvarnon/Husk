@@ -669,7 +669,17 @@ async fn confirm_discord_admin(
     }
     let content = match result {
         Ok(text) => clip_discord(&text),
-        Err(err) => clip_discord(&err.into_tool_text()),
+        Err(err) => {
+            let text = err.into_tool_text();
+            tracing::warn!(
+                guild_id,
+                invoker_id = user_id,
+                action_count = actions.len(),
+                error = %text,
+                "Discord confirm execution failed"
+            );
+            clip_discord(&text)
+        }
     };
     let _ = component
         .edit_response(
