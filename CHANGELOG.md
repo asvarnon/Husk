@@ -27,6 +27,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   requires the `@everyone` role id when `@everyone` is a valid target.
 
 ### Added
+- External integration tools use a per-tool HTTP timeout (default 10s,
+  manifest `timeout_secs` from 1 to 30) and stop when the current LLM round
+  has less time left. Response bodies are capped while reading, and labeled
+  tool text is truncated on UTF-8 boundaries with a `[truncated]` marker
+  (`output_max_bytes`). Timeouts, connection failures, and HTTP errors return
+  short categorized messages without URLs, query strings, or credentials. A
+  timeout or connect failure makes later calls to that integration fail fast
+  in the same turn. Writes are not retried automatically.
 - Integration manifests declare `read`, `auto_write`, or `confirm_write`
   access, matching built-in tool tiers. Missing or invalid declarations fail
   closed: omitted writes become Confirm-gated, legacy `write_self` /

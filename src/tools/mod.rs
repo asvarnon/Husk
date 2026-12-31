@@ -12,9 +12,10 @@ mod web_search;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serenity::all::{ChannelId, GuildId, Permissions, RoleId, UserId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::perms::ChannelView;
 
@@ -161,6 +162,58 @@ pub struct ToolContext {
     pub timed_out: bool,
     pub private_thread: bool,
     pub channels: Arc<dyn ChannelView>,
+    /// Remaining round budget and in-turn fast-fail state for integrations.
+    pub turn: TurnLimits,
+}
+
+/// Per-turn clock and recently unavailable integrations.
+///
+/// `run_chat` starts a round budget from `LLM_TIMEOUT_SECS`. Integration HTTP
+/// uses the leftover time. A timeout or connect failure marks that integration
+/// unavailable for the rest of the turn so later calls fail immediately.
+pub struct TurnLimits {
+    deadline: Mutex<Option<Instant>>,
+    unavailable: Mutex<HashSet<String>>,
+}
+
+impl TurnLimits {
+    pub fn new() -> Self {
+        Self {
+            deadline: Mutex::new(None),
+            unavailable: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Start (or restart) the current round's time budget.
+    pub fn begin_round(&self, budget: Duration) {
+        *lock(&self.deadline) = Some(Instant::now() + budget);
+    }
+
+    /// Time left in the current round. `None` means no round budget is set
+    /// (Confirm clicks and unit tests).
+    pub fn remaining(&self) -> Option<Duration> {
+        lock(&self.deadline).map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn is_unavailable(&self, integration_id: &str) -> bool {
+        lock(&self.unavailable).contains(integration_id)
+    }
+
+    pub fn mark_unavailable(&self, integration_id: &str) {
+        lock(&self.unavailable).insert(integration_id.to_string());
+    }
+}
+
+impl Default for TurnLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl ToolContext {
@@ -180,7 +233,13 @@ impl ToolContext {
             timed_out: false,
             private_thread: false,
             channels: Arc::new(crate::perms::DenyAllChannels),
+            turn: TurnLimits::new(),
         }
+    }
+
+    /// Bind this turn to the current LLM round timeout.
+    pub fn begin_round(&self, budget: Duration) {
+        self.turn.begin_round(budget);
     }
 }
 

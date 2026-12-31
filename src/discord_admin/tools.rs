@@ -2326,6 +2326,7 @@ mod tests {
             timed_out: false,
             private_thread: false,
             channels: Arc::new(MapChannelView { rows: vec![] }),
+            turn: crate::tools::TurnLimits::new(),
         }
     }
 

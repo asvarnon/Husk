@@ -31,6 +31,8 @@ id = "raidhelper"
 display_name = "Raid-Helper"
 base_url = "https://raid-helper.xyz/api/v4"
 response_max_bytes = 65536
+timeout_secs = 10
+output_max_bytes = 32768
 
 [auth]
 kind = "header"
