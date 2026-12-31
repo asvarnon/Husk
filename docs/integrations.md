@@ -14,6 +14,35 @@ Raid-Helper is the first manifest (`get_event`, `list_events`, and signing yours
 
 `enable` opens a modal for the API key (`/apikey` in the Raid-Helper server) and, if you use webhooks, the Premium webhook key (`/webhooks show`). The reply names the fields that were stored and does not repeat the values. Set `HUSK_SECRETS_KEY` first (`openssl rand -base64 32`). The variable is documented in [Configuration](configuration.md).
 
+## Access tiers
+
+Each manifest operation declares one of the same three tiers used by built-in tools:
+
+- `access = "read"` — fetch data. The call runs immediately and returns labeled untrusted JSON to the model.
+- `access = "auto_write"` — a routine write. The call runs immediately after the same permission, enablement, and guard checks as other integration tools.
+- `access = "confirm_write"` — a write that posts a Confirm / Cancel card. Only the person who asked can press Confirm. Cancel replaces the card with `Cancelled.` and performs no upstream write.
+
+The model cannot pass `access` or `confirm` as tool arguments, and it cannot downgrade a declared tier. Dispatch uses the manifest value.
+
+### Fail-closed defaults and migration
+
+Missing or invalid `access` never becomes an unconfirmed write:
+
+- An unknown `access` value is rejected at startup.
+- An omitted `access` on `GET` is treated as `read`.
+- An omitted `access` on `POST`, `PUT`, `PATCH`, or `DELETE` is treated as `confirm_write`.
+- Legacy `write_self`, `write_others`, and `admin` map to `confirm_write` when `confirm = true`. A legacy write with `confirm = false` is rejected.
+- `confirm = true` on `read` or `auto_write` is rejected.
+- Omitted `requires` uses `VIEW_CHANNEL` for reads, `VIEW_CHANNEL` and `SEND_MESSAGES` for `auto_write`, and `MANAGE_GUILD` for `confirm_write`.
+
+Raid-Helper `add_signup` is `confirm_write`. Existing guild enablement is unchanged.
+
+### Confirm previews
+
+A `confirm_write` operation may set `preview`, a human-readable template. `{param}` is filled from the bound arguments after validation. Inserted values are mention-sanitized, backticks are neutralized, and missing optional params are omitted. When `preview` is absent, Husk builds a short fallback from the integration name, the operation name, and model arguments that are not internal ids.
+
+Clicking Confirm removes the buttons and shows muted `-# Applying 1 server change…` subtext, matching Discord server-tool Confirm clicks. Before the upstream write, Husk rebuilds `VerifiedConfirm` from the clicker and guild, rechecks Discord permissions, and reruns preflight guards. A failed recheck does not apply the write. A successful Confirm edits the card to an `Applied:` receipt derived from the preview.
+
 ## Webhooks and Cloudflare Tunnel
 
 Set `HUSK_WEBHOOK_ADDR` (for example `0.0.0.0:8787` in Docker, `127.0.0.1:8787` on a host). Do not publish that port on the public internet. Point a Cloudflare Tunnel hostname at it:

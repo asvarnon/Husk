@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use super::guards::{check_guards, GuardEnv};
 use super::manifest::*;
-use super::project::{label_untrusted, project};
+use super::project::{applied_receipt, fallback_preview, label_untrusted, project, render_preview};
 use super::validate::required_names;
 use crate::perms::{effective_permissions, satisfies};
 use crate::tools::{IntegrationPending, PendingAction, ToolContext};
@@ -431,25 +431,25 @@ pub fn body_json(params: &BTreeMap<String, Value>, defs: &BTreeMap<String, Param
     Value::Object(map)
 }
 
-fn summarize(manifest: &Manifest, op_name: &str, params: &BTreeMap<String, Value>) -> String {
-    if manifest.id == "raidhelper" && op_name == "add_signup" {
-        let class = params
-            .get("className")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        let spec = params.get("specName").and_then(|v| v.as_str());
-        let event = params
-            .get("event_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        let spec_bit = spec.map(|s| format!(" ({s})")).unwrap_or_default();
-        return format!("Sign you up as {class}{spec_bit} for Raid-Helper event {event}?");
+pub fn summarize(manifest: &Manifest, op_name: &str, params: &BTreeMap<String, Value>) -> String {
+    let Some(op) = manifest.op(op_name) else {
+        return format!(
+            "Confirm {} {}?",
+            manifest.display_name,
+            op_name.replace('_', " ")
+        );
+    };
+    if let Some(template) = op.preview.as_deref() {
+        let rendered = render_preview(template, params);
+        if !rendered.is_empty() {
+            return rendered;
+        }
     }
-    format!(
-        "Run {} {}?",
-        manifest.display_name,
-        op_name.replace('_', " ")
-    )
+    fallback_preview(&manifest.display_name, op_name, params, &op.params)
+}
+
+pub fn receipt_for(summary: &str) -> String {
+    applied_receipt(summary)
 }
 
 pub async fn read_body_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ExecError> {
@@ -524,30 +524,13 @@ impl Executor {
         let op = manifest
             .op(op_name)
             .ok_or_else(|| ExecError::Failed("unknown op".into()))?;
-        if !op.confirm {
+        if !op.access.needs_confirm() {
             return Err(ExecError::Failed(
                 "error: write op is missing confirm".into(),
             ));
         }
-        if let Some(pre_name) = &op.preflight {
-            let pre = manifest
-                .op(pre_name)
-                .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
-            let pre_value = self
-                .request(manifest, pre, &prepared.params, secret)
-                .await?;
-            let env = GuardEnv {
-                response: &pre_value,
-                params: &prepared.params,
-                config: &prepared.config,
-                guild_id: cx.guild_id.map(|g| g.get()).unwrap_or(0),
-                invoker_id: cx.invoker_id.get(),
-                channels: cx.channels.as_ref(),
-            };
-            check_guards(&op.guards, &env)
-                .await
-                .map_err(ExecError::Denied)?;
-        }
+        self.run_preflight(manifest, op, prepared, cx, secret)
+            .await?;
         Ok(PendingAction::Integration(IntegrationPending {
             integration_id: manifest.id.clone(),
             op_name: op_name.to_string(),
@@ -558,8 +541,69 @@ impl Executor {
         }))
     }
 
+    /// Apply an AutoWrite immediately after preflight. Confirm is not used.
+    pub async fn execute_auto_write(
+        &self,
+        manifest: &Manifest,
+        op_name: &str,
+        prepared: &Prepared,
+        cx: &ToolContext,
+        secret: Option<&str>,
+    ) -> Result<String, ExecError> {
+        let op = manifest
+            .op(op_name)
+            .ok_or_else(|| ExecError::Failed("unknown op".into()))?;
+        if op.access != Access::AutoWrite {
+            return Err(ExecError::Denied(
+                "denied: that action is not an immediate write".into(),
+            ));
+        }
+        if !permissions_allow(op, cx) {
+            return Err(ExecError::Denied(
+                "denied: you do not have permission for that".into(),
+            ));
+        }
+        self.run_preflight(manifest, op, prepared, cx, secret)
+            .await?;
+        let value = self.request(manifest, op, &prepared.params, secret).await?;
+        let projected = project(&value, &op.response.include);
+        Ok(label_untrusted(&manifest.tool_name(op_name), &projected))
+    }
+
+    async fn run_preflight(
+        &self,
+        manifest: &Manifest,
+        op: &Op,
+        prepared: &Prepared,
+        cx: &ToolContext,
+        secret: Option<&str>,
+    ) -> Result<(), ExecError> {
+        let Some(pre_name) = &op.preflight else {
+            return Ok(());
+        };
+        let pre = manifest
+            .op(pre_name)
+            .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
+        let pre_value = self
+            .request(manifest, pre, &prepared.params, secret)
+            .await?;
+        let env = GuardEnv {
+            response: &pre_value,
+            params: &prepared.params,
+            config: &prepared.config,
+            guild_id: cx.guild_id.map(|g| g.get()).unwrap_or(0),
+            invoker_id: cx.invoker_id.get(),
+            channels: cx.channels.as_ref(),
+        };
+        check_guards(&op.guards, &env)
+            .await
+            .map_err(ExecError::Denied)
+    }
+
     /// Recheck permissions and preflight guards, then perform the write.
-    /// `userId` in the stored params must still be the invoker.
+    /// [`crate::discord_admin::VerifiedConfirm`] proves the clicker and guild
+    /// matched the pending plan. `userId` in the stored params must still be
+    /// the invoker.
     pub async fn execute_confirmed_with_config(
         &self,
         manifest: &Manifest,
@@ -567,13 +611,29 @@ impl Executor {
         cx: &ToolContext,
         secret: Option<&str>,
         overrides: &BTreeMap<String, String>,
+        verified: crate::discord_admin::VerifiedConfirm,
     ) -> Result<String, ExecError> {
         let op = manifest
             .op(&action.op_name)
             .ok_or_else(|| ExecError::Failed("unknown op".into()))?;
+        if !op.access.needs_confirm() {
+            return Err(ExecError::Denied(
+                "denied: that action is not waiting for Confirm".into(),
+            ));
+        }
+        if verified.invoker_id() != action.invoker_id || verified.guild_id() != action.guild_id {
+            return Err(ExecError::Denied(
+                "denied: only the person who asked can confirm this".into(),
+            ));
+        }
         if action.invoker_id != cx.invoker_id.get() {
             return Err(ExecError::Denied(
                 "denied: only the person who asked can confirm this".into(),
+            ));
+        }
+        if action.guild_id != cx.guild_id.map(|g| g.get()).unwrap_or(0) {
+            return Err(ExecError::Denied(
+                "denied: that confirmation belongs to a different server".into(),
             ));
         }
         if let Some(user_id) = action.params.get("userId").and_then(|v| v.as_str()) {
@@ -845,5 +905,224 @@ mod tests {
         let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
         let err = read_body_capped(resp, 1000).await.unwrap_err();
         assert!(err.into_tool_text().contains("cut"));
+    }
+
+    fn tier_manifest() -> Manifest {
+        super::super::validate::load_toml(
+            r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+requires = ["VIEW_CHANNEL"]
+[ops.status.response]
+include = ["/ok"]
+[ops.note]
+method = "POST"
+path = "/note"
+access = "auto_write"
+requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
+[ops.note.params.body]
+in = "body"
+type = "string"
+source = "model"
+max_length = 40
+[ops.note.response]
+include = ["/ok"]
+[ops.wipe]
+method = "POST"
+path = "/wipe"
+access = "confirm_write"
+requires = ["MANAGE_GUILD"]
+preview = "Wipe {body}?"
+[ops.wipe.params.body]
+in = "body"
+type = "string"
+source = "model"
+max_length = 40
+[ops.wipe.response]
+include = ["/ok"]
+"#,
+        )
+        .unwrap()
+    }
+
+    async fn serve_ok() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = br#"{"ok":true}"#;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn prepared_for(manifest: &Manifest, op_name: &str, args: &Value) -> Prepared {
+        let op = manifest.op(op_name).unwrap();
+        let config = resolve_config(manifest, 42, &BTreeMap::new());
+        let params = bind_params(op, args, 7, 42, &config).unwrap();
+        Prepared {
+            summary: summarize(manifest, op_name, &params),
+            params,
+            config,
+        }
+    }
+
+    #[test]
+    fn preview_template_and_fallback_are_human_readable() {
+        let manifest = tier_manifest();
+        let mut params = BTreeMap::new();
+        params.insert("body".into(), Value::String("scratch @everyone".into()));
+        let preview = summarize(&manifest, "wipe", &params);
+        assert!(preview.contains("Wipe scratch"), "{preview}");
+        assert!(!preview.contains("@everyone"), "{preview}");
+        assert!(preview.contains("@\u{200b}everyone"), "{preview}");
+        assert!(!preview.contains("userId"), "{preview}");
+
+        let fallback = summarize(&manifest, "note", &params);
+        assert!(fallback.starts_with("Confirm Demo note"), "{fallback}");
+        assert!(fallback.contains("body scratch"), "{fallback}");
+        assert_eq!(receipt_for("Wipe scratch?"), "Applied: Wipe scratch.");
+    }
+
+    #[tokio::test]
+    async fn auto_write_posts_immediately_and_confirm_write_does_not() {
+        let (base, hits) = serve_ok().await;
+        let mut manifest = tier_manifest();
+        manifest.base_url = base;
+        let exec = Executor::for_tests();
+        let context = cx(Permissions::all());
+        let args = serde_json::json!({"body": "hello"});
+
+        let note = prepared_for(&manifest, "note", &args);
+        let text = exec
+            .execute_auto_write(&manifest, "note", &note, &context, None)
+            .await
+            .unwrap();
+        assert!(text.contains("untrusted"), "{text}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let wipe = prepared_for(&manifest, "wipe", &args);
+        let pending = exec
+            .prepare_write(&manifest, "wipe", &wipe, &context, None)
+            .await
+            .unwrap();
+        match pending {
+            PendingAction::Integration(action) => {
+                assert!(action.summary.contains("Wipe hello"), "{}", action.summary);
+            }
+            other => panic!("expected integration pending, got {other:?}"),
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn confirmed_write_rechecks_authorization_before_post() {
+        let (base, hits) = serve_ok().await;
+        let mut manifest = tier_manifest();
+        manifest.base_url = base;
+        let exec = Executor::for_tests();
+        let args = serde_json::json!({"body": "hello"});
+        let wipe = prepared_for(&manifest, "wipe", &args);
+        let pending = match exec
+            .prepare_write(&manifest, "wipe", &wipe, &cx(Permissions::all()), None)
+            .await
+            .unwrap()
+        {
+            PendingAction::Integration(action) => action,
+            other => panic!("expected integration pending, got {other:?}"),
+        };
+
+        let proof = crate::discord_admin::VerifiedConfirm::verify_ids(7, 42, 7, 42).unwrap();
+        let denied = exec
+            .execute_confirmed_with_config(
+                &manifest,
+                &pending,
+                &cx(Permissions::VIEW_CHANNEL),
+                None,
+                &BTreeMap::new(),
+                proof,
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.into_tool_text().contains("permissions changed"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let wrong = crate::discord_admin::VerifiedConfirm::verify_ids(8, 42, 8, 42).unwrap();
+        let mismatch = exec
+            .execute_confirmed_with_config(
+                &manifest,
+                &pending,
+                &cx(Permissions::all()),
+                None,
+                &BTreeMap::new(),
+                wrong,
+            )
+            .await
+            .unwrap_err();
+        assert!(mismatch.into_tool_text().contains("person who asked"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let ok = exec
+            .execute_confirmed_with_config(
+                &manifest,
+                &pending,
+                &cx(Permissions::all()),
+                None,
+                &BTreeMap::new(),
+                proof,
+            )
+            .await
+            .unwrap();
+        assert!(ok.contains("untrusted"), "{ok}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancel_consumes_token_without_a_write() {
+        let book = crate::integrations::confirm::TokenBook::new();
+        let now = std::time::Instant::now();
+        let record = crate::integrations::PendingRecord {
+            invoker_id: 7,
+            action: PendingAction::Integration(IntegrationPending {
+                integration_id: "demo".into(),
+                op_name: "wipe".into(),
+                guild_id: 42,
+                invoker_id: 7,
+                summary: "Wipe hello?".into(),
+                params: BTreeMap::new(),
+            }),
+        };
+        book.insert("tok", record, std::time::Duration::from_secs(300), now);
+        match book.take_if_invoker("tok", 7, now) {
+            crate::integrations::confirm::TakeResult::Taken(_) => {}
+            other => panic!("cancel should take, got {other:?}"),
+        }
+        assert_eq!(
+            book.take_if_invoker("tok", 7, now),
+            crate::integrations::confirm::TakeResult::Missing
+        );
     }
 }

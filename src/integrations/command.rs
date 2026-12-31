@@ -701,43 +701,7 @@ async fn confirm_integration(
     user_id: u64,
     guild_id: serenity::all::GuildId,
 ) {
-    let tool_cx = match confirm_context(ctx, data, component, record).await {
-        Some(cx) => cx,
-        None => {
-            let _ = component
-                .create_response(
-                    ctx,
-                    ephemeral("Permissions changed, so this was not applied."),
-                )
-                .await;
-            return;
-        }
-    };
-    let crate::tools::PendingAction::Integration(action) = &record.action else {
-        return;
-    };
-    let manifest = data
-        .manifests
-        .iter()
-        .find(|m| m.id == action.integration_id);
-    let Some(manifest) = manifest else {
-        let _ = component
-            .create_response(ctx, ephemeral("That integration is no longer available."))
-            .await;
-        return;
-    };
-    let Some(op) = manifest.ops.get(&action.op_name) else {
-        return;
-    };
-    if !crate::integrations::executor::permissions_allow(op, &tool_cx) {
-        let _ = component
-            .create_response(
-                ctx,
-                ephemeral("Permissions changed, so this was not applied."),
-            )
-            .await;
-        return;
-    }
+    let summary = record.action.summary().to_string();
     acknowledge_applying(ctx, component, 1).await;
     let taken = take(data, token, user_id).await;
     let TakeResult::Taken(record) = taken else {
@@ -750,18 +714,79 @@ async fn confirm_integration(
                     .components(Vec::new()),
             )
             .await;
-        record_history_outcome(
-            data,
-            component.channel_id.get(),
-            Some(record.action.summary()),
-            expired,
-        )
-        .await;
+        record_history_outcome(data, component.channel_id.get(), Some(&summary), expired).await;
+        return;
+    };
+    let verified = match crate::discord_admin::VerifiedConfirm::verify(
+        &record.action,
+        user_id,
+        guild_id.get(),
+    ) {
+        Ok(proof) => proof,
+        Err(err) => {
+            let content = clip_discord(&err.into_tool_text());
+            let _ = component
+                .edit_response(
+                    ctx,
+                    EditInteractionResponse::new()
+                        .content(&content)
+                        .components(Vec::new()),
+                )
+                .await;
+            record_history_outcome(data, component.channel_id.get(), Some(&summary), &content)
+                .await;
+            return;
+        }
+    };
+    let Some(tool_cx) = confirm_context(ctx, data, component, &record).await else {
+        let content = "Permissions changed, so this was not applied.";
+        let _ = component
+            .edit_response(
+                ctx,
+                EditInteractionResponse::new()
+                    .content(content)
+                    .components(Vec::new()),
+            )
+            .await;
+        record_history_outcome(data, component.channel_id.get(), Some(&summary), content).await;
         return;
     };
     let crate::tools::PendingAction::Integration(action) = record.action else {
         return;
     };
+    let manifest = data
+        .manifests
+        .iter()
+        .find(|m| m.id == action.integration_id);
+    let Some(manifest) = manifest else {
+        let content = "That integration is no longer available.";
+        let _ = component
+            .edit_response(
+                ctx,
+                EditInteractionResponse::new()
+                    .content(content)
+                    .components(Vec::new()),
+            )
+            .await;
+        record_history_outcome(data, component.channel_id.get(), Some(&summary), content).await;
+        return;
+    };
+    let Some(op) = manifest.ops.get(&action.op_name) else {
+        return;
+    };
+    if !crate::integrations::executor::permissions_allow(op, &tool_cx) {
+        let content = "Permissions changed, so this was not applied.";
+        let _ = component
+            .edit_response(
+                ctx,
+                EditInteractionResponse::new()
+                    .content(content)
+                    .components(Vec::new()),
+            )
+            .await;
+        record_history_outcome(data, component.channel_id.get(), Some(&summary), content).await;
+        return;
+    }
     let overrides = data
         .store
         .config_overrides(guild_id.get(), &manifest.id)
@@ -780,14 +805,21 @@ async fn confirm_integration(
     }
     let result = data
         .executor
-        .execute_confirmed_with_config(manifest, &action, &tool_cx, secret.as_deref(), &overrides)
+        .execute_confirmed_with_config(
+            manifest,
+            &action,
+            &tool_cx,
+            secret.as_deref(),
+            &overrides,
+            verified,
+        )
         .await;
     if let Some(value) = secret.as_mut() {
         use zeroize::Zeroize;
         value.zeroize();
     }
     let content = match result {
-        Ok(text) => clip_discord(&text),
+        Ok(_) => clip_discord(&super::executor::receipt_for(&action.summary)),
         Err(err) => clip_discord(&err.into_tool_text()),
     };
     let _ = component
@@ -1027,5 +1059,16 @@ mod tests {
         assert_eq!(applying_text(3), "-# Applying 3 server changes…");
         assert_eq!(applying_step_text(1, 3), "-# Applying 1/3 server changes…");
         assert_eq!(applying_step_text(1, 1), "-# Applying 1 server change…");
+    }
+
+    #[test]
+    fn integration_receipt_is_human_readable() {
+        assert_eq!(
+            super::super::executor::receipt_for(
+                "Sign you up as Healer for Raid-Helper event 123456?",
+            ),
+            "Applied: Sign you up as Healer for Raid-Helper event 123456."
+        );
+        assert_eq!(super::super::executor::receipt_for(""), "Applied.");
     }
 }

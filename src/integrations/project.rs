@@ -113,6 +113,125 @@ pub fn scalar_at(value: &Value, pointer: &str) -> Option<String> {
     }
 }
 
+/// `{param}` names used by a Confirm preview template.
+pub fn preview_placeholders(template: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        let name = &rest[..end];
+        if !name.is_empty() && !name.starts_with('/') {
+            out.push(name.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+/// Fill `{param}` from bound arguments. Values are mention-sanitized.
+pub fn render_preview(
+    template: &str,
+    params: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> String {
+    let mut out = template.to_string();
+    for name in preview_placeholders(template) {
+        let raw = params.get(&name).map(preview_scalar).unwrap_or_default();
+        let safe = sanitize_preview_value(&raw);
+        out = out.replace(&format!("{{{name}}}"), &safe);
+    }
+    clean_preview(&break_mentions(&out))
+}
+
+fn preview_scalar(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn sanitize_preview_value(value: &str) -> String {
+    sanitize_untrusted(value)
+        .replace(['\n', '\r'], " ")
+        .replace('`', "'")
+}
+
+fn break_mentions(value: &str) -> String {
+    value
+        .replace("@everyone", "@\u{200b}everyone")
+        .replace("@here", "@\u{200b}here")
+        .replace("<@", "<\u{200b}@")
+        .replace("<#", "<\u{200b}#")
+        .replace("<&", "<\u{200b}&")
+}
+
+fn clean_preview(text: &str) -> String {
+    let mut out = text.replace(" ()", "").replace("( )", "");
+    while out.contains("  ") {
+        out = out.replace("  ", " ");
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.chars().count() > 1800 {
+        let mut clipped: String = trimmed.chars().take(1800).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        trimmed
+    }
+}
+
+/// Fallback Confirm text when a ConfirmWrite op has no preview template.
+pub fn fallback_preview(
+    display_name: &str,
+    op_name: &str,
+    params: &std::collections::BTreeMap<String, serde_json::Value>,
+    param_defs: &std::collections::BTreeMap<String, crate::integrations::manifest::Param>,
+) -> String {
+    let mut bits = Vec::new();
+    for (name, param) in param_defs {
+        if !param.is_model() || looks_like_internal_id(name) {
+            continue;
+        }
+        let Some(value) = params.get(name) else {
+            continue;
+        };
+        let safe = sanitize_preview_value(&preview_scalar(value));
+        if safe.is_empty() {
+            continue;
+        }
+        bits.push(format!("{name} {safe}"));
+    }
+    let action = op_name.replace('_', " ");
+    if bits.is_empty() {
+        format!("Confirm {display_name} {action}?")
+    } else {
+        format!("Confirm {display_name} {action} ({})?", bits.join(", "))
+    }
+}
+
+fn looks_like_internal_id(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "userid"
+        || lower == "user_id"
+        || lower == "guild_id"
+        || lower == "server_id"
+        || lower.ends_with("_id")
+}
+
+/// Clean Applied receipt derived from the Confirm preview.
+pub fn applied_receipt(summary: &str) -> String {
+    let trimmed = summary.trim().trim_end_matches('?').trim();
+    if trimmed.is_empty() {
+        "Applied.".into()
+    } else {
+        format!("Applied: {trimmed}.")
+    }
+}
+
 pub fn template_pointers(template: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = template;
@@ -210,5 +329,24 @@ mod tests {
         assert!(!text.contains("@everyone"));
         assert!(!text.contains("<@123>"));
         assert!(text.contains("Event:"));
+    }
+
+    #[test]
+    fn preview_template_sanitizes_args_and_drops_empty_optional() {
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("className".into(), json!("Healer @everyone"));
+        params.insert("event_id".into(), json!("123456"));
+        let text = render_preview(
+            "Sign you up as {className} ({specName}) for Raid-Helper event {event_id}?",
+            &params,
+        );
+        assert!(text.contains("Healer"), "{text}");
+        assert!(!text.contains("@everyone"), "{text}");
+        assert!(!text.contains("()"), "{text}");
+        assert!(text.contains("123456"), "{text}");
+        assert_eq!(
+            applied_receipt(&text),
+            "Applied: Sign you up as Healer @\u{200b}everyone for Raid-Helper event 123456."
+        );
     }
 }
