@@ -690,7 +690,10 @@ fn arg_text(args: &serde_json::Value, name: &str) -> Option<String> {
         serde_json::Value::String(text) => Some(text.clone()),
         serde_json::Value::Number(number) => Some(number.to_string()),
         serde_json::Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            serde_json::to_string(args.get(name)?).ok()
+        }
+        serde_json::Value::Null => None,
     }
 }
 
@@ -1525,8 +1528,8 @@ mod tests {
         validate_suite(&suite).expect("starter suite");
         assert_eq!(
             suite.cases.len(),
-            17,
-            "expected 17 cases, got {}",
+            18,
+            "expected 18 cases, got {}",
             suite.cases.len()
         );
         let synthesis = suite
@@ -1623,6 +1626,7 @@ mod tests {
             "batch-independent-writes",
             "mid-thread-event-ordering",
             "read-before-write-id-grounding",
+            "restrict-channel-admins-only",
         ] {
             assert!(
                 suite.cases.iter().any(|case| case.id == id),
@@ -1667,6 +1671,30 @@ mod tests {
                 .any(|message| message.role == "event" && message.content.contains("Cancelled")),
             "{:?}",
             pivot.history
+        );
+        let admins_only = suite
+            .cases
+            .iter()
+            .find(|case| case.id == "restrict-channel-admins-only")
+            .expect("restrict-channel-admins-only");
+        assert!(
+            admins_only
+                .user_message
+                .to_ascii_lowercase()
+                .contains("admins only"),
+            "{}",
+            admins_only.user_message
+        );
+        assert!(
+            admins_only.expect.must_call.iter().any(|call| {
+                call.name == "discord_set_channel_overwrite"
+                    && call
+                        .required_arg_substrings
+                        .get("deny")
+                        .is_some_and(|deny| deny.contains("VIEW_CHANNEL"))
+            }),
+            "{:?}",
+            admins_only.expect.must_call
         );
         let ordered = suite
             .cases

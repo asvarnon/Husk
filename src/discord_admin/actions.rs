@@ -17,11 +17,11 @@ use super::policy::{
     check_category_has_no_parent, check_overwrite_escalation, check_overwrite_lockout,
     check_topic_allowed, discord_timestamp_f, find_overwrite, format_event_window, merge_overwrite,
     moderate_permission, overwrite_is_empty, parse_color, parse_permission_list, permission_names,
-    refuse_current_channel, refuse_current_thread, require_category_parent, require_hierarchy,
-    resolve_category, resolve_role, validate_event_description, validate_event_location,
-    validate_message_content, validate_name, validate_poll_answers, validate_poll_duration_hours,
-    validate_poll_question, Actor, ChannelKind, ChannelSnapshot, GuildSnapshot, MemberSnapshot,
-    OverwritePatch, OverwriteTarget, PolicyError, ThreadSnapshot,
+    refuse_current_channel, refuse_current_thread, require_category_parent,
+    require_overwrite_role_hierarchy, resolve_category, resolve_role, validate_event_description,
+    validate_event_location, validate_message_content, validate_name, validate_poll_answers,
+    validate_poll_duration_hours, validate_poll_question, Actor, ChannelKind, ChannelSnapshot,
+    GuildSnapshot, MemberSnapshot, OverwritePatch, OverwriteTarget, PolicyError, ThreadSnapshot,
 };
 use crate::integrations::IntegrationStore;
 use async_trait::async_trait;
@@ -1119,7 +1119,7 @@ async fn revalidate(
                         PolicyError::Invalid("that role is not in this server".into())
                     })?;
                     if role_id != loaded.guild.id {
-                        require_hierarchy(&invoker, &bot, role)?;
+                        require_overwrite_role_hierarchy(&invoker, &bot, role)?;
                     } else {
                         // @everyone is below every other role; still require the bot to have a role.
                         let _ = bot;
