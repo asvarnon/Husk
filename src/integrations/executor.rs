@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use super::guards::{check_guards, GuardEnv};
 use super::manifest::*;
-use super::project::{applied_receipt, fallback_preview, label_untrusted, project, render_preview};
+use super::project::{
+    applied_receipt, fallback_preview, label_untrusted, project, render_preview,
+    truncate_utf8_bytes,
+};
 use super::validate::required_names;
 use crate::perms::{effective_permissions, satisfies};
 use crate::tools::{IntegrationPending, PendingAction, ToolContext};
@@ -45,7 +48,9 @@ pub fn integration_client(https_only: bool) -> Result<reqwest::Client, reqwest::
         .redirect(Policy::none())
         .https_only(https_only)
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
+        // Per-request timeouts override this ceiling. The ceiling is the
+        // largest timeout a manifest may declare.
+        .timeout(Duration::from_secs(MAX_TIMEOUT_SECS))
         .build()
 }
 
@@ -455,19 +460,63 @@ pub fn receipt_for(summary: &str) -> String {
 pub async fn read_body_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, ExecError> {
     let mut buf = Vec::new();
     let mut resp = resp;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| ExecError::Failed("error: reading the response failed".into()))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(map_body_error)? {
         if buf.len() + chunk.len() > cap {
             return Err(ExecError::Failed(format!(
-                "error: response exceeded {cap} bytes and was cut"
+                "error: too_large: response exceeded {cap} bytes and was cut"
             )));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+fn map_body_error(err: reqwest::Error) -> ExecError {
+    if err.is_timeout() {
+        ExecError::Failed("error: timeout: the request timed out".into())
+    } else {
+        ExecError::Failed("error: request: reading the response failed".into())
+    }
+}
+
+fn map_send_error(err: reqwest::Error) -> ExecError {
+    // Never format `err`: reqwest Display includes the URL, which may carry
+    // query-string secrets, and request debug can include auth headers.
+    if err.is_timeout() {
+        ExecError::Failed("error: timeout: the request timed out".into())
+    } else if err.is_connect() {
+        ExecError::Failed("error: connect: could not connect".into())
+    } else {
+        ExecError::Failed("error: request: the request failed".into())
+    }
+}
+
+fn is_unavailable_failure(err: &ExecError) -> bool {
+    match err {
+        ExecError::Failed(msg) => {
+            msg.contains("error: timeout:") || msg.contains("error: connect:")
+        }
+        ExecError::Denied(_) => false,
+    }
+}
+
+fn effective_timeout(tool: Duration, remaining: Option<Duration>) -> Result<Duration, ExecError> {
+    let timeout = match remaining {
+        Some(left) => tool.min(left),
+        None => tool,
+    };
+    if timeout.is_zero() {
+        Err(ExecError::Failed(
+            "error: timeout: the turn time budget is exhausted".into(),
+        ))
+    } else {
+        Ok(timeout)
+    }
+}
+
+fn labeled_for_model(manifest: &Manifest, op_name: &str, op: &Op, projected: &Value) -> String {
+    let labeled = label_untrusted(&manifest.tool_name(op_name), projected);
+    truncate_utf8_bytes(&labeled, manifest.output_cap_for(op))
 }
 
 impl Executor {
@@ -482,7 +531,9 @@ impl Executor {
         let op = manifest
             .op(op_name)
             .ok_or_else(|| ExecError::Failed("unknown op".into()))?;
-        let value = self.request(manifest, op, &prepared.params, secret).await?;
+        let value = self
+            .request(manifest, op, &prepared.params, secret, cx)
+            .await?;
         self.finish_read(manifest, op_name, op, &prepared.config, cx, value)
             .await
     }
@@ -509,7 +560,7 @@ impl Executor {
             .await
             .map_err(ExecError::Denied)?;
         let projected = project(&value, &op.response.include);
-        Ok(label_untrusted(&manifest.tool_name(op_name), &projected))
+        Ok(labeled_for_model(manifest, op_name, op, &projected))
     }
 
     /// Run preflight and guards. Returns the pending action. Does not write.
@@ -565,9 +616,11 @@ impl Executor {
         }
         self.run_preflight(manifest, op, prepared, cx, secret)
             .await?;
-        let value = self.request(manifest, op, &prepared.params, secret).await?;
+        let value = self
+            .request(manifest, op, &prepared.params, secret, cx)
+            .await?;
         let projected = project(&value, &op.response.include);
-        Ok(label_untrusted(&manifest.tool_name(op_name), &projected))
+        Ok(labeled_for_model(manifest, op_name, op, &projected))
     }
 
     async fn run_preflight(
@@ -585,7 +638,7 @@ impl Executor {
             .op(pre_name)
             .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
         let pre_value = self
-            .request(manifest, pre, &prepared.params, secret)
+            .request(manifest, pre, &prepared.params, secret, cx)
             .await?;
         let env = GuardEnv {
             response: &pre_value,
@@ -653,7 +706,9 @@ impl Executor {
             let pre = manifest
                 .op(pre_name)
                 .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
-            let pre_value = self.request(manifest, pre, &action.params, secret).await?;
+            let pre_value = self
+                .request(manifest, pre, &action.params, secret, cx)
+                .await?;
             let env = GuardEnv {
                 response: &pre_value,
                 params: &action.params,
@@ -666,12 +721,11 @@ impl Executor {
                 .await
                 .map_err(ExecError::Denied)?;
         }
-        let value = self.request(manifest, op, &action.params, secret).await?;
+        let value = self
+            .request(manifest, op, &action.params, secret, cx)
+            .await?;
         let projected = project(&value, &op.response.include);
-        Ok(label_untrusted(
-            &manifest.tool_name(&action.op_name),
-            &projected,
-        ))
+        Ok(labeled_for_model(manifest, &action.op_name, op, &projected))
     }
 
     async fn request(
@@ -680,7 +734,15 @@ impl Executor {
         op: &Op,
         params: &BTreeMap<String, Value>,
         secret: Option<&str>,
+        cx: &ToolContext,
     ) -> Result<Value, ExecError> {
+        if cx.turn.is_unavailable(&manifest.id) {
+            return Err(ExecError::Failed(format!(
+                "error: unavailable: {} failed earlier this turn",
+                manifest.display_name
+            )));
+        }
+        let timeout = effective_timeout(manifest.timeout_for(op), cx.turn.remaining())?;
         let url = build_url(
             &manifest.base_url,
             &op.path,
@@ -689,7 +751,7 @@ impl Executor {
             self.allow_http,
         )?;
         let use_auth = op.auth.unwrap_or(manifest.auth.kind != AuthKind::None);
-        let mut req = self.client.request(method(op.method), url);
+        let mut req = self.client.request(method(op.method), url).timeout(timeout);
         if matches!(op.method, Method::Post | Method::Put | Method::Patch) {
             req = req.json(&body_json(params, &op.params));
         }
@@ -708,25 +770,41 @@ impl Executor {
                 AuthKind::None => {}
             }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|_| ExecError::Failed("error: the request failed".into()))?;
+        // Writes are never retried. A timeout or connect failure marks the
+        // integration unavailable for the rest of this turn.
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let mapped = map_send_error(err);
+                if is_unavailable_failure(&mapped) {
+                    cx.turn.mark_unavailable(&manifest.id);
+                }
+                return Err(mapped);
+            }
+        };
         let status = resp.status();
         if status.is_redirection() {
             return Err(ExecError::Failed(format!(
-                "error: upstream returned HTTP {status} and the redirect was not followed"
+                "error: http: upstream returned HTTP {status} and the redirect was not followed"
             )));
         }
-        let cap = op.response_max_bytes.unwrap_or(manifest.response_max_bytes);
-        let bytes = read_body_capped(resp, cap).await?;
+        let cap = manifest.response_cap_for(op);
+        let bytes = match read_body_capped(resp, cap).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if is_unavailable_failure(&err) {
+                    cx.turn.mark_unavailable(&manifest.id);
+                }
+                return Err(err);
+            }
+        };
         if !status.is_success() {
             return Err(ExecError::Failed(format!(
-                "error: upstream returned HTTP {status}"
+                "error: http: upstream returned HTTP {status}"
             )));
         }
         serde_json::from_slice(&bytes)
-            .map_err(|_| ExecError::Failed("error: upstream did not return JSON".into()))
+            .map_err(|_| ExecError::Failed("error: request: upstream did not return JSON".into()))
     }
 }
 
@@ -769,6 +847,7 @@ mod tests {
             channels: Arc::new(MapChannelView {
                 rows: vec![(42, 55, true, true)],
             }),
+            turn: crate::tools::TurnLimits::new(),
         }
     }
 
@@ -1124,5 +1203,300 @@ include = ["/ok"]
             book.take_if_invoker("tok", 7, now),
             crate::integrations::confirm::TakeResult::Missing
         );
+    }
+
+    fn limits_manifest(extra: &str) -> Manifest {
+        super::super::validate::load_toml(&format!(
+            r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+timeout_secs = 1
+output_max_bytes = 180
+[auth]
+kind = "header"
+header = "Authorization"
+secret = "api_key"
+[secrets.api_key]
+description = "test key"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+requires = ["VIEW_CHANNEL"]
+{extra}
+[ops.status.params.token]
+in = "query"
+type = "string"
+source = "const"
+value = "query-secret-value"
+[ops.status.response]
+include = ["/ok", "/title"]
+[ops.write]
+method = "POST"
+path = "/write"
+access = "auto_write"
+requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
+[ops.write.response]
+include = ["/ok"]
+"#
+        ))
+        .unwrap()
+    }
+
+    async fn serve_script(
+        handler: impl Fn(&str) -> (u16, Vec<u8>, Duration) + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (status, body, delay) = handler(&req);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let reason = if status == 200 { "OK" } else { "ERR" };
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    async fn read_status(manifest: &Manifest, secret: Option<&str>) -> Result<String, String> {
+        let exec = Executor::for_tests();
+        let context = cx(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+        let prepared = prepared_for(manifest, "status", &Value::Null);
+        exec.execute_read(manifest, "status", &prepared, &context, secret)
+            .await
+            .map_err(|err| err.into_tool_text())
+    }
+
+    #[tokio::test]
+    async fn hung_upstream_times_out_promptly() {
+        let (base, _) = serve_script(|_| {
+            (
+                200,
+                br#"{"ok":true,"title":"late"}"#.to_vec(),
+                Duration::from_secs(6),
+            )
+        })
+        .await;
+        let mut manifest = limits_manifest("");
+        manifest.base_url = base;
+        let started = std::time::Instant::now();
+        let err = read_status(&manifest, Some("header-secret-value"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timeout"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        assert!(!err.contains("header-secret-value"), "{err}");
+        assert!(!err.contains("query-secret-value"), "{err}");
+        assert!(!err.to_ascii_lowercase().contains("authorization"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remaining_turn_budget_caps_the_tool_timeout() {
+        let (base, _) = serve_script(|_| {
+            (
+                200,
+                br#"{"ok":true,"title":"late"}"#.to_vec(),
+                Duration::from_secs(6),
+            )
+        })
+        .await;
+        let mut manifest = limits_manifest("timeout_secs = 10");
+        manifest.base_url = base;
+        let exec = Executor::for_tests();
+        let context = cx(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+        context.begin_round(Duration::from_secs(1));
+        let prepared = prepared_for(&manifest, "status", &Value::Null);
+        let started = std::time::Instant::now();
+        let err = exec
+            .execute_read(
+                &manifest,
+                "status",
+                &prepared,
+                &context,
+                Some("header-secret-value"),
+            )
+            .await
+            .unwrap_err()
+            .into_tool_text();
+        assert!(err.contains("timeout"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "budget cap took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_connection_is_categorized_and_secret_safe() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut manifest = limits_manifest("");
+        manifest.base_url = format!("http://{addr}");
+        let err = read_status(&manifest, Some("header-secret-value"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("connect") || err.contains("timeout") || err.contains("request"),
+            "{err}"
+        );
+        assert!(!err.contains("header-secret-value"), "{err}");
+        assert!(!err.contains("query-secret-value"), "{err}");
+        assert!(!err.contains(&addr.to_string()), "{err}");
+    }
+
+    #[tokio::test]
+    async fn http_4xx_and_5xx_are_categorized_without_secrets() {
+        let (base, _) = serve_script(|req| {
+            if req.contains("/status") {
+                (503, br#"{"error":"nope"}"#.to_vec(), Duration::ZERO)
+            } else {
+                (404, br#"{"error":"missing"}"#.to_vec(), Duration::ZERO)
+            }
+        })
+        .await;
+        let mut manifest = limits_manifest("");
+        manifest.base_url = base;
+        let err = read_status(&manifest, Some("header-secret-value"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("http"), "{err}");
+        assert!(err.contains("503"), "{err}");
+        assert!(!err.contains("header-secret-value"), "{err}");
+        assert!(!err.contains("query-secret-value"), "{err}");
+        assert!(!err.contains("nope"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_stream_is_capped_and_long_text_is_utf8_truncated() {
+        let long_title = format!("{}🙂{}", "é".repeat(80), "x".repeat(80));
+        let body = serde_json::json!({"ok": true, "title": long_title}).to_string();
+        let (base, _) = serve_script({
+            let body = body.clone().into_bytes();
+            move |_| (200, body.clone(), Duration::ZERO)
+        })
+        .await;
+        let mut manifest = limits_manifest("");
+        manifest.base_url = base.clone();
+        manifest.response_max_bytes = 40;
+        let err = read_status(&manifest, Some("header-secret-value"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("too_large") || err.contains("cut"), "{err}");
+
+        let mut manifest = limits_manifest("");
+        manifest.base_url = base;
+        manifest.response_max_bytes = 8_192;
+        manifest.output_max_bytes = 120;
+        let text = read_status(&manifest, Some("header-secret-value"))
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert!(text.contains("[truncated]"), "{text}");
+        assert!(text.len() <= 120, "{}", text.len());
+        assert!(!text.contains("header-secret-value"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn timeout_fails_fast_on_the_next_call_in_the_same_turn() {
+        let (base, hits) = serve_script(|_| {
+            (
+                200,
+                br#"{"ok":true,"title":"late"}"#.to_vec(),
+                Duration::from_secs(6),
+            )
+        })
+        .await;
+        let mut manifest = limits_manifest("");
+        manifest.base_url = base;
+        let exec = Executor::for_tests();
+        let context = cx(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+        let prepared = prepared_for(&manifest, "status", &Value::Null);
+        let first = exec
+            .execute_read(
+                &manifest,
+                "status",
+                &prepared,
+                &context,
+                Some("header-secret-value"),
+            )
+            .await
+            .unwrap_err()
+            .into_tool_text();
+        assert!(first.contains("timeout"), "{first}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let started = std::time::Instant::now();
+        let second = exec
+            .execute_read(
+                &manifest,
+                "status",
+                &prepared,
+                &context,
+                Some("header-secret-value"),
+            )
+            .await
+            .unwrap_err()
+            .into_tool_text();
+        assert!(second.contains("unavailable"), "{second}");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "fast fail took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn write_timeout_is_not_retried() {
+        let (base, hits) =
+            serve_script(|_| (200, br#"{"ok":true}"#.to_vec(), Duration::from_secs(6))).await;
+        let mut manifest = limits_manifest("");
+        manifest.base_url = base;
+        let exec = Executor::for_tests();
+        let context = cx(Permissions::all());
+        let prepared = prepared_for(&manifest, "write", &Value::Null);
+        let err = exec
+            .execute_auto_write(
+                &manifest,
+                "write",
+                &prepared,
+                &context,
+                Some("header-secret-value"),
+            )
+            .await
+            .unwrap_err()
+            .into_tool_text();
+        assert!(err.contains("timeout"), "{err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!err.contains("header-secret-value"), "{err}");
     }
 }

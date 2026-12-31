@@ -43,6 +43,19 @@ A `confirm_write` operation may set `preview`, a human-readable template. `{para
 
 Clicking Confirm removes the buttons and shows muted `-# Applying 1 server change…` subtext, matching Discord server-tool Confirm clicks. Before the upstream write, Husk rebuilds `VerifiedConfirm` from the clicker and guild, rechecks Discord permissions, and reruns preflight guards. A failed recheck does not apply the write. A successful Confirm edits the card to an `Applied:` receipt derived from the preview.
 
+## Timeouts, size caps, and errors
+
+Each integration HTTP call uses a per-tool timeout so a slow or offline API cannot consume the LLM round budget (`LLM_TIMEOUT_SECS`, default 120 seconds).
+
+- Manifest `timeout_secs` defaults to `10`. An operation may override it. Values must be between `1` and `30`.
+- The request also stops when the current round's remaining time is shorter than the tool timeout. Confirm clicks have no round budget and use the tool timeout alone.
+- `response_max_bytes` (default `65536`, max `1048576`) caps the body while it is read. An oversized body is rejected; Husk does not buffer an unbounded upstream response.
+- `output_max_bytes` (default `32768`, max `1048576`) caps the labeled text passed to the model. Oversized text is cut on a UTF-8 character boundary and ends with `[truncated]`. An operation may override either cap.
+
+Timeouts, connection failures, and HTTP errors return short categorized tool text such as `error: timeout: …`, `error: connect: …`, or `error: http: upstream returned HTTP 503`. The text does not include the request URL, query string, auth headers, or API keys.
+
+If a call times out or cannot connect, later calls to that same integration in the same turn fail immediately with `error: unavailable: …` instead of waiting through the timeout again. Write requests are never retried automatically.
+
 ## Webhooks and Cloudflare Tunnel
 
 Set `HUSK_WEBHOOK_ADDR` (for example `0.0.0.0:8787` in Docker, `127.0.0.1:8787` on a host). Do not publish that port on the public internet. Point a Cloudflare Tunnel hostname at it:

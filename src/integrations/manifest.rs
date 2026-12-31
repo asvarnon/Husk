@@ -12,6 +12,12 @@ pub struct Manifest {
     pub base_url: String,
     #[serde(default = "default_response_max")]
     pub response_max_bytes: usize,
+    /// HTTP timeout for every op unless the op overrides it. Seconds.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Cap on labeled tool text passed to the model. Bytes, UTF-8 safe.
+    #[serde(default = "default_output_max")]
+    pub output_max_bytes: usize,
     pub auth: Auth,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretDecl>,
@@ -25,6 +31,22 @@ pub struct Manifest {
 fn default_response_max() -> usize {
     65_536
 }
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+fn default_output_max() -> usize {
+    DEFAULT_OUTPUT_MAX_BYTES
+}
+
+/// Default per-tool HTTP timeout. Short enough that a hung API cannot eat the
+/// 120-second LLM round budget.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
+pub const MIN_TIMEOUT_SECS: u64 = 1;
+pub const MAX_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_OUTPUT_MAX_BYTES: usize = 32_768;
+pub const MAX_OUTPUT_MAX_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +125,10 @@ pub struct Op {
     pub response: ResponseSpec,
     #[serde(default)]
     pub response_max_bytes: Option<usize>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub output_max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -300,5 +326,17 @@ impl Manifest {
 
     pub fn op(&self, name: &str) -> Option<&Op> {
         self.ops.get(name)
+    }
+
+    pub fn timeout_for(&self, op: &Op) -> std::time::Duration {
+        std::time::Duration::from_secs(op.timeout_secs.unwrap_or(self.timeout_secs))
+    }
+
+    pub fn response_cap_for(&self, op: &Op) -> usize {
+        op.response_max_bytes.unwrap_or(self.response_max_bytes)
+    }
+
+    pub fn output_cap_for(&self, op: &Op) -> usize {
+        op.output_max_bytes.unwrap_or(self.output_max_bytes)
     }
 }

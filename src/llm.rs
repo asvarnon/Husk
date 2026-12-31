@@ -379,6 +379,9 @@ pub async fn run_chat(
         if round >= MAX_TOOL_ROUNDS {
             break;
         }
+        // Tools that run after this round must finish inside the leftover
+        // LLM_TIMEOUT_SECS budget, not start a fresh unbounded wait.
+        tool_cx.begin_round(Duration::from_secs(guardrails.timeout_secs));
         emit_progress(progress, ChatProgressEvent::Thinking);
         // Last permitted round: forbid further tool calls so the model must produce a final
         // answer from the results it already has, instead of looping into the iteration cap.

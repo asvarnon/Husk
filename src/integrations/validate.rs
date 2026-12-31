@@ -26,6 +26,16 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.response_max_bytes == 0 || manifest.response_max_bytes > 1_048_576 {
         errors.push("response_max_bytes must be between 1 and 1048576".into());
     }
+    if !valid_timeout_secs(manifest.timeout_secs) {
+        errors.push(format!(
+            "timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
+        ));
+    }
+    if !valid_output_cap(manifest.output_max_bytes) {
+        errors.push(format!(
+            "output_max_bytes must be between 1 and {MAX_OUTPUT_MAX_BYTES}"
+        ));
+    }
     if let Err(e) = validate_base_url(&manifest.base_url) {
         errors.push(e);
     }
@@ -311,7 +321,36 @@ fn validate_op(manifest: &Manifest, name: &str, op: &Op) -> Vec<String> {
             "op '{name}' requires auth but the manifest has none"
         ));
     }
+    if let Some(cap) = op.response_max_bytes {
+        if cap == 0 || cap > 1_048_576 {
+            errors.push(format!(
+                "op '{name}' response_max_bytes must be between 1 and 1048576"
+            ));
+        }
+    }
+    if let Some(secs) = op.timeout_secs {
+        if !valid_timeout_secs(secs) {
+            errors.push(format!(
+                "op '{name}' timeout_secs must be between {MIN_TIMEOUT_SECS} and {MAX_TIMEOUT_SECS}"
+            ));
+        }
+    }
+    if let Some(cap) = op.output_max_bytes {
+        if !valid_output_cap(cap) {
+            errors.push(format!(
+                "op '{name}' output_max_bytes must be between 1 and {MAX_OUTPUT_MAX_BYTES}"
+            ));
+        }
+    }
     errors
+}
+
+fn valid_timeout_secs(secs: u64) -> bool {
+    (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
+}
+
+fn valid_output_cap(cap: usize) -> bool {
+    cap > 0 && cap <= MAX_OUTPUT_MAX_BYTES
 }
 
 fn validate_guard(manifest: &Manifest, op_name: &str, op: &Op, guard: &Guard) -> Vec<String> {
@@ -829,5 +868,100 @@ include = ["/ok"]
         assert_eq!(manifests[0].ops["list_events"].access, Access::Read);
         assert_eq!(manifests[0].ops["add_signup"].access, Access::ConfirmWrite);
         assert!(manifests[0].ops["add_signup"].preview.is_some());
+        assert_eq!(manifests[0].timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(manifests[0].output_max_bytes, DEFAULT_OUTPUT_MAX_BYTES);
+    }
+
+    #[test]
+    fn timeout_and_output_caps_reject_zero_and_absurd_values() {
+        let zero = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+timeout_secs = 0
+[auth]
+kind = "none"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+[ops.status.response]
+include = ["/ok"]
+"#;
+        let err = load_toml(zero).unwrap_err();
+        assert!(err.contains("timeout_secs"), "{err}");
+
+        let huge = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+timeout_secs = 600
+[auth]
+kind = "none"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+[ops.status.response]
+include = ["/ok"]
+"#;
+        let err = load_toml(huge).unwrap_err();
+        assert!(err.contains("timeout_secs"), "{err}");
+
+        let op_zero = demo_manifest(
+            r#"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+timeout_secs = 0
+[ops.status.response]
+include = ["/ok"]
+"#,
+        );
+        let err = load_toml(&op_zero).unwrap_err();
+        assert!(err.contains("timeout_secs"), "{err}");
+
+        let output_zero = r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+output_max_bytes = 0
+[auth]
+kind = "none"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+[ops.status.response]
+include = ["/ok"]
+"#;
+        let err = load_toml(output_zero).unwrap_err();
+        assert!(err.contains("output_max_bytes"), "{err}");
+    }
+
+    #[test]
+    fn omitted_timeout_and_output_cap_use_defaults() {
+        let src = demo_manifest(
+            r#"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+[ops.status.response]
+include = ["/ok"]
+"#,
+        );
+        let manifest = load_toml(&src).unwrap();
+        assert_eq!(manifest.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(manifest.output_max_bytes, DEFAULT_OUTPUT_MAX_BYTES);
+        let op = manifest.op("status").unwrap();
+        assert_eq!(
+            manifest.timeout_for(op),
+            std::time::Duration::from_secs(DEFAULT_TIMEOUT_SECS)
+        );
     }
 }

@@ -303,6 +303,7 @@ mod tests {
             timed_out: false,
             private_thread: false,
             channels: Arc::new(MapChannelView { rows: vec![] }),
+            turn: crate::tools::TurnLimits::new(),
         };
         assert!(!tool.visible(&cx).await);
         let offered = crate::tools::OfferedTool {
@@ -383,6 +384,7 @@ include = ["/ok"]
             timed_out: false,
             private_thread: false,
             channels: Arc::new(MapChannelView { rows: vec![] }),
+            turn: crate::tools::TurnLimits::new(),
         }
     }
 
