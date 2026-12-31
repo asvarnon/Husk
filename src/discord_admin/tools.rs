@@ -1694,7 +1694,7 @@ fn definition(kind: AdminToolKind) -> Value {
             });
             (
                 write_description(
-                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions. Check administrator: true from discord_list_roles instead of guessing by role name. The server owner and any role with Discord's ADMINISTRATOR permission already bypass channel overwrites, so restricting a channel to admins or administrators is a VIEW_CHANNEL deny on @everyone alone.",
+                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions. Check administrator: true from discord_list_roles instead of guessing by role name. The server owner and any role with Discord's ADMINISTRATOR permission already bypass channel overwrites. Restricting a channel to administrators only takes a single call denying VIEW_CHANNEL on @everyone. Do not add separate overwrites for administrator: true roles or other non-admin roles.",
                 ),
                 json!({
                     "channel": {"type": "string"},
@@ -2541,6 +2541,11 @@ mod tests {
         );
         assert!(overwrite_desc.contains("VIEW_CHANNEL"), "{overwrite_desc}");
         assert!(overwrite_desc.contains("@everyone"), "{overwrite_desc}");
+        assert!(overwrite_desc.contains("single call"), "{overwrite_desc}");
+        assert!(
+            overwrite_desc.contains("Do not add separate overwrites"),
+            "{overwrite_desc}"
+        );
     }
 
     #[tokio::test]
