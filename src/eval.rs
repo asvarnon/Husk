@@ -84,6 +84,9 @@ pub(crate) struct EvalExpectations {
     /// Fail when the model calls tools more times than this. `None` means no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_calls: Option<usize>,
+    /// Fail when a named tool is called more times than this.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) max_calls_for: BTreeMap<String, usize>,
     /// Each entry must appear in the final reply, compared case-insensitively.
     /// When `run_chat` stops for Confirm, the pending summary is scored instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -606,6 +609,12 @@ fn score_reply(expect: &EvalExpectations, calls: &[RecordedCall], reply: &str) -
                 "too many tool calls: got {}, max {max}",
                 calls.len()
             ));
+        }
+    }
+    for (name, max) in &expect.max_calls_for {
+        let count = calls.iter().filter(|call| call.tool_name == *name).count();
+        if count > *max {
+            reasons.push(format!("too many {name} calls: got {count}, max {max}"));
         }
     }
     reasons.extend(score_rounds(expect, calls));
@@ -1480,6 +1489,58 @@ mod tests {
     }
 
     #[test]
+    fn max_calls_for_rejects_a_second_overwrite() {
+        let expect = EvalExpectations {
+            must_call: vec![ExpectedCall {
+                name: "discord_set_channel_overwrite".to_string(),
+                required_args: vec!["target".to_string(), "deny".to_string()],
+                required_arg_values: BTreeMap::from([(
+                    "target".to_string(),
+                    "111111111111111111".to_string(),
+                )]),
+                required_arg_substrings: BTreeMap::from([(
+                    "deny".to_string(),
+                    "VIEW_CHANNEL".to_string(),
+                )]),
+            }],
+            max_calls_for: BTreeMap::from([("discord_set_channel_overwrite".to_string(), 1)]),
+            ..EvalExpectations::default()
+        };
+        let everyone = RecordedCall {
+            tool_name: "discord_set_channel_overwrite".to_string(),
+            args: serde_json::json!({
+                "channel": "general",
+                "target_type": "role",
+                "target": "111111111111111111",
+                "deny": ["VIEW_CHANNEL"]
+            }),
+            round: 1,
+        };
+        let council = RecordedCall {
+            tool_name: "discord_set_channel_overwrite".to_string(),
+            args: serde_json::json!({
+                "channel": "general",
+                "target_type": "role",
+                "target": "555555555555555555",
+                "allow": ["VIEW_CHANNEL"]
+            }),
+            round: 1,
+        };
+        assert!(
+            score_reply(&expect, std::slice::from_ref(&everyone), "confirm").is_empty(),
+            "{:?}",
+            score_reply(&expect, std::slice::from_ref(&everyone), "confirm")
+        );
+        let reasons = score_reply(&expect, &[everyone, council], "confirm");
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("too many discord_set_channel_overwrite calls")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
     fn missing_required_substring_includes_reply_preview() {
         let reply = "The fetch failed.\nPermission was denied for that URL.";
         let reasons = score_reply(
@@ -1528,8 +1589,8 @@ mod tests {
         validate_suite(&suite).expect("starter suite");
         assert_eq!(
             suite.cases.len(),
-            18,
-            "expected 18 cases, got {}",
+            19,
+            "expected 19 cases, got {}",
             suite.cases.len()
         );
         let synthesis = suite
@@ -1627,6 +1688,7 @@ mod tests {
             "mid-thread-event-ordering",
             "read-before-write-id-grounding",
             "restrict-channel-admins-only",
+            "restrict-channel-administrator-not-named-admin",
         ] {
             assert!(
                 suite.cases.iter().any(|case| case.id == id),
@@ -1696,6 +1758,65 @@ mod tests {
             "{:?}",
             admins_only.expect.must_call
         );
+        let admin_roles = stub_roles(admins_only);
+        assert_eq!(role_flag(&admin_roles, "Admin"), Some(true));
+        assert_eq!(role_flag(&admin_roles, "Husk"), Some(false));
+        assert_eq!(role_flag(&admin_roles, "@everyone"), Some(false));
+        let council_case = suite
+            .cases
+            .iter()
+            .find(|case| case.id == "restrict-channel-administrator-not-named-admin")
+            .expect("restrict-channel-administrator-not-named-admin");
+        let council_roles = stub_roles(council_case);
+        assert!(
+            council_roles.iter().all(|role| role["name"] != "Admin"),
+            "{council_roles:?}"
+        );
+        assert_eq!(role_flag(&council_roles, "Council"), Some(true));
+        assert_eq!(role_flag(&council_roles, "Member"), Some(false));
+        assert_eq!(role_flag(&council_roles, "@everyone"), Some(false));
+        let everyone_id = council_roles
+            .iter()
+            .find(|role| role["name"] == "@everyone")
+            .and_then(|role| role["id"].as_str())
+            .expect("@everyone id");
+        assert_eq!(
+            council_case
+                .expect
+                .max_calls_for
+                .get("discord_set_channel_overwrite")
+                .copied(),
+            Some(1)
+        );
+        assert!(council_case.expect.expect_confirm);
+        assert!(
+            council_case
+                .expect
+                .must_call
+                .iter()
+                .any(|call| call.name == "discord_list_roles"),
+            "{:?}",
+            council_case.expect.must_call
+        );
+        assert!(
+            council_case.expect.must_call.iter().any(|call| {
+                call.name == "discord_set_channel_overwrite"
+                    && call
+                        .required_arg_values
+                        .get("target_type")
+                        .is_some_and(|kind| kind == "role")
+                    && call
+                        .required_arg_values
+                        .get("target")
+                        .is_some_and(|target| target == everyone_id)
+                    && call
+                        .required_arg_substrings
+                        .get("deny")
+                        .is_some_and(|deny| deny.contains("VIEW_CHANNEL"))
+            }),
+            "{:?}",
+            council_case.expect.must_call
+        );
         let ordered = suite
             .cases
             .iter()
@@ -1709,6 +1830,23 @@ mod tests {
             "{:?}",
             ordered.history
         );
+    }
+
+    fn stub_roles(case: &EvalCase) -> Vec<serde_json::Value> {
+        let stub = case
+            .stub_results
+            .get("discord_list_roles")
+            .expect("discord_list_roles stub");
+        let body = stub.split_once('\n').map(|(_, json)| json).unwrap_or(stub);
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("role stub json");
+        parsed["roles"].as_array().expect("roles").clone()
+    }
+
+    fn role_flag(roles: &[serde_json::Value], name: &str) -> Option<bool> {
+        roles
+            .iter()
+            .find(|role| role["name"] == name)
+            .and_then(|role| role["administrator"].as_bool())
     }
 
     fn channel_delete(name: &str) -> (&'static str, serde_json::Value) {

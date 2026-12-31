@@ -450,6 +450,7 @@ impl DiscordAdminTool {
                     "hoist": role.hoist,
                     "mentionable": role.mentionable,
                     "managed": role.managed || role.tags_present,
+                    "administrator": role.permissions.contains(Permissions::ADMINISTRATOR),
                 })
             })
             .collect();
@@ -1619,7 +1620,11 @@ fn definition(kind: AdminToolKind) -> Value {
             json!({}),
             json!([]),
         ),
-        AdminToolKind::ListRoles => ("List this server's roles. Read-only.".into(), json!({}), json!([])),
+        AdminToolKind::ListRoles => (
+            "List this server's roles. administrator: true marks a role with Discord's ADMINISTRATOR permission, which already bypasses channel overwrites regardless of the role name. Read-only.".into(),
+            json!({}),
+            json!([]),
+        ),
         AdminToolKind::ListThreads => (
             "List this server's active public threads. Pass include_archived true only when the user asks to inspect archived threads. Optional parent_channel filters to one channel or to every channel in a category. Each row includes is_current_thread so the current conversation thread can be left alone. Read-only.".into(),
             json!({
@@ -1689,7 +1694,7 @@ fn definition(kind: AdminToolKind) -> Value {
             });
             (
                 write_description(
-                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions. Roles with Discord's ADMINISTRATOR permission already bypass channel overwrites, so restricting a channel to admins only requires denying VIEW_CHANNEL on @everyone. Skip adding an overwrite for ADMINISTRATOR roles.",
+                    "Edit one role or member overwrite on a channel or category. allow, deny, and clear are lists of named channel permissions, never raw bitmasks. MANAGE_ROLES in a channel overwrite is Discord's Manage Permissions. Check administrator: true from discord_list_roles instead of guessing by role name. The server owner and any role with Discord's ADMINISTRATOR permission already bypass channel overwrites, so restricting a channel to admins or administrators is a VIEW_CHANNEL deny on @everyone alone.",
                 ),
                 json!({
                     "channel": {"type": "string"},
@@ -2478,6 +2483,64 @@ mod tests {
             }
             ToolOutcome::NeedsConfirmation(_) => panic!("read asked for confirm"),
         }
+    }
+
+    #[tokio::test]
+    async fn list_roles_reports_administrator_bit_not_the_role_name() {
+        let guild = GuildSnapshot {
+            id: 1,
+            owner_id: 99,
+            roles: vec![
+                role(1, "@everyone", 0, Permissions::VIEW_CHANNEL),
+                role(13, "Admin", 2, Permissions::MANAGE_ROLES),
+                role(16, "Council", 4, Permissions::ADMINISTRATOR),
+                role(17, "Member", 1, Permissions::empty()),
+            ],
+        };
+        let gateway = Arc::new(MemoryGuildAdmin::new(guild, vec![], vec![]));
+        let store = IntegrationStore::memory();
+        store.set_discord_admin(1, true).await.unwrap();
+        let list = tool(AdminToolKind::ListRoles, gateway, store);
+        let text = match list.call(&cx(), json!({})).await {
+            ToolOutcome::Result(text) => text,
+            ToolOutcome::NeedsConfirmation(_) => panic!("read asked for confirm"),
+        };
+        let body = text.split_once('\n').map(|(_, json)| json).unwrap_or(&text);
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let roles = parsed["roles"].as_array().unwrap();
+        let flag = |name: &str| {
+            let role = roles
+                .iter()
+                .find(|role| role["name"] == name)
+                .unwrap_or_else(|| panic!("missing role {name} in {text}"));
+            assert!(role.get("permissions").is_none(), "{role}");
+            role["administrator"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("missing administrator on {role}"))
+        };
+        assert!(flag("Council"), "{text}");
+        assert!(!flag("Admin"), "{text}");
+        assert!(!flag("Member"), "{text}");
+        assert!(!flag("@everyone"), "{text}");
+
+        let list_definition = definition(AdminToolKind::ListRoles);
+        let list_desc = list_definition["function"]["description"].as_str().unwrap();
+        assert!(list_desc.contains("administrator: true"), "{list_desc}");
+        assert!(list_desc.contains("ADMINISTRATOR"), "{list_desc}");
+        let overwrite_definition = definition(AdminToolKind::SetChannelOverwrite);
+        let overwrite_desc = overwrite_definition["function"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            overwrite_desc.contains("discord_list_roles"),
+            "{overwrite_desc}"
+        );
+        assert!(
+            overwrite_desc.contains("administrator: true"),
+            "{overwrite_desc}"
+        );
+        assert!(overwrite_desc.contains("VIEW_CHANNEL"), "{overwrite_desc}");
+        assert!(overwrite_desc.contains("@everyone"), "{overwrite_desc}");
     }
 
     #[tokio::test]

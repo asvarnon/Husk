@@ -12,6 +12,14 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   those roles already bypass channel overwrites, and a bot-hierarchy denial
   for such a role explains that denying `VIEW_CHANNEL` on `@everyone` is
   enough. Role hierarchy stays strict.
+- `discord_list_roles` includes `administrator: true` for roles that hold
+  Discord's `ADMINISTRATOR` permission, regardless of the role name, and does
+  not dump permission bitmasks. `discord_set_channel_overwrite` tells the
+  model to read that flag and to restrict a channel to admins or
+  administrators with one `VIEW_CHANNEL` deny on `@everyone`.
+- A failed Confirm execution logs the guild, invoker, action count, and error
+  before the interaction response is edited. The user-facing text is
+  unchanged.
 
 ### Added
 - Multi-round Discord turns post one muted `-# Thinking…` status message and
