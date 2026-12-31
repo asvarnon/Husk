@@ -539,6 +539,7 @@ async fn run_case(case: &EvalCase, job: &EvalJob) -> anyhow::Result<CaseResult> 
             case.memory_block.as_deref(),
             job.api_key.as_deref(),
             &job.guardrails,
+            None,
         )
         .await;
         total_ms += started.elapsed().as_millis();
