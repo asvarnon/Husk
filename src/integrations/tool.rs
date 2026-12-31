@@ -102,9 +102,8 @@ impl ManifestTool {
     fn access_kind(&self) -> Access {
         match self.manifest.ops[&self.op_name].access {
             super::manifest::Access::Read => Access::Read,
-            super::manifest::Access::WriteSelf => Access::WriteSelf,
-            super::manifest::Access::WriteOthers => Access::WriteOthers,
-            super::manifest::Access::Admin => Access::Admin,
+            super::manifest::Access::AutoWrite => Access::AutoWrite,
+            super::manifest::Access::ConfirmWrite => Access::ConfirmWrite,
         }
     }
 
@@ -164,8 +163,9 @@ impl ManifestTool {
             Ok(secret) => secret,
             Err(text) => return ToolOutcome::Result(text),
         };
-        let outcome = if op.confirm {
-            match self
+        // Access comes from the manifest, never from model arguments.
+        let outcome = match op.access {
+            super::manifest::Access::ConfirmWrite => match self
                 .executor
                 .prepare_write(
                     &self.manifest,
@@ -178,9 +178,22 @@ impl ManifestTool {
             {
                 Ok(action) => ToolOutcome::NeedsConfirmation(action),
                 Err(err) => ToolOutcome::Result(err.into_tool_text()),
-            }
-        } else {
-            match self
+            },
+            super::manifest::Access::AutoWrite => match self
+                .executor
+                .execute_auto_write(
+                    &self.manifest,
+                    &self.op_name,
+                    &prepared,
+                    cx,
+                    secret.as_deref(),
+                )
+                .await
+            {
+                Ok(text) => ToolOutcome::Result(text),
+                Err(err) => ToolOutcome::Result(err.into_tool_text()),
+            },
+            super::manifest::Access::Read => match self
                 .executor
                 .execute_read(
                     &self.manifest,
@@ -193,7 +206,7 @@ impl ManifestTool {
             {
                 Ok(text) => ToolOutcome::Result(text),
                 Err(err) => ToolOutcome::Result(err.into_tool_text()),
-            }
+            },
         };
         if let Some(value) = secret.as_mut() {
             value.zeroize();
@@ -308,6 +321,210 @@ mod tests {
                 "{text}"
             ),
             ToolOutcome::NeedsConfirmation(_) => panic!("read op asked for confirm"),
+        }
+    }
+
+    fn demo_manifest() -> Manifest {
+        super::super::validate::load_toml(
+            r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+requires = ["VIEW_CHANNEL"]
+[ops.status.response]
+include = ["/ok"]
+[ops.note]
+method = "POST"
+path = "/note"
+access = "auto_write"
+requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
+[ops.note.params.body]
+in = "body"
+type = "string"
+source = "model"
+[ops.note.response]
+include = ["/ok"]
+[ops.wipe]
+method = "POST"
+path = "/wipe"
+access = "confirm_write"
+requires = ["MANAGE_GUILD"]
+preview = "Wipe {body}?"
+[ops.wipe.params.body]
+in = "body"
+type = "string"
+source = "model"
+[ops.wipe.response]
+include = ["/ok"]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn cx(perms: Permissions) -> ToolContext {
+        ToolContext {
+            http: crate::fetch::test_client(),
+            guild_id: Some(GuildId::new(42)),
+            channel_id: ChannelId::new(1),
+            perm_channel_id: ChannelId::new(1),
+            invoker_id: UserId::new(7),
+            invoker_perms: perms,
+            bot_perms: perms,
+            invoker_roles: Vec::new(),
+            bot_id: UserId::new(9),
+            bot_roles: Vec::new(),
+            timed_out: false,
+            private_thread: false,
+            channels: Arc::new(MapChannelView { rows: vec![] }),
+        }
+    }
+
+    async fn serve_ok() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = br#"{"ok":true}"#;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn tool_for(manifest: Manifest, op: &str, store: Arc<IntegrationStore>) -> ManifestTool {
+        ManifestTool {
+            llm_name: manifest.tool_name(op),
+            op_name: op.into(),
+            manifest: Arc::new(manifest),
+            executor: Arc::new(Executor::for_tests()),
+            store,
+        }
+    }
+
+    #[test]
+    fn manifest_tools_advertise_three_tier_access() {
+        let manifest = demo_manifest();
+        let store = IntegrationStore::memory();
+        let read = ManifestTool {
+            llm_name: manifest.tool_name("status"),
+            op_name: "status".into(),
+            manifest: Arc::new(manifest.clone()),
+            executor: Arc::new(Executor::new().unwrap()),
+            store: store.clone(),
+        };
+        let auto = ManifestTool {
+            llm_name: manifest.tool_name("note"),
+            op_name: "note".into(),
+            manifest: Arc::new(manifest.clone()),
+            executor: Arc::new(Executor::new().unwrap()),
+            store: store.clone(),
+        };
+        let confirm = ManifestTool {
+            llm_name: manifest.tool_name("wipe"),
+            op_name: "wipe".into(),
+            manifest: Arc::new(manifest),
+            executor: Arc::new(Executor::new().unwrap()),
+            store,
+        };
+        assert_eq!(read.access(), crate::tools::Access::Read);
+        assert_eq!(auto.access(), crate::tools::Access::AutoWrite);
+        assert_eq!(confirm.access(), crate::tools::Access::ConfirmWrite);
+        let sneaky = serde_json::json!({"body": "x", "access": "read", "confirm": false});
+        assert_eq!(
+            confirm.access_for(&sneaky),
+            crate::tools::Access::ConfirmWrite
+        );
+        assert_eq!(auto.access_for(&sneaky), crate::tools::Access::AutoWrite);
+    }
+
+    #[tokio::test]
+    async fn dispatch_enforces_tiers_and_model_cannot_downgrade_access() {
+        let base = serve_ok().await;
+        let mut manifest = demo_manifest();
+        manifest.base_url = base;
+        let store = IntegrationStore::memory();
+        store.set_enabled(42, "demo", true).await.unwrap();
+        let context = cx(Permissions::all());
+
+        let read = tool_for(manifest.clone(), "status", store.clone()).await;
+        match read.call(&context, serde_json::json!({})).await {
+            ToolOutcome::Result(text) => assert!(text.contains("untrusted"), "{text}"),
+            ToolOutcome::NeedsConfirmation(_) => panic!("read asked for confirm"),
+        }
+
+        let auto = tool_for(manifest.clone(), "note", store.clone()).await;
+        match auto
+            .call(&context, serde_json::json!({"body": "hello"}))
+            .await
+        {
+            ToolOutcome::Result(text) => assert!(text.contains("untrusted"), "{text}"),
+            ToolOutcome::NeedsConfirmation(_) => panic!("auto_write asked for confirm"),
+        }
+
+        let confirm = tool_for(manifest.clone(), "wipe", store.clone()).await;
+        match confirm
+            .call(
+                &context,
+                serde_json::json!({"body": "scratch", "access": "read"}),
+            )
+            .await
+        {
+            ToolOutcome::Result(text) => {
+                assert!(text.contains("unexpected"), "{text}");
+            }
+            ToolOutcome::NeedsConfirmation(_) => {
+                panic!("unexpected access arg should be rejected before confirm")
+            }
+        }
+        match confirm
+            .call(&context, serde_json::json!({"body": "scratch"}))
+            .await
+        {
+            ToolOutcome::NeedsConfirmation(action) => {
+                assert_eq!(action.summary(), "Wipe scratch?");
+            }
+            ToolOutcome::Result(text) => panic!("confirm_write returned {text}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_denial_blocks_each_tier() {
+        let store = IntegrationStore::memory();
+        store.set_enabled(42, "demo", true).await.unwrap();
+        let manifest = demo_manifest();
+        let none = cx(Permissions::empty());
+
+        for op in ["status", "note", "wipe"] {
+            let tool = tool_for(manifest.clone(), op, store.clone()).await;
+            let args = if op == "status" {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"body": "x"})
+            };
+            match tool.call(&none, args).await {
+                ToolOutcome::Result(text) => {
+                    assert!(text.contains("denied"), "{op}: {text}")
+                }
+                ToolOutcome::NeedsConfirmation(_) => panic!("{op} asked for confirm after denial"),
+            }
         }
     }
 }

@@ -20,8 +20,22 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 - A failed Confirm execution logs the guild, invoker, action count, and error
   before the interaction response is edited. The user-facing text is
   unchanged.
+- `discord_set_channel_overwrite` now says restricting a channel to
+  administrators only takes a single `VIEW_CHANNEL` deny on `@everyone`, and
+  not to add overwrites for `administrator: true` roles or other non-admin
+  roles. The Council eval case still allows one overwrite and no longer
+  requires the `@everyone` role id when `@everyone` is a valid target.
 
 ### Added
+- Integration manifests declare `read`, `auto_write`, or `confirm_write`
+  access, matching built-in tool tiers. Missing or invalid declarations fail
+  closed: omitted writes become Confirm-gated, legacy `write_self` /
+  `write_others` / `admin` map to `confirm_write` only when `confirm = true`,
+  and unknown values are rejected. `confirm_write` operations can set a
+  `preview` template rendered from bound arguments. Confirm rechecks
+  `VerifiedConfirm`, permissions, and preflight guards before the upstream
+  write. Cancel still replaces the card with `Cancelled.` and performs no
+  write. Raid-Helper signup uses `confirm_write` and a readable preview.
 - Multi-round Discord turns post one muted `-# Thinking…` status message and
   edit it in place as tools run (`Checking channels…`, `Searching the web…`,
   `Preparing changes…`). The same message becomes the final reply, Confirm

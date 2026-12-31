@@ -115,18 +115,77 @@ fn valid_header_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Resolve declared access into the 3-tier enum. Fail closed: omitted or
+/// legacy writes never become AutoWrite.
+pub fn normalize_manifest(manifest: &mut Manifest) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for (name, op) in &mut manifest.ops {
+        match resolve_access(name, op) {
+            Ok(access) => {
+                op.access = access;
+                op.confirm = access.needs_confirm();
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("manifest '{}': {}", manifest.id, errors.join("; ")))
+    }
+}
+
+fn resolve_access(name: &str, op: &Op) -> Result<Access, String> {
+    match op.declared_access {
+        Some(DeclaredAccess::Read) => {
+            if op.confirm {
+                Err(format!(
+                    "op '{name}' is read-only and cannot require confirm"
+                ))
+            } else {
+                Ok(Access::Read)
+            }
+        }
+        Some(DeclaredAccess::AutoWrite) => {
+            if op.confirm {
+                Err(format!(
+                    "op '{name}' is auto_write and cannot set confirm = true"
+                ))
+            } else {
+                Ok(Access::AutoWrite)
+            }
+        }
+        Some(DeclaredAccess::ConfirmWrite) => Ok(Access::ConfirmWrite),
+        Some(DeclaredAccess::WriteSelf | DeclaredAccess::WriteOthers | DeclaredAccess::Admin) => {
+            if op.confirm {
+                Ok(Access::ConfirmWrite)
+            } else {
+                Err(format!(
+                    "op '{name}' is a write and must set confirm = true"
+                ))
+            }
+        }
+        None => {
+            if op.confirm {
+                Ok(Access::ConfirmWrite)
+            } else if op.method == Method::Get {
+                Ok(Access::Read)
+            } else {
+                // Omitted access on a write never grants AutoWrite.
+                Ok(Access::ConfirmWrite)
+            }
+        }
+    }
+}
+
 fn validate_op(manifest: &Manifest, name: &str, op: &Op) -> Vec<String> {
     let mut errors = Vec::new();
-    if op.access != Access::Read && !op.confirm {
+    if op.access.needs_confirm() != op.confirm {
         errors.push(format!(
-            "op '{name}' is a write and must set confirm = true"
+            "op '{name}' confirm flag does not match its access tier"
         ));
     }
-    if op.access == Access::Read && op.confirm {
-        errors.push(format!(
-            "op '{name}' is read-only and cannot require confirm"
-        ));
-    }
+    errors.extend(validate_preview(name, op));
     let placeholders = path_placeholders(&op.path);
     let mut path_params = BTreeSet::new();
     for (pname, param) in &op.params {
@@ -419,7 +478,8 @@ fn valid_param_name(name: &str) -> bool {
 }
 
 pub fn load_toml(source: &str) -> Result<Manifest, String> {
-    let manifest: Manifest = toml::from_str(source).map_err(|e| e.to_string())?;
+    let mut manifest: Manifest = toml::from_str(source).map_err(|e| e.to_string())?;
+    normalize_manifest(&mut manifest)?;
     validate_manifest(&manifest)?;
     Ok(manifest)
 }
@@ -443,10 +503,36 @@ pub fn required_names(op: &Op) -> Vec<String> {
     }
     match op.access {
         Access::Read => vec!["VIEW_CHANNEL".into()],
-        Access::WriteSelf => vec!["VIEW_CHANNEL".into(), "SEND_MESSAGES".into()],
-        Access::WriteOthers => vec!["MANAGE_EVENTS".into()],
-        Access::Admin => vec!["MANAGE_GUILD".into()],
+        Access::AutoWrite => vec!["VIEW_CHANNEL".into(), "SEND_MESSAGES".into()],
+        // Confirm-gated writes default to Manage Server when `requires` is omitted.
+        Access::ConfirmWrite => vec!["MANAGE_GUILD".into()],
     }
+}
+
+fn validate_preview(name: &str, op: &Op) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(preview) = &op.preview else {
+        return errors;
+    };
+    if !op.access.needs_confirm() {
+        errors.push(format!(
+            "op '{name}' preview is only valid on confirm_write"
+        ));
+    }
+    if preview.trim().is_empty() {
+        errors.push(format!("op '{name}' preview is empty"));
+    }
+    if preview.chars().count() > 500 {
+        errors.push(format!("op '{name}' preview is too long"));
+    }
+    for placeholder in super::project::preview_placeholders(preview) {
+        if !op.params.contains_key(&placeholder) {
+            errors.push(format!(
+                "op '{name}' preview uses '{{{placeholder}}}' which is not a param"
+            ));
+        }
+    }
+    errors
 }
 
 #[cfg(test)]
@@ -553,5 +639,195 @@ include = ["/id"]
 "#;
         let err = load_toml(src).unwrap_err();
         assert!(err.contains("SUPER_USER"), "{err}");
+    }
+
+    fn demo_manifest(op_block: &str) -> String {
+        format!(
+            r#"
+id = "demo"
+display_name = "Demo"
+base_url = "https://example.com/api"
+response_max_bytes = 1024
+[auth]
+kind = "none"
+{op_block}
+"#
+        )
+    }
+
+    #[test]
+    fn three_tier_access_parses() {
+        let src = demo_manifest(
+            r#"
+[ops.status]
+method = "GET"
+path = "/status"
+access = "read"
+[ops.status.response]
+include = ["/ok"]
+
+[ops.note]
+method = "POST"
+path = "/note"
+access = "auto_write"
+[ops.note.params.body]
+in = "body"
+type = "string"
+source = "model"
+[ops.note.response]
+include = ["/ok"]
+
+[ops.wipe]
+method = "POST"
+path = "/wipe"
+access = "confirm_write"
+preview = "Wipe {body}?"
+[ops.wipe.params.body]
+in = "body"
+type = "string"
+source = "model"
+[ops.wipe.response]
+include = ["/ok"]
+"#,
+        );
+        let manifest = load_toml(&src).expect("three tiers");
+        assert_eq!(manifest.ops["status"].access, Access::Read);
+        assert!(!manifest.ops["status"].confirm);
+        assert_eq!(manifest.ops["note"].access, Access::AutoWrite);
+        assert!(!manifest.ops["note"].confirm);
+        assert_eq!(manifest.ops["wipe"].access, Access::ConfirmWrite);
+        assert!(manifest.ops["wipe"].confirm);
+    }
+
+    #[test]
+    fn legacy_write_self_maps_to_confirm_write() {
+        let src = demo_manifest(
+            r#"
+[ops.add]
+method = "POST"
+path = "/add"
+access = "write_self"
+confirm = true
+requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
+[ops.add.response]
+include = ["/ok"]
+"#,
+        );
+        let manifest = load_toml(&src).expect("legacy write");
+        assert_eq!(manifest.ops["add"].access, Access::ConfirmWrite);
+        assert!(manifest.ops["add"].confirm);
+    }
+
+    #[test]
+    fn omitted_write_access_never_becomes_auto_write() {
+        let src = demo_manifest(
+            r#"
+[ops.add]
+method = "POST"
+path = "/add"
+[ops.add.response]
+include = ["/ok"]
+"#,
+        );
+        let manifest = load_toml(&src).expect("omitted write access");
+        assert_eq!(manifest.ops["add"].access, Access::ConfirmWrite);
+        assert!(manifest.ops["add"].confirm);
+    }
+
+    #[test]
+    fn omitted_get_access_stays_read() {
+        let src = demo_manifest(
+            r#"
+[ops.get]
+method = "GET"
+path = "/things"
+[ops.get.response]
+include = ["/id"]
+"#,
+        );
+        let manifest = load_toml(&src).expect("omitted read access");
+        assert_eq!(manifest.ops["get"].access, Access::Read);
+        assert!(!manifest.ops["get"].confirm);
+    }
+
+    #[test]
+    fn invalid_access_is_rejected() {
+        let src = demo_manifest(
+            r#"
+[ops.get]
+method = "GET"
+path = "/things"
+access = "write"
+[ops.get.response]
+include = ["/id"]
+"#,
+        );
+        let err = load_toml(&src).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("unknown")
+                || err.contains("write")
+                || err.contains("access"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn legacy_write_without_confirm_is_rejected() {
+        let src = demo_manifest(
+            r#"
+[ops.add]
+method = "POST"
+path = "/add"
+access = "write_self"
+confirm = false
+[ops.add.response]
+include = ["/ok"]
+"#,
+        );
+        let err = load_toml(&src).unwrap_err();
+        assert!(err.contains("confirm"), "{err}");
+    }
+
+    #[test]
+    fn auto_write_cannot_request_confirm() {
+        let src = demo_manifest(
+            r#"
+[ops.note]
+method = "POST"
+path = "/note"
+access = "auto_write"
+confirm = true
+[ops.note.response]
+include = ["/ok"]
+"#,
+        );
+        let err = load_toml(&src).unwrap_err();
+        assert!(err.contains("auto_write"), "{err}");
+    }
+
+    #[test]
+    fn preview_placeholder_must_be_a_param() {
+        let src = demo_manifest(
+            r#"
+[ops.wipe]
+method = "POST"
+path = "/wipe"
+access = "confirm_write"
+preview = "Wipe {missing}?"
+[ops.wipe.response]
+include = ["/ok"]
+"#,
+        );
+        let err = load_toml(&src).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn builtin_raidhelper_uses_three_tier_access() {
+        let manifests = load_builtin().expect("raidhelper manifest");
+        assert_eq!(manifests[0].ops["get_event"].access, Access::Read);
+        assert_eq!(manifests[0].ops["list_events"].access, Access::Read);
+        assert_eq!(manifests[0].ops["add_signup"].access, Access::ConfirmWrite);
+        assert!(manifests[0].ops["add_signup"].preview.is_some());
     }
 }

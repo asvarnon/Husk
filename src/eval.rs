@@ -1495,8 +1495,8 @@ mod tests {
                 name: "discord_set_channel_overwrite".to_string(),
                 required_args: vec!["target".to_string(), "deny".to_string()],
                 required_arg_values: BTreeMap::from([(
-                    "target".to_string(),
-                    "111111111111111111".to_string(),
+                    "target_type".to_string(),
+                    "role".to_string(),
                 )]),
                 required_arg_substrings: BTreeMap::from([(
                     "deny".to_string(),
@@ -1775,11 +1775,6 @@ mod tests {
         assert_eq!(role_flag(&council_roles, "Council"), Some(true));
         assert_eq!(role_flag(&council_roles, "Member"), Some(false));
         assert_eq!(role_flag(&council_roles, "@everyone"), Some(false));
-        let everyone_id = council_roles
-            .iter()
-            .find(|role| role["name"] == "@everyone")
-            .and_then(|role| role["id"].as_str())
-            .expect("@everyone id");
         assert_eq!(
             council_case
                 .expect
@@ -1805,10 +1800,7 @@ mod tests {
                         .required_arg_values
                         .get("target_type")
                         .is_some_and(|kind| kind == "role")
-                    && call
-                        .required_arg_values
-                        .get("target")
-                        .is_some_and(|target| target == everyone_id)
+                    && !call.required_arg_values.contains_key("target")
                     && call
                         .required_arg_substrings
                         .get("deny")

@@ -26,11 +26,8 @@ pub enum Access {
     Read,
     /// Routine Discord creates and edits. `call` applies them immediately.
     AutoWrite,
-    /// Destructive or security-sensitive Discord writes. `call` stops for Confirm.
+    /// Destructive or security-sensitive writes. `call` stops for Confirm.
     ConfirmWrite,
-    WriteSelf,
-    WriteOthers,
-    Admin,
 }
 
 impl Access {
@@ -41,10 +38,7 @@ impl Access {
 
     /// True when `run_chat` must hold the write for a Discord Confirm button.
     pub fn needs_confirm(self) -> bool {
-        matches!(
-            self,
-            Access::ConfirmWrite | Access::WriteSelf | Access::WriteOthers | Access::Admin
-        )
+        matches!(self, Access::ConfirmWrite)
     }
 
     /// True when Discord admin Confirm batching applies to this tool.
@@ -452,9 +446,6 @@ mod proptest_invariants {
             Just(Access::Read),
             Just(Access::AutoWrite),
             Just(Access::ConfirmWrite),
-            Just(Access::WriteSelf),
-            Just(Access::WriteOthers),
-            Just(Access::Admin),
         ]
     }
 
@@ -482,11 +473,6 @@ mod proptest_invariants {
                     prop_assert!(access.is_write());
                     prop_assert!(access.needs_confirm());
                     prop_assert!(access.is_confirm_write());
-                }
-                Access::WriteSelf | Access::WriteOthers | Access::Admin => {
-                    prop_assert!(access.is_write());
-                    prop_assert!(access.needs_confirm());
-                    prop_assert!(!access.is_confirm_write());
                 }
             }
         }

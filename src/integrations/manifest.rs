@@ -76,12 +76,22 @@ pub struct Op {
     /// `false` skips the manifest auth (public endpoints). Omitted means use it.
     #[serde(default)]
     pub auth: Option<bool>,
+    /// Resolved 3-tier access. `normalize_manifest` fills this after parse.
+    /// The default is ConfirmWrite so a skipped normalize cannot auto-write.
+    #[serde(skip)]
     pub access: Access,
+    /// Raw `access` from TOML, including legacy write names.
+    #[serde(default, rename = "access")]
+    pub declared_access: Option<DeclaredAccess>,
     /// Omitted applies the fail-closed default for `access`.
     #[serde(default)]
     pub requires: Option<Vec<String>>,
+    /// Legacy confirm flag. After normalize, true only for ConfirmWrite.
     #[serde(default)]
     pub confirm: bool,
+    /// Human-readable Confirm card text. `{param}` is filled from bound args.
+    #[serde(default)]
+    pub preview: Option<String>,
     #[serde(default)]
     pub preflight: Option<String>,
     #[serde(default)]
@@ -105,10 +115,29 @@ pub enum Method {
     Delete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// 3-tier access used at dispatch. Matches built-in tool tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Access {
     Read,
+    AutoWrite,
+    /// Fail-closed default when normalize has not run.
+    #[default]
+    ConfirmWrite,
+}
+
+impl Access {
+    pub fn needs_confirm(self) -> bool {
+        matches!(self, Access::ConfirmWrite)
+    }
+}
+
+/// Manifest `access` values, including legacy write names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredAccess {
+    Read,
+    AutoWrite,
+    ConfirmWrite,
     WriteSelf,
     WriteOthers,
     Admin,
