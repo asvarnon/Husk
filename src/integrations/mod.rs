@@ -1,6 +1,6 @@
-//! Manifest-driven integrations. Built-in TOML is compiled in and checked at
-//! startup. Extra manifests load from `HUSK_MANIFESTS_DIR` without a rebuild.
-//! Guilds enable an integration; they cannot upload a manifest.
+//! Manifest-driven integrations. Curated catalog TOML is compiled in and
+//! checked at startup. Extra manifests load from `HUSK_MANIFESTS_DIR` without
+//! a rebuild. The bot owner can onboard a custom manifest from Discord.
 
 pub mod catalog;
 pub mod command;
@@ -11,6 +11,8 @@ mod guards;
 mod inspect;
 mod manifest;
 mod project;
+pub mod registry;
+mod ssrf;
 mod store;
 mod tool;
 mod validate;
@@ -20,11 +22,13 @@ pub mod webhook;
 mod flagship;
 
 pub use crate::tools::OfferedTool;
-pub use catalog::{check_manifests, load_startup};
+pub use catalog::{check_manifests_with, load_runtime};
 pub use confirm::{cancel_id, new_token, PendingRecord, RedisPending};
 pub use executor::Executor;
 pub use manifest::Manifest;
 pub(crate) use project::label_untrusted;
+pub use registry::{onboarded_dir_for_state, LiveRegistry};
+pub use ssrf::Allowlist;
 pub use store::{parse_secrets_key, IntegrationStore};
 pub use tool::ManifestTool;
 

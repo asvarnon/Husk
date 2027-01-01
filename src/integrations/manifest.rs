@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 pub struct Manifest {
     pub id: String,
     pub display_name: String,
+    /// Short catalog blurb. Optional so extra and onboarded manifests stay valid.
+    #[serde(default)]
+    pub description: Option<String>,
     pub base_url: String,
     #[serde(default = "default_response_max")]
     pub response_max_bytes: usize,

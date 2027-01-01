@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
-use super::manifest::{InboundAuth, Manifest};
+use super::manifest::InboundAuth;
 use super::project::{project, render_template, scalar_at};
 use super::store::IntegrationStore;
 use crate::integrations::guards::GuardEnv;
@@ -159,7 +159,7 @@ impl NoticePoster for DiscordPoster {
 }
 
 pub struct HookState {
-    pub manifests: Arc<Vec<Manifest>>,
+    pub registry: Arc<crate::integrations::LiveRegistry>,
     pub store: Arc<IntegrationStore>,
     pub dedupe: Arc<dyn Dedupe>,
     pub per_token: Arc<WindowLimiter>,
@@ -190,9 +190,10 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let Some(manifest) = state.manifests.iter().find(|m| m.id == integration) else {
+    let Some(loaded) = state.registry.find(&integration) else {
         return StatusCode::NOT_FOUND;
     };
+    let manifest = &loaded.manifest;
     let Some(inbound) = &manifest.inbound else {
         return StatusCode::NOT_FOUND;
     };
@@ -449,9 +450,13 @@ mod tests {
     }
 
     fn state_with(store: Arc<IntegrationStore>, poster: Arc<Rec>) -> Arc<HookState> {
-        let manifests = Arc::new(crate::integrations::validate::load_builtin().unwrap());
+        let registry = crate::integrations::LiveRegistry::from_catalog(
+            crate::integrations::catalog::load_builtin_catalog().unwrap(),
+            std::path::PathBuf::from("husk-onboarded-test"),
+            crate::integrations::Allowlist::default(),
+        );
         Arc::new(HookState {
-            manifests,
+            registry,
             store,
             dedupe: Arc::new(MemoryDedupe::new()),
             per_token: Arc::new(WindowLimiter::new(30, Duration::from_secs(60))),

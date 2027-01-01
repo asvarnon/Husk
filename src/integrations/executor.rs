@@ -11,6 +11,7 @@
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use super::guards::{check_guards, GuardEnv};
@@ -59,6 +60,8 @@ pub struct Executor {
     http_client: reqwest::Client,
     /// Test-only. Production is https unless the manifest sets `allow_http`.
     allow_http: bool,
+    allow: super::ssrf::Allowlist,
+    registry: RwLock<Option<Arc<super::registry::LiveRegistry>>>,
 }
 
 impl Executor {
@@ -67,6 +70,8 @@ impl Executor {
             https_client: integration_client(true)?,
             http_client: integration_client(false)?,
             allow_http: false,
+            allow: super::ssrf::Allowlist::from_env(),
+            registry: RwLock::new(None),
         })
     }
 
@@ -77,7 +82,21 @@ impl Executor {
             https_client: integration_client(false).expect("integration HTTP client"),
             http_client: integration_client(false).expect("integration HTTP client"),
             allow_http: true,
+            allow: super::ssrf::Allowlist::default(),
+            registry: RwLock::new(None),
         }
+    }
+
+    pub fn bind_registry(&self, registry: Arc<super::registry::LiveRegistry>) {
+        *self
+            .registry
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(registry);
+    }
+
+    #[cfg(test)]
+    pub fn set_allowlist(&mut self, allow: super::ssrf::Allowlist) {
+        self.allow = allow;
     }
 
     #[cfg(test)]
@@ -95,6 +114,52 @@ impl Executor {
         } else {
             &self.https_client
         }
+    }
+
+    fn onboarded(&self, id: &str) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .and_then(|registry| registry.find(id))
+            .is_some_and(|item| item.origin == super::catalog::ManifestOrigin::Onboarded)
+    }
+
+    /// Resolve, re-check, and pin addresses for onboarded integrations so a
+    /// later DNS answer cannot move the socket onto a blocked range.
+    async fn pinned_client(
+        &self,
+        manifest: &Manifest,
+        base_url: &str,
+        url: &reqwest::Url,
+    ) -> Result<Option<reqwest::Client>, ExecError> {
+        if !self.onboarded(&manifest.id) {
+            return Ok(None);
+        }
+        let ips = super::ssrf::validate_onboard_base_url(base_url, &self.allow)
+            .await
+            .map_err(|err| ExecError::Failed(format!("error: {err}")))?;
+        if ips.is_empty() {
+            return Ok(None);
+        }
+        let Some(host) = url.host_str() else {
+            return Err(ExecError::Failed("error: base_url has no host".into()));
+        };
+        let host = host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(host);
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs = super::ssrf::pin_addrs(port, &ips);
+        let builder = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .https_only(url.scheme() == "https")
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(MAX_TIMEOUT_SECS))
+            .resolve_to_addrs(host, &addrs);
+        builder.build().map(Some).map_err(|_| {
+            ExecError::Failed("error: connect: could not build a pinned client".into())
+        })
     }
 }
 
@@ -817,11 +882,10 @@ impl Executor {
         let timeout = effective_timeout(manifest.timeout_for(op), cx.turn.remaining())?;
         let allow_http = self.http_allowed(manifest);
         let url = build_url(base_url, &op.path, params, &op.params, allow_http)?;
+        let pinned = self.pinned_client(manifest, base_url, &url).await?;
         let use_auth = op.auth.unwrap_or(manifest.auth.kind != AuthKind::None);
-        let mut req = self
-            .client_for(&url)
-            .request(method(op.method), url)
-            .timeout(timeout);
+        let client = pinned.as_ref().unwrap_or_else(|| self.client_for(&url));
+        let mut req = client.request(method(op.method), url).timeout(timeout);
         if matches!(op.method, Method::Post | Method::Put | Method::Patch) {
             req = req.json(&body_json(params, &op.params));
         }
@@ -1570,5 +1634,73 @@ include = ["/ok"]
         assert!(err.contains("timeout"), "{err}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!err.contains("header-secret-value"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn onboarded_requests_recheck_ssrf_and_pin_resolved_addresses() {
+        let (base, hits) = serve_script(|_| {
+            (
+                200,
+                br#"{"ok":true,"title":"lan"}"#.to_vec(),
+                Duration::ZERO,
+            )
+        })
+        .await;
+        let mut manifest = limits_manifest("");
+        manifest.id = "lanbridge".into();
+        manifest.base_url = base.clone();
+        manifest.allow_http = true;
+        let catalog = crate::integrations::catalog::Catalog {
+            loaded: vec![crate::integrations::catalog::LoadedManifest {
+                file: "lanbridge.toml".into(),
+                manifest: manifest.clone(),
+                origin: crate::integrations::catalog::ManifestOrigin::Onboarded,
+            }],
+            failed: Vec::new(),
+        };
+        let denied = crate::integrations::LiveRegistry::from_catalog(
+            catalog.clone(),
+            std::path::PathBuf::from("unused-onboarded"),
+            crate::integrations::Allowlist::default(),
+        );
+        let exec = Executor::for_tests();
+        exec.bind_registry(denied);
+        let context = cx(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+        let prepared = prepared_for(&manifest, "status", &Value::Null);
+        let err = exec
+            .execute_read(
+                &manifest,
+                "status",
+                &prepared,
+                &context,
+                Some("header-secret-value"),
+            )
+            .await
+            .unwrap_err()
+            .into_tool_text();
+        assert!(err.contains("not allowed"), "{err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!err.contains("header-secret-value"), "{err}");
+
+        let allowed = crate::integrations::LiveRegistry::from_catalog(
+            catalog,
+            std::path::PathBuf::from("unused-onboarded"),
+            crate::integrations::Allowlist::parse(Some("127.0.0.1")),
+        );
+        let mut exec = Executor::for_tests();
+        exec.set_allowlist(crate::integrations::Allowlist::parse(Some("127.0.0.1")));
+        exec.bind_registry(allowed);
+        let text = exec
+            .execute_read(
+                &manifest,
+                "status",
+                &prepared_for(&manifest, "status", &Value::Null),
+                &context,
+                Some("header-secret-value"),
+            )
+            .await
+            .expect("allowlisted loopback");
+        assert!(text.contains("lan"), "{text}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

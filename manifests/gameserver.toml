@@ -16,6 +16,7 @@
 
 id = "gameserver"
 display_name = "Game server"
+description = "HTTP JSON bridge for game-server status, players, whitelist, and admin commands."
 # Placeholder until the operator sets config `base_url` or HUSK_GAMESERVER_URL.
 # `.invalid` is reserved and is never contacted when configuration is present.
 base_url = "https://gameserver.invalid"

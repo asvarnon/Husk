@@ -143,8 +143,13 @@ fn parse_eval(args: &[String]) -> anyhow::Result<Mode> {
 
 fn preflight() -> anyhow::Result<()> {
     let config = StartupConfig::from_env()?;
-    let catalog = integrations::load_startup(config.manifests_dir.as_deref())
-        .map_err(|err| anyhow::anyhow!(err))?;
+    let onboarded_dir = integrations::onboarded_dir_for_state(&config.state_path);
+    let catalog = integrations::load_runtime(
+        config.manifests_dir.as_deref(),
+        Some(onboarded_dir.as_path()),
+        &config.onboard_allow_hosts,
+    )
+    .map_err(|err| anyhow::anyhow!(err))?;
     integrations::Executor::new()?;
     for failed in &catalog.failed {
         for diagnostic in &failed.diagnostics {
@@ -165,13 +170,47 @@ fn check_manifests_cli(path: Option<PathBuf>) -> anyhow::Result<()> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    let report = integrations::check_manifests(path.as_deref(), env_dir.as_deref());
+    let allow = integrations::Allowlist::from_env();
+    let onboarded_dir = default_onboarded_dir();
+    let report = integrations::check_manifests_with(
+        path.as_deref(),
+        env_dir.as_deref(),
+        Some(onboarded_dir.as_path()),
+        &allow,
+    );
     write_stdout(&report.text)?;
     if report.ok {
         Ok(())
     } else {
         std::process::exit(1);
     }
+}
+
+fn default_onboarded_dir() -> PathBuf {
+    let state_path = match std::env::var("HUSK_STATE_PATH")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let db = std::env::var("CONTEXT_FORGE_DB")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME")
+                        .or_else(|_| std::env::var("USERPROFILE"))
+                        .unwrap_or_else(|_| ".".to_string());
+                    format!("{home}/.context-forge/discord.db")
+                });
+            PathBuf::from(db)
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("husk-integrations.json")
+        }
+    };
+    integrations::onboarded_dir_for_state(&state_path)
 }
 
 fn write_stdout(text: &str) -> anyhow::Result<()> {
@@ -215,6 +254,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         state_path,
         webhook_addr,
         manifests_dir,
+        onboard_allow_hosts,
         guardrails,
     } = config;
 
@@ -361,26 +401,22 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
 
     let redis_state = Arc::new(Mutex::new(RedisState::connect(&redis_url).await?));
 
-    let catalog =
-        integrations::load_startup(manifests_dir.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+    let onboarded_dir = integrations::onboarded_dir_for_state(&state_path);
+    let registry = integrations::LiveRegistry::load(
+        manifests_dir.as_deref(),
+        onboarded_dir,
+        onboard_allow_hosts,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    let catalog = registry.snapshot();
     for failed in &catalog.failed {
         for diagnostic in &failed.diagnostics {
             tracing::warn!("{diagnostic}");
         }
     }
-    let manifest_files = catalog
-        .loaded
-        .iter()
-        .map(|item| item.file.clone())
-        .collect::<Vec<_>>();
-    let manifest_errors = catalog.failed.clone();
-    let manifests = catalog
-        .manifests()
-        .into_iter()
-        .map(Arc::new)
-        .collect::<Vec<_>>();
     let store = integrations::IntegrationStore::open(state_path, secrets_key).await?;
     let executor = Arc::new(integrations::Executor::new()?);
+    executor.bind_registry(registry.clone());
 
     let data = Arc::new(BotData {
         redis: redis_state.clone(),
@@ -398,9 +434,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         lexicon_path,
         live_scorer,
         owner_id,
-        manifests,
-        manifest_files,
-        manifest_errors,
+        registry,
         executor,
         store,
     });
@@ -442,12 +476,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         tracing::info!(%addr, "webhook listener");
         let hook_state = Arc::new(integrations::webhook::HookState {
-            manifests: Arc::new(
-                data.manifests
-                    .iter()
-                    .map(|m| (**m).clone())
-                    .collect::<Vec<_>>(),
-            ),
+            registry: data.registry.clone(),
             store: data.store.clone(),
             dedupe: Arc::new(integrations::webhook::RedisDedupe { redis: redis_state }),
             per_token: Arc::new(integrations::webhook::WindowLimiter::new(

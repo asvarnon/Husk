@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use super::diagnostic::{issues_to_diagnostics, summarize_parse_error, Diagnostic};
 use super::manifest::Manifest;
+use super::ssrf::{check_onboard_base_url, Allowlist};
 use super::validate::{load_json, load_toml, reserved_tool_name};
 
-const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const BUILTIN_MANIFESTS: &[(&str, &str)] = &[
     (
         "raidhelper.toml",
@@ -25,11 +26,21 @@ fn is_builtin_file(file: &str) -> bool {
     BUILTIN_MANIFESTS.iter().any(|(name, _)| *name == file)
 }
 
+/// Where a loaded manifest came from. Catalog entries stay hidden until a
+/// guild installs them. Extra and onboarded manifests are process-wide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestOrigin {
+    Catalog,
+    Extra,
+    Onboarded,
+}
+
 /// One successfully loaded manifest and the file it came from.
 #[derive(Debug, Clone)]
 pub struct LoadedManifest {
     pub file: String,
     pub manifest: Manifest,
+    pub origin: ManifestOrigin,
 }
 
 /// A file that failed validation. The integration is not offered.
@@ -48,13 +59,6 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn manifests(&self) -> Vec<Manifest> {
-        self.loaded
-            .iter()
-            .map(|item| item.manifest.clone())
-            .collect()
-    }
-
     pub fn ok(&self) -> bool {
         self.failed.is_empty()
     }
@@ -82,6 +86,7 @@ pub fn load_builtin_catalog() -> Result<Catalog, String> {
             Ok(manifest) => catalog.loaded.push(LoadedManifest {
                 file: (*file).into(),
                 manifest,
+                origin: ManifestOrigin::Catalog,
             }),
             Err(failed) => {
                 let text = failed
@@ -109,10 +114,23 @@ pub fn load_builtin_catalog() -> Result<Catalog, String> {
 
 /// Startup load: built-ins fail closed for the process; extra files fail closed
 /// for that integration and stay listed in `failed`.
+#[cfg(test)]
 pub fn load_startup(extra_dir: Option<&Path>) -> Result<Catalog, String> {
+    load_runtime(extra_dir, None, &Allowlist::default())
+}
+
+/// Startup load including persisted onboarded manifests.
+pub fn load_runtime(
+    extra_dir: Option<&Path>,
+    onboarded_dir: Option<&Path>,
+    allow: &Allowlist,
+) -> Result<Catalog, String> {
     let mut catalog = load_builtin_catalog()?;
     if let Some(dir) = extra_dir {
-        merge_path(&mut catalog, dir, ExtraMode::Startup)?;
+        merge_path(&mut catalog, dir, ExtraMode::Startup, ManifestOrigin::Extra)?;
+    }
+    if let Some(dir) = onboarded_dir {
+        merge_onboarded(&mut catalog, dir, allow)?;
     }
     apply_cross_checks(&mut catalog);
     // Cross-check failures on extra files stay in `failed`. A built-in that
@@ -134,7 +152,18 @@ pub fn load_startup(extra_dir: Option<&Path>) -> Result<Catalog, String> {
 }
 
 /// Offline check. Does not read Discord, Redis, or LLM settings.
+#[cfg(test)]
 pub fn check_manifests(path: Option<&Path>, env_dir: Option<&Path>) -> CheckReport {
+    check_manifests_with(path, env_dir, None, &Allowlist::default())
+}
+
+/// Offline check of catalog, extra, and onboarded manifests.
+pub fn check_manifests_with(
+    path: Option<&Path>,
+    env_dir: Option<&Path>,
+    onboarded_dir: Option<&Path>,
+    allow: &Allowlist,
+) -> CheckReport {
     let mut catalog = match load_builtin_catalog() {
         Ok(catalog) => catalog,
         Err(err) => {
@@ -146,11 +175,26 @@ pub fn check_manifests(path: Option<&Path>, env_dir: Option<&Path>) -> CheckRepo
     };
     let extra = path.or(env_dir);
     if let Some(target) = extra {
-        if let Err(err) = merge_path(&mut catalog, target, ExtraMode::Check) {
+        if let Err(err) = merge_path(
+            &mut catalog,
+            target,
+            ExtraMode::Check,
+            ManifestOrigin::Extra,
+        ) {
             return CheckReport {
                 ok: false,
                 text: format!("Manifest check failed.\n{err}\n"),
             };
+        }
+    }
+    if let Some(dir) = onboarded_dir {
+        if dir.exists() {
+            if let Err(err) = merge_onboarded(&mut catalog, dir, allow) {
+                return CheckReport {
+                    ok: false,
+                    text: format!("Manifest check failed.\n{err}\n"),
+                };
+            }
         }
     }
     apply_cross_checks(&mut catalog);
@@ -227,7 +271,12 @@ enum ExtraMode {
     Check,
 }
 
-fn merge_path(catalog: &mut Catalog, path: &Path, mode: ExtraMode) -> Result<(), String> {
+fn merge_path(
+    catalog: &mut Catalog,
+    path: &Path,
+    mode: ExtraMode,
+    origin: ManifestOrigin,
+) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{}: manifests path does not exist", path.display()));
     }
@@ -239,7 +288,30 @@ fn merge_path(catalog: &mut Catalog, path: &Path, mode: ExtraMode) -> Result<(),
         ));
     }
     for file in files {
-        merge_file(catalog, &file, mode);
+        merge_file(catalog, &file, mode, origin, None);
+    }
+    Ok(())
+}
+
+fn merge_onboarded(catalog: &mut Catalog, dir: &Path, allow: &Allowlist) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(format!(
+            "{}: onboarded path is not a directory",
+            dir.display()
+        ));
+    }
+    let files = collect_manifest_files(dir)?;
+    for file in files {
+        merge_file(
+            catalog,
+            &file,
+            ExtraMode::Startup,
+            ManifestOrigin::Onboarded,
+            Some(allow),
+        );
     }
     Ok(())
 }
@@ -271,7 +343,13 @@ fn is_manifest_file(path: &Path) -> bool {
     )
 }
 
-fn merge_file(catalog: &mut Catalog, path: &Path, _mode: ExtraMode) {
+fn merge_file(
+    catalog: &mut Catalog,
+    path: &Path,
+    _mode: ExtraMode,
+    origin: ManifestOrigin,
+    allow: Option<&Allowlist>,
+) {
     let file = path.display().to_string();
     let source = match read_manifest_file(path) {
         Ok(source) => source,
@@ -286,15 +364,66 @@ fn merge_file(catalog: &mut Catalog, path: &Path, _mode: ExtraMode) {
     };
     match load_source(&file, &source) {
         Ok(manifest) => {
+            if origin == ManifestOrigin::Onboarded {
+                if let Some(allow) = allow {
+                    if let Err(err) = check_onboard_base_url(&manifest.base_url, allow) {
+                        catalog.failed.push(FailedManifest {
+                            file: file.clone(),
+                            integration: Some(manifest.id.clone()),
+                            diagnostics: vec![Diagnostic::new(
+                                &file,
+                                Some(manifest.id.clone()),
+                                None,
+                                Some("base_url".into()),
+                                err,
+                            )],
+                        });
+                        return;
+                    }
+                }
+                if catalog.loaded.iter().any(|item| {
+                    item.origin == ManifestOrigin::Catalog && item.manifest.id == manifest.id
+                }) {
+                    catalog.failed.push(FailedManifest {
+                        file: file.clone(),
+                        integration: Some(manifest.id.clone()),
+                        diagnostics: vec![Diagnostic::new(
+                            &file,
+                            Some(manifest.id.clone()),
+                            None,
+                            Some("id".into()),
+                            format!(
+                                "onboarded id `{}` collides with a catalog integration",
+                                manifest.id
+                            ),
+                        )],
+                    });
+                    return;
+                }
+            }
             if let Some(index) = catalog
                 .loaded
                 .iter()
                 .position(|item| item.manifest.id == manifest.id)
             {
-                if is_builtin_file(&catalog.loaded[index].file) {
-                    // A directory copy of a built-in id replaces the compiled-in
+                if origin == ManifestOrigin::Extra
+                    && catalog.loaded[index].origin == ManifestOrigin::Catalog
+                {
+                    // A directory copy of a catalog id replaces the compiled-in
                     // manifest so operators can change it without a rebuild.
-                    catalog.loaded[index] = LoadedManifest { file, manifest };
+                    catalog.loaded[index] = LoadedManifest {
+                        file,
+                        manifest,
+                        origin: ManifestOrigin::Catalog,
+                    };
+                } else if origin == ManifestOrigin::Onboarded
+                    && catalog.loaded[index].origin == ManifestOrigin::Onboarded
+                {
+                    catalog.loaded[index] = LoadedManifest {
+                        file,
+                        manifest,
+                        origin,
+                    };
                 } else {
                     let previous = catalog.loaded[index].file.clone();
                     catalog.failed.push(FailedManifest {
@@ -313,7 +442,11 @@ fn merge_file(catalog: &mut Catalog, path: &Path, _mode: ExtraMode) {
                     });
                 }
             } else {
-                catalog.loaded.push(LoadedManifest { file, manifest });
+                catalog.loaded.push(LoadedManifest {
+                    file,
+                    manifest,
+                    origin,
+                });
             }
         }
         Err(failed) => catalog.failed.push(failed),
@@ -666,6 +799,7 @@ include = ["/ok"]
     fn check_report_lists_valid_tools_and_tiers() {
         let report = check_manifests(None, None);
         assert!(report.ok, "{}", report.text);
+        assert!(report.text.contains("raidhelper.toml"), "{}", report.text);
         assert!(
             report.text.contains("raidhelper__get_event (read)"),
             "{}",
@@ -720,5 +854,67 @@ include = ["/ok"]
         ));
         fs::create_dir_all(&path).expect("temp dir");
         TempDir(path)
+    }
+
+    #[test]
+    fn extra_dir_and_onboarded_dir_load_with_catalog() {
+        let extra = tempfile_dir();
+        write_file(extra.path(), "demo.toml", &demo_toml("demo", ""));
+        let onboarded = tempfile_dir();
+        write_file(onboarded.path(), "custom.toml", &demo_toml("custom", ""));
+        let catalog = load_runtime(
+            Some(extra.path()),
+            Some(onboarded.path()),
+            &Allowlist::default(),
+        )
+        .expect("runtime");
+        let ids: Vec<_> = catalog
+            .loaded
+            .iter()
+            .map(|item| (item.manifest.id.as_str(), item.origin))
+            .collect();
+        assert!(
+            ids.contains(&("raidhelper", ManifestOrigin::Catalog)),
+            "{ids:?}"
+        );
+        assert!(
+            ids.contains(&("gameserver", ManifestOrigin::Catalog)),
+            "{ids:?}"
+        );
+        assert!(ids.contains(&("demo", ManifestOrigin::Extra)), "{ids:?}");
+        assert!(
+            ids.contains(&("custom", ManifestOrigin::Onboarded)),
+            "{ids:?}"
+        );
+    }
+
+    #[test]
+    fn onboarded_private_base_url_is_rejected_unless_allowlisted() {
+        let onboarded = tempfile_dir();
+        let private =
+            demo_toml("lan", "").replace("https://example.com/api", "https://127.0.0.1/api");
+        write_file(onboarded.path(), "lan.toml", &private);
+        let blocked =
+            load_runtime(None, Some(onboarded.path()), &Allowlist::default()).expect("load");
+        assert!(blocked
+            .failed
+            .iter()
+            .any(|item| item.file.ends_with("lan.toml")));
+        assert!(!blocked.loaded.iter().any(|item| item.manifest.id == "lan"));
+
+        let allow = Allowlist::parse(Some("127.0.0.1"));
+        let allowed = load_runtime(None, Some(onboarded.path()), &allow).expect("allow");
+        assert!(allowed.loaded.iter().any(|item| item.manifest.id == "lan"));
+    }
+
+    #[test]
+    fn check_manifests_validates_onboarded_custom_files() {
+        let onboarded = tempfile_dir();
+        write_file(onboarded.path(), "custom.toml", &demo_toml("custom", ""));
+        let report =
+            check_manifests_with(None, None, Some(onboarded.path()), &Allowlist::default());
+        assert!(report.ok, "{}", report.text);
+        assert!(report.text.contains("custom.toml"), "{}", report.text);
+        assert!(report.text.contains("raidhelper.toml"), "{}", report.text);
     }
 }

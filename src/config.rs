@@ -24,6 +24,7 @@ pub(crate) struct StartupConfig {
     pub(crate) state_path: PathBuf,
     pub(crate) webhook_addr: Option<SocketAddr>,
     pub(crate) manifests_dir: Option<PathBuf>,
+    pub(crate) onboard_allow_hosts: crate::integrations::Allowlist,
     pub(crate) guardrails: LlmGuardrails,
 }
 
@@ -140,6 +141,8 @@ impl StartupConfig {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        let onboard_allow_hosts =
+            crate::integrations::Allowlist::parse(get("HUSK_ONBOARD_ALLOW_HOSTS").as_deref());
         let guardrails = LlmGuardrails::from_env(&get);
 
         Ok(Self {
@@ -160,6 +163,7 @@ impl StartupConfig {
             state_path,
             webhook_addr,
             manifests_dir,
+            onboard_allow_hosts,
             guardrails,
         })
     }
