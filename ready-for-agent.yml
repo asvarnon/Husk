@@ -1,0 +1,31 @@
+name: Trigger ready-for-agent routine
+
+on:
+  issues:
+    types: [labeled]
+
+jobs:
+  notify:
+    if: github.event.label.name == 'ready-for-agent'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Grok Bot webhook
+        env:
+          WEBHOOK_URL: ${{ secrets.GROK_WEBHOOK_URL }}
+          WEBHOOK_KEY: ${{ secrets.GROK_WEBHOOK_KEY }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          payload=$(jq -n \
+            --arg action "labeled" \
+            --arg label "ready-for-agent" \
+            --arg repo "$REPO_NAME" \
+            --argjson number "$ISSUE_NUMBER" \
+            --arg title "$ISSUE_TITLE" \
+            '{action: $action, label: {name: $label}, repository: {full_name: $repo}, issue: {number: $number, title: $title}}')
+          curl --fail-with-body -sS -X POST "$WEBHOOK_URL" \
+            -H "Authorization: Bearer $WEBHOOK_KEY" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: issues" \
+            -d "$payload"
