@@ -21,6 +21,13 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   restart. Command replies and logs do not include secret values.
 - `HUSK_MANIFESTS_DIR` and `husk --check-manifests` still load and validate
   catalog, extra-dir, and onboarded manifests with the same schema.
+- Re-running `/integrations install` for an already installed catalog entry
+  tells the admin to run `/integrate enable` when the integration is still
+  disabled or missing required secrets or config. `/integrations onboard`
+  defers the interaction and downloads the attachment with a 15-second
+  timeout. Onboarded `base_url` checks fail closed on DNS errors unless the
+  host is allowlisted, and outbound calls re-validate and pin resolved
+  addresses with redirects still disabled.
 
 ### Fixed
 - Restricting a channel to admins only no longer needs an overwrite on an

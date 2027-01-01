@@ -4,8 +4,11 @@
 //! uploads are not, so private, loopback, link-local, and metadata targets are
 //! rejected unless the host allowlists them.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 use url::Url;
+
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hosts and CIDRs from `HUSK_ONBOARD_ALLOW_HOSTS`. Empty means no exceptions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,16 +133,56 @@ pub fn check_resolved_addrs(host: &str, ips: &[IpAddr], allow: &Allowlist) -> Re
     Ok(())
 }
 
-pub fn hostname_needs_resolution(raw: &str, allow: &Allowlist) -> Option<String> {
-    let url = Url::parse(raw).ok()?;
-    let host = url.host_str()?;
-    if allow.allows_host(host) || parse_host_ip(host).is_some() {
-        return None;
+/// Literal checks, then DNS. Lookup failure is rejected unless the host is
+/// allowlisted. Returns the addresses the caller may pin.
+pub async fn validate_onboard_base_url(
+    raw: &str,
+    allow: &Allowlist,
+) -> Result<Vec<IpAddr>, String> {
+    check_onboard_base_url(raw, allow)?;
+    let url = Url::parse(raw).map_err(|err| format!("base_url: {err}"))?;
+    let Some(host) = url.host_str() else {
+        return Err("base_url has no host".into());
+    };
+    if let Some(ip) = parse_host_ip(host) {
+        return Ok(vec![canonical_ip(ip)]);
     }
-    if blocked_hostname_reason(host).is_some() {
-        return None;
+    let ips = match lookup_ips(host).await {
+        Ok(ips) => ips,
+        Err(_) => {
+            if allow.allows_host(host) {
+                return Ok(Vec::new());
+            }
+            return Err("base_url host did not resolve".into());
+        }
+    };
+    if ips.is_empty() {
+        if allow.allows_host(host) {
+            return Ok(Vec::new());
+        }
+        return Err("base_url host did not resolve".into());
     }
-    Some(host.to_string())
+    check_resolved_addrs(host, &ips, allow)?;
+    Ok(ips)
+}
+
+pub fn pin_addrs(port: u16, ips: &[IpAddr]) -> Vec<SocketAddr> {
+    ips.iter()
+        .copied()
+        .map(|ip| SocketAddr::new(canonical_ip(ip), port))
+        .collect()
+}
+
+async fn lookup_ips(host: &str) -> Result<Vec<IpAddr>, ()> {
+    #[cfg(test)]
+    if host == "dns-fail.husk.test" {
+        return Err(());
+    }
+    let lookup = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, 0)))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    Ok(lookup.map(|addr| addr.ip()).collect())
 }
 
 fn parse_host_ip(host: &str) -> Option<IpAddr> {
@@ -318,5 +361,29 @@ mod tests {
         )
         .expect_err("private resolve");
         assert!(err.contains("private"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dns_lookup_failure_fails_closed_unless_allowlisted() {
+        let err = validate_onboard_base_url("https://dns-fail.husk.test/api", &deny())
+            .await
+            .expect_err("dns");
+        assert!(err.contains("did not resolve"), "{err}");
+        let allow = Allowlist::parse(Some("dns-fail.husk.test"));
+        assert!(
+            validate_onboard_base_url("https://dns-fail.husk.test/api", &allow)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolved_public_or_literal_addresses_are_returned_for_pinning() {
+        let ips = validate_onboard_base_url("https://1.1.1.1/api", &deny())
+            .await
+            .expect("literal");
+        assert_eq!(ips, vec!["1.1.1.1".parse::<IpAddr>().expect("ip")]);
+        let pinned = pin_addrs(443, &ips);
+        assert_eq!(pinned[0].port(), 443);
     }
 }

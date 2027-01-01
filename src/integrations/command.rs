@@ -9,6 +9,9 @@ use serenity::all::{
     EditMessage, InputTextStyle, ModalInteraction, Permissions,
 };
 use std::sync::Arc;
+use std::time::Duration;
+
+const ONBOARD_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
 use super::confirm::{
     confirm_id, new_token, token_from_custom_id, PendingRecord, RedisPending, TakeResult,
@@ -305,8 +308,12 @@ async fn install(
         return;
     }
     if data.store.is_installed(guild, &id).await {
+        let needs_setup = install_needs_setup(data, guild, &id).await;
         let _ = cmd
-            .create_response(ctx, ephemeral(format!("`{id}` is already installed.")))
+            .create_response(
+                ctx,
+                ephemeral(super::inspect::already_installed_reply(&id, needs_setup)),
+            )
             .await;
         return;
     }
@@ -410,38 +417,35 @@ async fn onboard(
             .await;
         return;
     }
-    let source = match download_manifest(data, &attachment.url).await {
-        Ok(source) => source,
-        Err(err) => {
-            let _ = cmd.create_response(ctx, ephemeral(err)).await;
-            return;
-        }
-    };
-    match data
-        .registry
-        .onboard_toml(&attachment.filename, &source)
-        .await
-    {
-        Ok(id) => {
-            let _ = cmd
-                .create_response(
-                    ctx,
-                    ephemeral(format!(
-                        "Onboarded `{id}`. It is loaded now; no restart is required."
-                    )),
-                )
-                .await;
-        }
-        Err(err) => {
-            let _ = cmd.create_response(ctx, ephemeral(err)).await;
-        }
+    if cmd.defer_ephemeral(ctx).await.is_err() {
+        return;
     }
+    let outcome = match download_manifest(data, &attachment.url).await {
+        Ok(source) => match data
+            .registry
+            .onboard_toml(&attachment.filename, &source)
+            .await
+        {
+            Ok(id) => format!("Onboarded `{id}`. It is loaded now; no restart is required."),
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+    let _ = cmd
+        .edit_response(
+            ctx,
+            EditInteractionResponse::new()
+                .content(clip_discord(&outcome))
+                .allowed_mentions(no_mentions()),
+        )
+        .await;
 }
 
 async fn download_manifest(data: &BotData, url: &str) -> Result<String, String> {
     let response = data
         .http
         .get(url)
+        .timeout(ONBOARD_DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|_| "Could not download the manifest.".to_string())?;
@@ -533,6 +537,39 @@ fn bool_opt(opts: &[serenity::all::CommandDataOption], name: &str) -> Option<boo
 
 fn find_manifest(data: &BotData, id: &str) -> Option<Arc<Manifest>> {
     data.registry.find(id).map(|item| Arc::new(item.manifest))
+}
+
+async fn install_needs_setup(data: &BotData, guild: u64, id: &str) -> bool {
+    let Some(manifest) = find_manifest(data, id) else {
+        return true;
+    };
+    if !data.store.is_enabled(guild, id).await {
+        return true;
+    }
+    if let Some(name) = manifest.auth.secret.as_deref() {
+        if manifest.auth.kind != super::manifest::AuthKind::None
+            && !data.store.secret_available(guild, &manifest, name).await
+        {
+            return true;
+        }
+    }
+    if let Some(inbound) = &manifest.inbound {
+        if !data
+            .store
+            .secret_available(guild, &manifest, &inbound.secret)
+            .await
+        {
+            return true;
+        }
+    }
+    let overrides = data.store.config_overrides(guild, id).await;
+    let resolved = super::executor::resolve_config(&manifest, guild, &overrides);
+    for (name, decl) in &manifest.config {
+        if decl.required && decl.default_from.is_none() && !resolved.contains_key(name) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn catalog_ready(data: &BotData, guild: u64, id: &str) -> bool {
@@ -760,7 +797,8 @@ async fn set_config(
             .find(&id)
             .is_some_and(|item| item.origin == super::catalog::ManifestOrigin::Onboarded)
         {
-            if let Err(err) = super::ssrf::check_onboard_base_url(value, data.registry.allowlist())
+            if let Err(err) =
+                super::ssrf::validate_onboard_base_url(value, data.registry.allowlist()).await
             {
                 let _ = cmd.create_response(ctx, ephemeral(err)).await;
                 return;
@@ -1518,6 +1556,11 @@ mod tests {
         assert_eq!(applying_text(3), "-# Applying 3 server changes…");
         assert_eq!(applying_step_text(1, 3), "-# Applying 1/3 server changes…");
         assert_eq!(applying_step_text(1, 1), "-# Applying 1 server change…");
+    }
+
+    #[test]
+    fn onboard_download_timeout_is_short() {
+        assert_eq!(ONBOARD_DOWNLOAD_TIMEOUT, Duration::from_secs(15));
     }
 
     #[test]

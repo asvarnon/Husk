@@ -199,6 +199,16 @@ impl CatalogListing {
     }
 }
 
+/// Reply when `/integrations install` is re-run for a catalog entry that is
+/// already present in this guild.
+pub fn already_installed_reply(id: &str, needs_setup: bool) -> String {
+    if needs_setup {
+        format!("`{id}` is already installed — run `/integrate enable` to configure and enable it.")
+    } else {
+        format!("`{id}` is already installed and enabled.")
+    }
+}
+
 pub fn format_catalog(items: &[CatalogListing]) -> String {
     if items.is_empty() {
         return "No curated integrations are available.".into();
@@ -437,6 +447,16 @@ mod tests {
     fn snowflake_detector_flags_raw_ids() {
         assert!(contains_snowflake("channel 123456789012345678"));
         assert!(!contains_snowflake("timeout 10s, output 32768 bytes"));
+    }
+
+    #[test]
+    fn already_installed_reply_points_at_enable_when_setup_is_incomplete() {
+        let hint = already_installed_reply("raidhelper", true);
+        assert!(hint.contains("already installed"), "{hint}");
+        assert!(hint.contains("/integrate enable"), "{hint}");
+        let ready = already_installed_reply("raidhelper", false);
+        assert!(ready.contains("already installed and enabled"), "{ready}");
+        assert!(!ready.contains("/integrate enable"), "{ready}");
     }
 
     #[test]

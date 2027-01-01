@@ -416,6 +416,7 @@ async fn run(config: StartupConfig) -> anyhow::Result<()> {
     }
     let store = integrations::IntegrationStore::open(state_path, secrets_key).await?;
     let executor = Arc::new(integrations::Executor::new()?);
+    executor.bind_registry(registry.clone());
 
     let data = Arc::new(BotData {
         redis: redis_state.clone(),

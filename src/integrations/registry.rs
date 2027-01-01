@@ -11,9 +11,7 @@ use super::catalog::{
 };
 use super::inspect::{format_catalog, CatalogListing};
 use super::manifest::Manifest;
-use super::ssrf::{
-    check_onboard_base_url, check_resolved_addrs, hostname_needs_resolution, Allowlist,
-};
+use super::ssrf::{validate_onboard_base_url, Allowlist};
 use super::store::IntegrationStore;
 
 /// Process-wide manifests plus the onboarded directory used across restarts.
@@ -136,8 +134,7 @@ impl LiveRegistry {
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
-        check_onboard_base_url(&manifest.base_url, &self.allow)?;
-        resolve_and_check(&manifest.base_url, &self.allow).await?;
+        validate_onboard_base_url(&manifest.base_url, &self.allow).await?;
         if self.is_catalog_id(&manifest.id) {
             return Err(format!(
                 "`{}` is a catalog integration. Install it with `/integrations install`.",
@@ -193,23 +190,6 @@ impl LiveRegistry {
             .unwrap_or_else(|poison| poison.into_inner()) = catalog;
         Ok(())
     }
-}
-
-async fn resolve_and_check(base_url: &str, allow: &Allowlist) -> Result<(), String> {
-    let Some(host) = hostname_needs_resolution(base_url, allow) else {
-        return Ok(());
-    };
-    let looked = tokio::net::lookup_host((host.as_str(), 0)).await;
-    let Ok(iter) = looked else {
-        // Literal and hostname blocklists already ran. A temporary DNS miss
-        // does not by itself prove the host is private.
-        return Ok(());
-    };
-    let ips: Vec<_> = iter.map(|addr| addr.ip()).collect();
-    if ips.is_empty() {
-        return Ok(());
-    }
-    check_resolved_addrs(&host, &ips, allow)
 }
 
 fn persist_onboarded(dir: &Path, id: &str, source: &str) -> Result<(), String> {
@@ -365,10 +345,7 @@ include = ["/ok"]
         let registry =
             LiveRegistry::load(None, onboarded.clone(), Allowlist::default()).expect("load");
         let id = registry
-            .onboard_toml(
-                "custom.toml",
-                &demo_toml("custom", "https://example.com/api"),
-            )
+            .onboard_toml("custom.toml", &demo_toml("custom", "https://1.1.1.1/api"))
             .await
             .expect("onboard");
         assert_eq!(id, "custom");
@@ -397,6 +374,17 @@ include = ["/ok"]
         assert!(err.contains("not allowed"), "{err}");
         assert!(!err.contains("super-secret-value"), "{err}");
         assert!(registry.find("leak").is_none());
+        let dns = registry
+            .onboard_toml(
+                "missing.toml",
+                &demo_toml("missinghost", "https://dns-fail.husk.test/api"),
+            )
+            .await
+            .expect_err("dns");
+        assert!(
+            dns.contains("did not resolve") || dns.contains("not allowed"),
+            "{dns}"
+        );
 
         let allow = Allowlist::parse(Some("127.0.0.1"));
         let allowed = LiveRegistry::load(None, dir.join("allowed"), allow).expect("allow");
