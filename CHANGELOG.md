@@ -27,6 +27,22 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   requires the `@everyone` role id when `@everyone` is a valid target.
 
 ### Added
+- Raid-Helper `get_roster` returns the signup list for one raid, and
+  `get_event` now includes roster user ids, roles, and status. Inbound
+  webhooks still post to the channel bound to that guild's route token.
+- A built-in game-server bridge manifest exposes `status`, `tps`, and
+  `players` as Read tools and `whitelist` plus `admin_command` as
+  ConfirmWrite tools. The bridge URL and bearer token come from
+  `/integrate config`, `/integrate enable`, `HUSK_GAMESERVER_URL`, or
+  `HUSK_GAMESERVER_TOKEN`. Unauthorized members cannot run the writes, and
+  Cancel performs no upstream call.
+- Manifests may declare `allow_http`, `HUSK_*` env fallbacks for secrets
+  and config, and required config keys. `/integrate config` stores a
+  non-secret value. `/integrations` marks a missing required key as
+  misconfigured.
+- `docs/mcp-client-evaluation.md` recommends against a Streamable HTTP MCP
+  client for v0.8 and records the discovery, access-tier, timeout, and
+  maintenance tradeoffs.
 - Startup and `husk --check-manifests` share one strict manifest validator.
   Unknown fields, invalid access tiers, timeout and output-cap bounds,
   duplicate ids, and tool-name conflicts are rejected with diagnostics that

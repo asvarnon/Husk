@@ -210,7 +210,7 @@ async fn receive(
     }
     let secret = match state
         .store
-        .reveal_secret(guild_id, &integration, &inbound.secret)
+        .reveal_secret_or_env(guild_id, manifest, &inbound.secret)
         .await
     {
         Ok(Some(secret)) => secret,

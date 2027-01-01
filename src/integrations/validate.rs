@@ -36,9 +36,10 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
             "output_max_bytes must be between 1 and {MAX_OUTPUT_MAX_BYTES}"
         ));
     }
-    if let Err(e) = validate_base_url(&manifest.base_url) {
+    if let Err(e) = validate_base_url(&manifest.base_url, manifest.allow_http) {
         errors.push(e);
     }
+    errors.extend(validate_secret_and_config_env(manifest));
     if let Err(e) = validate_auth(manifest) {
         errors.push(e);
     }
@@ -70,10 +71,15 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     }
 }
 
-fn validate_base_url(raw: &str) -> Result<(), String> {
+pub fn validate_base_url(raw: &str, allow_http: bool) -> Result<(), String> {
     let url = Url::parse(raw).map_err(|e| format!("base_url: {e}"))?;
-    if url.scheme() != "https" {
-        return Err("base_url must be https".into());
+    let scheme_ok = url.scheme() == "https" || (allow_http && url.scheme() == "http");
+    if !scheme_ok {
+        return Err(if allow_http {
+            "base_url must be http or https".into()
+        } else {
+            "base_url must be https".into()
+        });
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("base_url must not contain userinfo".into());
@@ -88,6 +94,55 @@ fn validate_base_url(raw: &str) -> Result<(), String> {
         return Err("base_url must not contain placeholders".into());
     }
     Ok(())
+}
+
+fn valid_husk_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('H'))
+        && name.starts_with("HUSK_")
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn validate_secret_and_config_env(manifest: &Manifest) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (name, decl) in &manifest.secrets {
+        if let Some(env) = &decl.env {
+            if !valid_husk_env_name(env) {
+                errors.push(format!(
+                    "secret '{name}' env must be a HUSK_ environment variable name"
+                ));
+            }
+        }
+    }
+    for (name, decl) in &manifest.config {
+        if let Some(env) = &decl.env {
+            if !valid_husk_env_name(env) {
+                errors.push(format!(
+                    "config '{name}' env must be a HUSK_ environment variable name"
+                ));
+            }
+        }
+        if decl.default_from.is_some() && decl.env.is_some() {
+            errors.push(format!(
+                "config '{name}' cannot set both default_from and env"
+            ));
+        }
+    }
+    errors
+}
+
+/// Read a `HUSK_*` variable. Empty values are treated as unset.
+pub fn env_value(name: &str) -> Option<String> {
+    if !valid_husk_env_name(name) {
+        return None;
+    }
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn validate_auth(manifest: &Manifest) -> Result<(), String> {
@@ -555,15 +610,30 @@ pub fn reserved_tool_name(name: &str) -> bool {
 
 #[cfg(test)]
 pub fn load_builtin() -> Result<Vec<Manifest>, String> {
-    let sources = [(
-        "raidhelper.toml",
-        include_str!("../../manifests/raidhelper.toml"),
-    )];
+    let sources = [
+        (
+            "raidhelper.toml",
+            include_str!("../../manifests/raidhelper.toml"),
+        ),
+        (
+            "gameserver.toml",
+            include_str!("../../manifests/gameserver.toml"),
+        ),
+    ];
     let mut out = Vec::new();
     for (name, source) in sources {
         out.push(load_toml(source).map_err(|e| format!("{name}: {e}"))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub fn load_builtin_id(id: &str) -> Manifest {
+    load_builtin()
+        .expect("built-in manifests")
+        .into_iter()
+        .find(|manifest| manifest.id == id)
+        .unwrap_or_else(|| panic!("missing built-in {id}"))
 }
 
 /// Permissions an op requires. Missing `requires` uses a fail-closed default.
@@ -611,12 +681,22 @@ mod tests {
 
     #[test]
     fn builtin_raidhelper_loads() {
-        let manifests = load_builtin().expect("raidhelper manifest");
-        assert_eq!(manifests.len(), 1);
+        let manifests = load_builtin().expect("built-in manifests");
+        assert_eq!(manifests.len(), 2);
         assert_eq!(manifests[0].id, "raidhelper");
         assert!(manifests[0].ops.contains_key("get_event"));
+        assert!(manifests[0].ops.contains_key("get_roster"));
         assert!(manifests[0].ops.contains_key("list_events"));
         assert!(manifests[0].ops.contains_key("add_signup"));
+        assert_eq!(manifests[1].id, "gameserver");
+        assert_eq!(manifests[1].ops["status"].access, Access::Read);
+        assert_eq!(manifests[1].ops["tps"].access, Access::Read);
+        assert_eq!(manifests[1].ops["players"].access, Access::Read);
+        assert_eq!(manifests[1].ops["whitelist"].access, Access::ConfirmWrite);
+        assert_eq!(
+            manifests[1].ops["admin_command"].access,
+            Access::ConfirmWrite
+        );
     }
 
     #[test]
@@ -902,6 +982,7 @@ include = ["/ok"]
     fn builtin_raidhelper_uses_three_tier_access() {
         let manifests = load_builtin().expect("raidhelper manifest");
         assert_eq!(manifests[0].ops["get_event"].access, Access::Read);
+        assert_eq!(manifests[0].ops["get_roster"].access, Access::Read);
         assert_eq!(manifests[0].ops["list_events"].access, Access::Read);
         assert_eq!(manifests[0].ops["add_signup"].access, Access::ConfirmWrite);
         assert!(manifests[0].ops["add_signup"].preview.is_some());

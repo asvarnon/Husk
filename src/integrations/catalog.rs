@@ -10,8 +10,20 @@ use super::manifest::Manifest;
 use super::validate::{load_json, load_toml, reserved_tool_name};
 
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-const BUILTIN_FILE: &str = "raidhelper.toml";
-const BUILTIN_SOURCE: &str = include_str!("../../manifests/raidhelper.toml");
+const BUILTIN_MANIFESTS: &[(&str, &str)] = &[
+    (
+        "raidhelper.toml",
+        include_str!("../../manifests/raidhelper.toml"),
+    ),
+    (
+        "gameserver.toml",
+        include_str!("../../manifests/gameserver.toml"),
+    ),
+];
+
+fn is_builtin_file(file: &str) -> bool {
+    BUILTIN_MANIFESTS.iter().any(|(name, _)| *name == file)
+}
 
 /// One successfully loaded manifest and the file it came from.
 #[derive(Debug, Clone)]
@@ -65,19 +77,21 @@ pub struct CheckReport {
 /// Built-in manifests only. A bad built-in is an error: the process must not boot.
 pub fn load_builtin_catalog() -> Result<Catalog, String> {
     let mut catalog = Catalog::default();
-    match load_source(BUILTIN_FILE, BUILTIN_SOURCE) {
-        Ok(manifest) => catalog.loaded.push(LoadedManifest {
-            file: BUILTIN_FILE.into(),
-            manifest,
-        }),
-        Err(failed) => {
-            let text = failed
-                .diagnostics
-                .iter()
-                .map(Diagnostic::render)
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(text);
+    for (file, source) in BUILTIN_MANIFESTS {
+        match load_source(file, source) {
+            Ok(manifest) => catalog.loaded.push(LoadedManifest {
+                file: (*file).into(),
+                manifest,
+            }),
+            Err(failed) => {
+                let text = failed
+                    .diagnostics
+                    .iter()
+                    .map(Diagnostic::render)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(text);
+            }
         }
     }
     apply_cross_checks(&mut catalog);
@@ -103,7 +117,11 @@ pub fn load_startup(extra_dir: Option<&Path>) -> Result<Catalog, String> {
     apply_cross_checks(&mut catalog);
     // Cross-check failures on extra files stay in `failed`. A built-in that
     // loses a conflict is a process error: the compiled-in set must stay valid.
-    if catalog.failed.iter().any(|item| item.file == BUILTIN_FILE) {
+    if catalog
+        .failed
+        .iter()
+        .any(|item| is_builtin_file(&item.file))
+    {
         let text = catalog
             .diagnostics()
             .iter()
@@ -273,7 +291,7 @@ fn merge_file(catalog: &mut Catalog, path: &Path, _mode: ExtraMode) {
                 .iter()
                 .position(|item| item.manifest.id == manifest.id)
             {
-                if catalog.loaded[index].file == BUILTIN_FILE {
+                if is_builtin_file(&catalog.loaded[index].file) {
                     // A directory copy of a built-in id replaces the compiled-in
                     // manifest so operators can change it without a rebuild.
                     catalog.loaded[index] = LoadedManifest { file, manifest };
@@ -491,8 +509,9 @@ include = ["/ok"]
     #[test]
     fn builtin_catalog_loads_raidhelper() {
         let catalog = load_builtin_catalog().expect("builtin");
-        assert_eq!(catalog.loaded.len(), 1);
+        assert_eq!(catalog.loaded.len(), 2);
         assert_eq!(catalog.loaded[0].manifest.id, "raidhelper");
+        assert_eq!(catalog.loaded[1].manifest.id, "gameserver");
         assert!(catalog.ok());
     }
 
@@ -507,6 +526,7 @@ include = ["/ok"]
             .map(|item| item.manifest.id.as_str())
             .collect();
         assert!(ids.contains(&"raidhelper"), "{ids:?}");
+        assert!(ids.contains(&"gameserver"), "{ids:?}");
         assert!(ids.contains(&"demo"), "{ids:?}");
     }
 
@@ -655,6 +675,23 @@ include = ["/ok"]
             report
                 .text
                 .contains("raidhelper__add_signup (confirm_write)"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.contains("raidhelper__get_roster (read)"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.contains("gameserver__status (read)"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report
+                .text
+                .contains("gameserver__admin_command (confirm_write)"),
             "{}",
             report.text
         );

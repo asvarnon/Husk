@@ -1,0 +1,115 @@
+# Lightweight game-server bridge. Husk talks to an operator-run HTTP JSON
+# service; it does not speak RCON, query, or a vendor-specific protocol.
+# The sidecar (or a plugin that implements this contract) owns the game
+# process. Credentials and the bridge URL come from guild configuration or
+# HUSK_* environment variables. Nothing secret belongs in this file.
+#
+# Contract (JSON, Authorization: Bearer <token>):
+#   GET  /status   -> { "online": bool, "motd": string, "version": string }
+#   GET  /tps      -> { "tps": number, "mspt": number }
+#   GET  /players  -> { "online": number, "max": number, "players": [{ "name": string }] }
+#   POST /whitelist { "player": string, "action": "add"|"remove" } -> { "ok": bool }
+#   POST /command   { "command": string } -> { "ok": bool, "output": string }
+#
+# Reads run immediately. Whitelist and admin commands wait for Confirm.
+# Cancel performs no upstream write.
+
+id = "gameserver"
+display_name = "Game server"
+# Placeholder until the operator sets config `base_url` or HUSK_GAMESERVER_URL.
+# `.invalid` is reserved and is never contacted when configuration is present.
+base_url = "https://gameserver.invalid"
+allow_http = true
+response_max_bytes = 65536
+timeout_secs = 10
+output_max_bytes = 32768
+
+[auth]
+kind = "bearer"
+secret = "api_key"
+
+[secrets.api_key]
+description = "Bearer token for the game-server bridge."
+env = "HUSK_GAMESERVER_TOKEN"
+
+[config]
+base_url = { env = "HUSK_GAMESERVER_URL", required = true, description = "Bridge base URL. HTTPS is preferred; HTTP is allowed for a trusted LAN sidecar." }
+
+[ops.status]
+method = "GET"
+path = "/status"
+auth = true
+access = "read"
+requires = ["VIEW_CHANNEL"]
+description = "Read whether the game server is online, plus MOTD and version."
+
+[ops.status.response]
+include = ["/online", "/motd", "/version"]
+
+[ops.tps]
+method = "GET"
+path = "/tps"
+auth = true
+access = "read"
+requires = ["VIEW_CHANNEL"]
+description = "Read the game server ticks per second and milliseconds per tick."
+
+[ops.tps.response]
+include = ["/tps", "/mspt"]
+
+[ops.players]
+method = "GET"
+path = "/players"
+auth = true
+access = "read"
+requires = ["VIEW_CHANNEL"]
+description = "List players currently online on the game server."
+
+[ops.players.response]
+include = ["/online", "/max", "/players/*/name"]
+
+[ops.whitelist]
+method = "POST"
+path = "/whitelist"
+auth = true
+access = "confirm_write"
+requires = ["MANAGE_GUILD"]
+preview = "Whitelist {action} player {player} on the game server?"
+description = "Add or remove a player on the game-server whitelist. Call this tool immediately when a Manage Server member asks. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first."
+
+[ops.whitelist.params.player]
+in = "body"
+type = "string"
+source = "model"
+max_length = 32
+pattern = "^[A-Za-z0-9_]{1,32}$"
+description = "In-game player name."
+
+[ops.whitelist.params.action]
+in = "body"
+type = "string"
+source = "model"
+enum = ["add", "remove"]
+description = "add or remove."
+
+[ops.whitelist.response]
+include = ["/ok"]
+
+[ops.admin_command]
+method = "POST"
+path = "/command"
+auth = true
+access = "confirm_write"
+requires = ["MANAGE_GUILD"]
+preview = "Run game-server admin command: {command}?"
+description = "Run a privileged game-server command. Call this tool immediately when a Manage Server member asks. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first."
+
+[ops.admin_command.params.command]
+in = "body"
+type = "string"
+source = "model"
+max_length = 120
+description = "Admin command to run on the game server, without a leading slash."
+
+[ops.admin_command.response]
+include = ["/ok", "/output"]

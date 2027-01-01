@@ -55,15 +55,17 @@ pub fn integration_client(https_only: bool) -> Result<reqwest::Client, reqwest::
 }
 
 pub struct Executor {
-    client: reqwest::Client,
-    /// Test-only. Production is https and the fixed manifest host.
+    https_client: reqwest::Client,
+    http_client: reqwest::Client,
+    /// Test-only. Production is https unless the manifest sets `allow_http`.
     allow_http: bool,
 }
 
 impl Executor {
     pub fn new() -> Result<Self, reqwest::Error> {
         Ok(Self {
-            client: integration_client(true)?,
+            https_client: integration_client(true)?,
+            http_client: integration_client(false)?,
             allow_http: false,
         })
     }
@@ -72,21 +74,62 @@ impl Executor {
     #[cfg(test)]
     pub fn for_tests() -> Self {
         Self {
-            client: integration_client(false).expect("integration HTTP client"),
+            https_client: integration_client(false).expect("integration HTTP client"),
+            http_client: integration_client(false).expect("integration HTTP client"),
             allow_http: true,
         }
     }
 
     #[cfg(test)]
     pub fn client(&self) -> &reqwest::Client {
-        &self.client
+        &self.http_client
     }
+
+    fn http_allowed(&self, manifest: &Manifest) -> bool {
+        self.allow_http || manifest.allow_http
+    }
+
+    fn client_for(&self, url: &reqwest::Url) -> &reqwest::Client {
+        if url.scheme() == "http" {
+            &self.http_client
+        } else {
+            &self.https_client
+        }
+    }
+}
+
+/// Manifest `base_url`, or a guild/env override when the manifest declares `config.base_url`.
+pub fn effective_base_url(
+    manifest: &Manifest,
+    config: &BTreeMap<String, String>,
+) -> Result<String, ExecError> {
+    if let Some(decl) = manifest.config.get("base_url") {
+        if decl.required && !config.contains_key("base_url") {
+            return Err(ExecError::Failed(
+                "error: config 'base_url' is not set".into(),
+            ));
+        }
+    }
+    let raw = if manifest.config.contains_key("base_url") {
+        config
+            .get("base_url")
+            .map(String::as_str)
+            .unwrap_or(manifest.base_url.as_str())
+    } else {
+        manifest.base_url.as_str()
+    };
+    // Accept http or https here. `build_url` rejects HTTP unless the manifest
+    // sets `allow_http` or the test executor is talking to a local stub.
+    crate::integrations::validate::validate_base_url(raw, true)
+        .map_err(|err| ExecError::Failed(format!("error: {err}")))?;
+    Ok(raw.to_string())
 }
 
 pub struct Prepared {
     pub summary: String,
     pub params: BTreeMap<String, Value>,
     pub config: BTreeMap<String, String>,
+    pub base_url: String,
 }
 
 /// Validate, authorize, and bind. Does not perform HTTP.
@@ -137,10 +180,12 @@ pub fn prepare(
     let config = resolve_config(manifest, guild_id, config_overrides);
     let params = bind_params(op, args, cx.invoker_id.get(), guild_id, &config)?;
     let summary = summarize(manifest, op_name, &params);
+    let base_url = effective_base_url(manifest, &config)?;
     Ok(Prepared {
         summary,
         params,
         config,
+        base_url,
     })
 }
 
@@ -174,6 +219,10 @@ pub fn resolve_config(
             out.insert(name.clone(), value.clone());
         } else if decl.default_from == Some(DefaultFrom::GuildId) {
             out.insert(name.clone(), guild_id.to_string());
+        } else if let Some(env) = decl.env.as_deref() {
+            if let Some(value) = crate::integrations::validate::env_value(env) {
+                out.insert(name.clone(), value);
+            }
         }
     }
     out
@@ -532,7 +581,14 @@ impl Executor {
             .op(op_name)
             .ok_or_else(|| ExecError::Failed("unknown op".into()))?;
         let value = self
-            .request(manifest, op, &prepared.params, secret, cx)
+            .request(
+                manifest,
+                op,
+                &prepared.params,
+                secret,
+                cx,
+                &prepared.base_url,
+            )
             .await?;
         self.finish_read(manifest, op_name, op, &prepared.config, cx, value)
             .await
@@ -617,7 +673,14 @@ impl Executor {
         self.run_preflight(manifest, op, prepared, cx, secret)
             .await?;
         let value = self
-            .request(manifest, op, &prepared.params, secret, cx)
+            .request(
+                manifest,
+                op,
+                &prepared.params,
+                secret,
+                cx,
+                &prepared.base_url,
+            )
             .await?;
         let projected = project(&value, &op.response.include);
         Ok(labeled_for_model(manifest, op_name, op, &projected))
@@ -638,7 +701,14 @@ impl Executor {
             .op(pre_name)
             .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
         let pre_value = self
-            .request(manifest, pre, &prepared.params, secret, cx)
+            .request(
+                manifest,
+                pre,
+                &prepared.params,
+                secret,
+                cx,
+                &prepared.base_url,
+            )
             .await?;
         let env = GuardEnv {
             response: &pre_value,
@@ -702,12 +772,13 @@ impl Executor {
             ));
         }
         let config = resolve_config(manifest, action.guild_id, overrides);
+        let base_url = effective_base_url(manifest, &config)?;
         if let Some(pre_name) = &op.preflight {
             let pre = manifest
                 .op(pre_name)
                 .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
             let pre_value = self
-                .request(manifest, pre, &action.params, secret, cx)
+                .request(manifest, pre, &action.params, secret, cx, &base_url)
                 .await?;
             let env = GuardEnv {
                 response: &pre_value,
@@ -722,7 +793,7 @@ impl Executor {
                 .map_err(ExecError::Denied)?;
         }
         let value = self
-            .request(manifest, op, &action.params, secret, cx)
+            .request(manifest, op, &action.params, secret, cx, &base_url)
             .await?;
         let projected = project(&value, &op.response.include);
         Ok(labeled_for_model(manifest, &action.op_name, op, &projected))
@@ -735,6 +806,7 @@ impl Executor {
         params: &BTreeMap<String, Value>,
         secret: Option<&str>,
         cx: &ToolContext,
+        base_url: &str,
     ) -> Result<Value, ExecError> {
         if cx.turn.is_unavailable(&manifest.id) {
             return Err(ExecError::Failed(format!(
@@ -743,15 +815,13 @@ impl Executor {
             )));
         }
         let timeout = effective_timeout(manifest.timeout_for(op), cx.turn.remaining())?;
-        let url = build_url(
-            &manifest.base_url,
-            &op.path,
-            params,
-            &op.params,
-            self.allow_http,
-        )?;
+        let allow_http = self.http_allowed(manifest);
+        let url = build_url(base_url, &op.path, params, &op.params, allow_http)?;
         let use_auth = op.auth.unwrap_or(manifest.auth.kind != AuthKind::None);
-        let mut req = self.client.request(method(op.method), url).timeout(timeout);
+        let mut req = self
+            .client_for(&url)
+            .request(method(op.method), url)
+            .timeout(timeout);
         if matches!(op.method, Method::Post | Method::Put | Method::Patch) {
             req = req.json(&body_json(params, &op.params));
         }
@@ -827,7 +897,7 @@ mod tests {
     use std::sync::Arc;
 
     fn manifest() -> Manifest {
-        super::super::validate::load_builtin().unwrap().remove(0)
+        super::super::validate::load_builtin_id("raidhelper")
     }
 
     fn cx(perms: Permissions) -> ToolContext {
@@ -944,6 +1014,7 @@ mod tests {
             summary: String::new(),
             params,
             config,
+            base_url: manifest.base_url.clone(),
         };
         let err = exec
             .execute_read(&manifest, "get_event", &prepared, &context, None)
@@ -1066,6 +1137,7 @@ include = ["/ok"]
             summary: summarize(manifest, op_name, &params),
             params,
             config,
+            base_url: manifest.base_url.clone(),
         }
     }
 

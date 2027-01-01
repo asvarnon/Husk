@@ -224,7 +224,7 @@ impl ManifestTool {
         };
         match self
             .store
-            .reveal_secret(guild, &self.manifest.id, name)
+            .reveal_secret_or_env(guild, &self.manifest, name)
             .await
         {
             Ok(Some(value)) => Ok(Some(value)),
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn definition_exposes_only_model_params() {
-        let manifest = super::super::validate::load_builtin().unwrap().remove(0);
+        let manifest = super::super::validate::load_builtin_id("raidhelper");
         let manifest = Arc::new(manifest);
         let tool = ManifestTool {
             llm_name: manifest.tool_name("add_signup"),
@@ -281,7 +281,7 @@ mod tests {
 
     #[tokio::test]
     async fn hidden_tool_is_still_refused() {
-        let manifest = Arc::new(super::super::validate::load_builtin().unwrap().remove(0));
+        let manifest = Arc::new(super::super::validate::load_builtin_id("raidhelper"));
         let tool = ManifestTool {
             llm_name: manifest.tool_name("get_event"),
             op_name: "get_event".into(),

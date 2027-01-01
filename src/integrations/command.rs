@@ -84,6 +84,22 @@ pub fn integrate_command() -> CreateCommand {
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::SubCommand,
+                "config",
+                "Set a non-secret integration config value",
+            )
+            .add_sub_option(integration_option(true))
+            .add_sub_option(
+                CreateCommandOption::new(CommandOptionType::String, "key", "Config key")
+                    .required(true),
+            )
+            .add_sub_option(
+                CreateCommandOption::new(CommandOptionType::String, "value", "Config value")
+                    .required(true),
+            ),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
                 "webhook",
                 "Create a one-time webhook URL for one event",
             )
@@ -154,13 +170,26 @@ pub async fn handle_integrations(ctx: &Context, data: &BotData, cmd: &CommandInt
     });
     let mut states = Vec::new();
     for manifest in &data.manifests {
+        let stored_secrets = data.store.stored_secret_names(guild, &manifest.id).await;
+        let mut available_secrets = stored_secrets.clone();
+        for name in manifest.secrets.keys() {
+            if data.store.secret_available(guild, manifest, name).await
+                && !available_secrets.iter().any(|stored| stored == name)
+            {
+                available_secrets.push(name.clone());
+            }
+        }
+        let overrides = data.store.config_overrides(guild, &manifest.id).await;
+        let resolved = super::executor::resolve_config(manifest, guild, &overrides);
         states.push((
             manifest.id.clone(),
             super::inspect::GuildIntegrationState {
                 enabled: data.store.is_enabled(guild, &manifest.id).await,
                 disabled_ops: data.store.disabled_ops(guild, &manifest.id).await,
-                stored_secrets: data.store.stored_secret_names(guild, &manifest.id).await,
+                stored_secrets,
                 secrets_key_present: data.store.has_key(),
+                available_secrets,
+                present_config: resolved.keys().cloned().collect(),
             },
         ));
     }
@@ -208,6 +237,7 @@ pub async fn handle_integrate(ctx: &Context, data: &BotData, cmd: &CommandIntera
         "enable" => enable(ctx, data, cmd, opts, guild).await,
         "disable" => disable(ctx, data, cmd, opts, guild).await,
         "op" => set_op(ctx, data, cmd, opts, guild).await,
+        "config" => set_config(ctx, data, cmd, opts, guild).await,
         "webhook" => webhook(ctx, data, cmd, opts, guild).await,
         _ => {
             let _ = cmd
@@ -397,6 +427,60 @@ async fn set_op(
     let word = if enabled { "enabled" } else { "disabled" };
     let _ = cmd
         .create_response(ctx, ephemeral(format!("`{id}__{op}` is {word}.")))
+        .await;
+}
+
+async fn set_config(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+    guild: u64,
+) {
+    let Some(id) = string_opt(opts, "integration") else {
+        return;
+    };
+    let Some(key) = string_opt(opts, "key") else {
+        return;
+    };
+    let Some(value) = string_opt(opts, "value") else {
+        return;
+    };
+    let Some(manifest) = find_manifest(data, &id) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    };
+    if !manifest.config.contains_key(&key) {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown config key."))
+            .await;
+        return;
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Config value is empty."))
+            .await;
+        return;
+    }
+    if key == "base_url" {
+        if let Err(err) =
+            crate::integrations::validate::validate_base_url(value, manifest.allow_http)
+        {
+            let _ = cmd.create_response(ctx, ephemeral(err)).await;
+            return;
+        }
+    }
+    if let Err(err) = data.store.set_config(guild, &id, &key, value).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+            .await;
+        return;
+    }
+    let _ = cmd
+        .create_response(ctx, ephemeral(format!("Saved `{id}` config `{key}`.")))
         .await;
 }
 
@@ -861,7 +945,7 @@ async fn confirm_integration(
         if let Some(name) = &secret_name {
             secret = data
                 .store
-                .reveal_secret(guild_id.get(), &manifest.id, name)
+                .reveal_secret_or_env(guild_id.get(), manifest, name)
                 .await
                 .ok()
                 .flatten();
