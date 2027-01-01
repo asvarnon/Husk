@@ -82,13 +82,15 @@ pub struct BotData {
     pub lexicon_path: Option<PathBuf>,
     /// Live scorer — swapped in-place after every `/lexicon` write; no restart needed.
     pub live_scorer: Arc<RwLock<Option<ConfigLexiconScorer>>>,
-    pub manifests: Vec<Arc<Manifest>>,
-    /// Source file for each loaded manifest, same order as `manifests`.
-    pub manifest_files: Vec<String>,
-    /// Extra manifests that failed validation. Built-ins never land here.
-    pub manifest_errors: Vec<crate::integrations::catalog::FailedManifest>,
+    pub registry: Arc<crate::integrations::LiveRegistry>,
     pub executor: Arc<crate::integrations::Executor>,
     pub store: Arc<crate::integrations::IntegrationStore>,
+}
+
+impl BotData {
+    pub async fn guild_manifests(&self, guild: u64) -> Vec<Arc<Manifest>> {
+        self.registry.manifests_for_guild(&self.store, guild).await
+    }
 }
 
 pub struct Handler {
@@ -264,6 +266,10 @@ impl Handler {
         // that guard the live conversation must see the thread Husk is answering
         // in, including a thread just created for this channel mention.
         bind_conversation_thread(&mut tool_cx, thread_channel_id);
+        let manifests = self
+            .data
+            .guild_manifests(msg.guild_id.map(|id| id.get()).unwrap_or(0))
+            .await;
         let tools = integrations::tools_for(
             &tool_cx,
             self.data.searxng_url.as_deref(),
@@ -271,7 +277,7 @@ impl Handler {
                 client: self.data.fetch_client.clone(),
                 max_chars: self.data.fetch_max_chars,
             }),
-            &self.data.manifests,
+            &manifests,
             &self.data.executor,
             &self.data.store,
             crate::discord_admin::AdminDeps {

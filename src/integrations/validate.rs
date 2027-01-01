@@ -23,6 +23,13 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.display_name.trim().is_empty() {
         errors.push("display_name is empty".into());
     }
+    if let Some(description) = &manifest.description {
+        if description.trim().is_empty() {
+            errors.push("description is empty".into());
+        } else if description.chars().count() > 240 {
+            errors.push("description is too long".into());
+        }
+    }
     if manifest.response_max_bytes == 0 || manifest.response_max_bytes > 1_048_576 {
         errors.push("response_max_bytes must be between 1 and 1048576".into());
     }

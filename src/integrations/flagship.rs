@@ -437,9 +437,13 @@ async fn raidhelper_webhook_posts_to_the_correct_guild_channel() {
     let poster = Arc::new(Rec {
         posts: Mutex::new(Vec::new()),
     });
-    let manifests = Arc::new(super::validate::load_builtin().unwrap());
+    let registry = crate::integrations::LiveRegistry::from_catalog(
+        super::catalog::load_builtin_catalog().unwrap(),
+        std::path::PathBuf::from("husk-onboarded-test"),
+        crate::integrations::Allowlist::default(),
+    );
     let state = Arc::new(HookState {
-        manifests,
+        registry,
         store,
         dedupe: Arc::new(MemoryDedupe::new()),
         per_token: Arc::new(WindowLimiter::new(30, Duration::from_secs(60))),

@@ -47,6 +47,10 @@ struct EncryptedSecret {
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct GuildIntegration {
     enabled: bool,
+    /// Catalog install flag. Absent on legacy rows that were enabled before
+    /// the catalog existed; those rows still count as installed.
+    #[serde(default)]
+    installed: bool,
     #[serde(default)]
     disabled_ops: BTreeSet<String>,
     #[serde(default)]
@@ -55,6 +59,17 @@ struct GuildIntegration {
     secrets: BTreeMap<String, EncryptedSecret>,
     #[serde(default)]
     webhooks: Vec<WebhookRoute>,
+}
+
+impl GuildIntegration {
+    fn counts_as_installed(&self) -> bool {
+        self.installed
+            || self.enabled
+            || !self.disabled_ops.is_empty()
+            || !self.config.is_empty()
+            || !self.secrets.is_empty()
+            || !self.webhooks.is_empty()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +143,41 @@ impl IntegrationStore {
             .and_then(|g| g.get(integration))
             .map(|row| row.enabled)
             .unwrap_or(false)
+    }
+
+    /// True when this guild installed a catalog integration, or a legacy row
+    /// already has enablement, secrets, config, or webhooks.
+    pub async fn is_installed(&self, guild: u64, integration: &str) -> bool {
+        let disk = self.inner.lock().await;
+        disk.guilds
+            .get(&guild.to_string())
+            .and_then(|g| g.get(integration))
+            .map(GuildIntegration::counts_as_installed)
+            .unwrap_or(false)
+    }
+
+    pub async fn set_installed(&self, guild: u64, integration: &str) -> Result<(), StoreError> {
+        let mut disk = self.inner.lock().await;
+        disk.guilds
+            .entry(guild.to_string())
+            .or_default()
+            .entry(integration.to_string())
+            .or_default()
+            .installed = true;
+        self.persist(&disk)
+    }
+
+    /// Drop this guild's row for one integration: enablement, ops, config,
+    /// secrets, and webhooks. Other guilds are unchanged.
+    pub async fn uninstall(&self, guild: u64, integration: &str) -> Result<(), StoreError> {
+        let mut disk = self.inner.lock().await;
+        if let Some(rows) = disk.guilds.get_mut(&guild.to_string()) {
+            rows.remove(integration);
+            if rows.is_empty() {
+                disk.guilds.remove(&guild.to_string());
+            }
+        }
+        self.persist(&disk)
     }
 
     pub async fn op_enabled(&self, guild: u64, integration: &str, op: &str) -> bool {
@@ -526,6 +576,50 @@ mod tests {
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(!on_disk.contains("\"5\": true"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn catalog_install_is_guild_scoped_and_uninstall_clears_secrets() {
+        let dir = std::env::temp_dir().join(format!("husk-install-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state.json");
+        let store = IntegrationStore::open(path.clone(), Some(test_key()))
+            .await
+            .unwrap();
+        assert!(!store.is_installed(1, "raidhelper").await);
+        store.set_installed(1, "raidhelper").await.unwrap();
+        store
+            .set_secret(1, "raidhelper", "api_key", "super-secret-value")
+            .await
+            .unwrap();
+        store.set_enabled(1, "raidhelper", true).await.unwrap();
+        assert!(store.is_installed(1, "raidhelper").await);
+        assert!(!store.is_installed(2, "raidhelper").await);
+        assert!(!store.is_enabled(2, "raidhelper").await);
+
+        let reopened = IntegrationStore::open(path.clone(), Some(test_key()))
+            .await
+            .unwrap();
+        assert!(reopened.is_installed(1, "raidhelper").await);
+        reopened.uninstall(1, "raidhelper").await.unwrap();
+        assert!(!reopened.is_installed(1, "raidhelper").await);
+        assert!(!reopened.is_enabled(1, "raidhelper").await);
+        assert!(reopened
+            .reveal_secret(1, "raidhelper", "api_key")
+            .await
+            .unwrap()
+            .is_none());
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("super-secret-value"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_enabled_row_counts_as_installed() {
+        let store = IntegrationStore::memory();
+        store.set_enabled(9, "raidhelper", true).await.unwrap();
+        assert!(store.is_installed(9, "raidhelper").await);
+        assert!(!store.is_installed(8, "raidhelper").await);
     }
 }
 

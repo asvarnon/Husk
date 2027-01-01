@@ -6,6 +6,22 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 
 ## [Unreleased]
 
+### Added
+- Raid-Helper and the game-server bridge are curated catalog entries. They stay
+  hidden from `/integrations` and off the LLM tool list until a Manage Server
+  member runs `/integrations install`. `/integrations catalog` lists each
+  entry with a short description and requirements. `/integrations uninstall`
+  removes that guild's install, enablement, config, secrets, and webhooks.
+  Installing in one guild does not enable the integration in another.
+- `/integrations onboard` lets `HUSK_OWNER_ID` upload a `.toml` manifest.
+  Husk validates it with the shared strict schema, rejects private, loopback,
+  link-local, and metadata `base_url` hosts unless `HUSK_ONBOARD_ALLOW_HOSTS`
+  allowlists them, writes the file beside the integration state, and hot-loads
+  it with no restart. Onboarded manifests reload from that directory after a
+  restart. Command replies and logs do not include secret values.
+- `HUSK_MANIFESTS_DIR` and `husk --check-manifests` still load and validate
+  catalog, extra-dir, and onboarded manifests with the same schema.
+
 ### Fixed
 - Restricting a channel to admins only no longer needs an overwrite on an
   `ADMINISTRATOR` role. `discord_set_channel_overwrite` tells the model that

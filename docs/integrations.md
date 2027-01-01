@@ -1,12 +1,16 @@
 # Integrations
 
-Built-in services are TOML manifests compiled into the binary. Extra `.toml` or `.json` manifests load from `HUSK_MANIFESTS_DIR` at startup, so a new integration does not need a rebuild. A guild turns one on with `/integrate` (Manage Server, not available in DMs). Members do not upload manifests. The [README](../README.md) has the overview and the Compose quick start.
+Raid-Helper and the game-server bridge are curated catalog manifests compiled into the binary. They stay hidden from `/integrations status` and off the LLM tool list until a guild installs them. Extra `.toml` or `.json` manifests load from `HUSK_MANIFESTS_DIR` at startup, so a host-provided integration does not need a rebuild. The bot owner can also upload a custom `.toml` manifest with `/integrations onboard`; Husk validates it, stores it in the data directory, and hot-loads it with no restart. A guild turns an installed or host-provided integration on with `/integrate` (Manage Server, not available in DMs). The [README](../README.md) has the overview and the Compose quick start.
 
-Built-in manifests are Raid-Helper and the game-server bridge. Raid-Helper covers `list_events`, `get_event`, `get_roster`, and signing yourself up. The game-server bridge covers `status`, `tps`, and `players` as reads, plus `whitelist` and `admin_command` as Confirm writes. The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup or game-server write waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
+Catalog manifests are Raid-Helper and the game-server bridge. Raid-Helper covers `list_events`, `get_event`, `get_roster`, and signing yourself up. The game-server bridge covers `status`, `tps`, and `players` as reads, plus `whitelist` and `admin_command` as Confirm writes. The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup or game-server write waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
 
 ```
-/integrations
-/integrations integration:raidhelper
+/integrations catalog
+/integrations install id:raidhelper
+/integrations status
+/integrations status integration:raidhelper
+/integrations uninstall id:raidhelper
+/integrations onboard manifest:<file.toml>
 /integrate list
 /integrate enable integration:raidhelper
 /integrate op integration:raidhelper op:add_signup enabled:false
@@ -15,7 +19,9 @@ Built-in manifests are Raid-Helper and the game-server bridge. Raid-Helper cover
 /integrate disable integration:raidhelper
 ```
 
-`/integrations` is Manage Server and guild-only. It lists each loaded integration as `active`, `disabled`, `misconfigured`, or `error`, then the tools, access tiers, timeout and output caps, and any configuration errors. Secret values are never shown. A missing API key on an enabled integration is `misconfigured`. A manifest that failed validation is `error` and names the file, tool, and field.
+`/integrations` is Manage Server and guild-only. `/integrations catalog` lists each curated entry with a short description, requirements (secret names and required config keys), and whether this server has installed it. `/integrations install` makes that catalog entry visible to this guild with no restart. `/integrations uninstall` removes the install plus that guild's enablement, config, secrets, and webhooks. Installing in one guild does not enable the integration or its tools in another. `/integrations status` lists each integration available to this guild as `active`, `disabled`, `misconfigured`, or `error`, then the tools, access tiers, timeout and output caps, and any configuration errors. Secret values are never shown. A missing API key on an enabled integration is `misconfigured`. A manifest that failed validation is `error` and names the file, tool, and field.
+
+`/integrations onboard` is restricted to the Discord user id in `HUSK_OWNER_ID`. Unset `HUSK_OWNER_ID` refuses the command for everyone. The attachment must be a `.toml` file. Husk runs the shared strict validator, writes `{id}.toml` beside `HUSK_STATE_PATH` in `husk-onboarded/`, and loads it into the live registry immediately. A restart reloads that directory. An onboarded `base_url` may not point at a private, loopback, link-local, or metadata address unless the host is listed in `HUSK_ONBOARD_ALLOW_HOSTS` (comma-separated hosts, IPs, or CIDRs) for a local homelab bridge.
 
 ## Manifest files and validation
 
@@ -26,14 +32,15 @@ husk --check-manifests
 husk --check-manifests ./manifests
 ```
 
-The check does not connect to Discord, Redis, or an LLM. With no path it validates the built-in manifests and, when set, `HUSK_MANIFESTS_DIR`. A path argument validates that file or directory as well. Exit status is `0` when every checked file is valid and nonzero otherwise. Diagnostics name the file, integration, tool, and field. Parse errors omit source snippets so a misplaced secret is not printed.
+The check does not connect to Discord, Redis, or an LLM. With no path it validates the catalog manifests, `HUSK_MANIFESTS_DIR` when set, and any manifests already onboarded beside `HUSK_STATE_PATH`. A path argument validates that file or directory as well. Exit status is `0` when every checked file is valid and nonzero otherwise. Diagnostics name the file, integration, tool, and field. Parse errors omit source snippets so a misplaced secret is not printed.
 
 Startup behavior:
 
-- A bad built-in manifest refuses to boot. The compiled-in set must stay valid.
-- A bad file in `HUSK_MANIFESTS_DIR` is skipped. Husk still starts, logs the diagnostic, and `/integrations` shows that file as `error`.
-- A directory file whose `id` matches a built-in replaces that built-in when the file is valid. An invalid replacement is skipped and the compiled-in manifest stays loaded.
+- A bad catalog manifest refuses to boot. The compiled-in set must stay valid.
+- A bad file in `HUSK_MANIFESTS_DIR` is skipped. Husk still starts, logs the diagnostic, and `/integrations status` shows that file as `error`.
+- A directory file whose `id` matches a catalog entry replaces that catalog manifest when the file is valid. An invalid replacement is skipped and the compiled-in manifest stays loaded. The replacement stays a catalog entry, so a guild still installs it before use.
 - If `HUSK_MANIFESTS_DIR` is set and the path is missing, startup fails.
+- A bad onboarded file is skipped the same way as a bad extra-dir file.
 
 `enable` opens a modal for the API key (`/apikey` in the Raid-Helper server) and, if you use webhooks, the Premium webhook key (`/webhooks show`). The game-server bridge asks for its bearer token the same way. The reply names the fields that were stored and does not repeat the values. Set `HUSK_SECRETS_KEY` first (`openssl rand -base64 32`). The variable is documented in [Configuration](configuration.md).
 

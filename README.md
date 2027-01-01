@@ -2,7 +2,7 @@
 
 A Discord bot backed by a local LLM. You give it a persona; it provides the shell.
 
-Husk is a self-hosted Discord bot that chats through an OpenAI-compatible local model (llama-server, Ollama, LM Studio, and others), searches the web via [SearXNG](https://docs.searxng.org/), reads public pages, talks to built-in integrations such as Raid-Helper, and remembers across conversations. Cold threads are distilled into durable, searchable long-term memory and relevant past context is recalled into new threads. Everything runs on your own infrastructure.
+Husk is a self-hosted Discord bot that chats through an OpenAI-compatible local model (llama-server, Ollama, LM Studio, and others), searches the web via [SearXNG](https://docs.searxng.org/), reads public pages, talks to catalog integrations such as Raid-Helper, and remembers across conversations. Cold threads are distilled into durable, searchable long-term memory and relevant past context is recalled into new threads. Everything runs on your own infrastructure.
 
 The bot itself is persona-agnostic — its identity is entirely the `PERSONA` you configure.
 
@@ -15,7 +15,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **`/remember`.** Use `/remember` in a thread to distill it to long-term memory immediately and archive it.
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
-- **Integrations.** Built-in TOML manifests for Raid-Helper and a game-server bridge, plus extra manifests from `HUSK_MANIFESTS_DIR`. Each operation is `read`, `auto_write`, or `confirm_write`. A guild turns one on with `/integrate`. `/integrations` shows status, tools, and config errors. Secrets are stored per guild, encrypted, or referenced from `HUSK_*` configuration. Optional inbound webhooks post a fixed notice; they never reach the model.
+- **Integrations.** Raid-Helper and the game-server bridge are curated catalog entries, hidden until a guild installs them with `/integrations install`. Extra manifests still load from `HUSK_MANIFESTS_DIR`. The bot owner can onboard a custom TOML manifest with `/integrations onboard` and no restart. Each operation is `read`, `auto_write`, or `confirm_write`. A guild turns an installed or host-provided integration on with `/integrate`. `/integrations status` shows status, tools, and config errors. Secrets are stored per guild, encrypted, or referenced from `HUSK_*` configuration. Optional inbound webhooks post a fixed notice; they never reach the model.
 - **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels, roles, threads, members, messages, invites, and scheduled events, and propose channel, role, overwrite, moderation, invite, cleanup, announcement, poll, event, and thread edits. Routine creates and edits apply immediately. Destructive, moderation, permission, and member-role writes wait for Confirm. Related Confirm-gated writes from the same turn share one Confirm button.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
@@ -89,7 +89,7 @@ Each turn recalls server-scoped long-term memory as a labeled reference block. C
 
 ## Integrations
 
-Built-in TOML manifests for Raid-Helper and the game-server bridge are enabled per guild with `/integrate`. Extra manifests load from `HUSK_MANIFESTS_DIR`. `husk --check-manifests` validates them offline. `/integrations` shows status, tools, access tiers, and config errors. Operations declare `read`, `auto_write`, or `confirm_write`. Secrets are encrypted or read from `HUSK_*` configuration. Inbound webhooks post a fixed notice that never reaches the model. Commands, keys, access tiers, and Cloudflare Tunnel are in [Integrations](docs/integrations.md).
+Raid-Helper and the game-server bridge are curated catalog entries. A Manage Server member lists them with `/integrations catalog` and installs one with `/integrations install`. Extra manifests load from `HUSK_MANIFESTS_DIR`. The bot owner can upload a custom TOML manifest with `/integrations onboard`. `husk --check-manifests` validates catalog, extra, and onboarded manifests offline. `/integrations status` shows status, tools, access tiers, and config errors. Operations declare `read`, `auto_write`, or `confirm_write`. Secrets are encrypted or read from `HUSK_*` configuration. Inbound webhooks post a fixed notice that never reaches the model. Commands, keys, access tiers, SSRF allowlisting, and Cloudflare Tunnel are in [Integrations](docs/integrations.md).
 
 ## Development
 

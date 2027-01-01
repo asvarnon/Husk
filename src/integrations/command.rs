@@ -22,22 +22,70 @@ use crate::tools::ToolContext;
 
 pub fn integrations_command() -> CreateCommand {
     CreateCommand::new("integrations")
-        .description("Show integration status, tools, access tiers, and config errors.")
+        .description("Inspect, install, or onboard integrations.")
         .dm_permission(false)
         .default_member_permissions(Permissions::MANAGE_GUILD)
         .add_option(
             CreateCommandOption::new(
-                CommandOptionType::String,
-                "integration",
-                "Optional integration id to inspect",
+                CommandOptionType::SubCommand,
+                "status",
+                "Show integration status, tools, access tiers, and config errors.",
             )
-            .required(false),
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "integration",
+                    "Optional integration id to inspect",
+                )
+                .required(false),
+            ),
         )
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::SubCommand,
+            "catalog",
+            "List curated integrations with descriptions and requirements.",
+        ))
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "install",
+                "Install a curated catalog integration for this server.",
+            )
+            .add_sub_option(catalog_id_option()),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "uninstall",
+                "Remove a curated catalog integration from this server.",
+            )
+            .add_sub_option(catalog_id_option()),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "onboard",
+                "Upload a custom TOML manifest. Bot owner only.",
+            )
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Attachment,
+                    "manifest",
+                    "TOML integration manifest",
+                )
+                .required(true),
+            ),
+        )
+}
+
+fn catalog_id_option() -> CreateCommandOption {
+    CreateCommandOption::new(CommandOptionType::String, "id", "Catalog integration id")
+        .required(true)
 }
 
 pub fn integrate_command() -> CreateCommand {
     CreateCommand::new("integrate")
-        .description("Enable a built-in service for this server.")
+        .description("Enable an installed or host-provided integration for this server.")
         .dm_permission(false)
         .default_member_permissions(Permissions::MANAGE_GUILD)
         .add_option(CreateCommandOption::new(
@@ -155,21 +203,42 @@ pub async fn handle_integrations(ctx: &Context, data: &BotData, cmd: &CommandInt
             .await;
         return;
     };
-    if !manage_guild(cmd) {
-        let _ = cmd
-            .create_response(
-                ctx,
-                ephemeral("You need Manage Server to inspect integrations."),
-            )
-            .await;
+    if let Err(err) = super::registry::manage_server_gate(manage_guild(cmd)) {
+        let _ = cmd.create_response(ctx, ephemeral(err)).await;
         return;
     }
-    let filter = cmd.data.options.iter().find_map(|opt| match &opt.value {
-        CommandDataOptionValue::String(value) if opt.name == "integration" => Some(value.as_str()),
-        _ => None,
-    });
+    let Some((name, opts)) = subcommand(cmd) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integrations command."))
+            .await;
+        return;
+    };
+    match name {
+        "status" => status(ctx, data, cmd, opts, guild).await,
+        "catalog" => catalog(ctx, data, cmd, guild).await,
+        "install" => install(ctx, data, cmd, opts, guild).await,
+        "uninstall" => uninstall(ctx, data, cmd, opts, guild).await,
+        "onboard" => onboard(ctx, data, cmd, opts).await,
+        _ => {
+            let _ = cmd
+                .create_response(ctx, ephemeral("Unknown integrations command."))
+                .await;
+        }
+    }
+}
+
+async fn status(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+    guild: u64,
+) {
+    let filter = string_opt(opts, "integration");
+    let (loaded, failed) = data.registry.visible_for_guild(&data.store, guild).await;
     let mut states = Vec::new();
-    for manifest in &data.manifests {
+    for item in &loaded {
+        let manifest = &item.manifest;
         let stored_secrets = data.store.stored_secret_names(guild, &manifest.id).await;
         let mut available_secrets = stored_secrets.clone();
         for name in manifest.secrets.keys() {
@@ -193,21 +262,203 @@ pub async fn handle_integrations(ctx: &Context, data: &BotData, cmd: &CommandInt
             },
         ));
     }
-    let catalog = super::catalog::Catalog {
-        loaded: data
-            .manifests
-            .iter()
-            .zip(data.manifest_files.iter())
-            .map(|(manifest, file)| super::catalog::LoadedManifest {
-                file: file.clone(),
-                manifest: (**manifest).clone(),
-            })
-            .collect(),
-        failed: data.manifest_errors.clone(),
-    };
+    let catalog = super::catalog::Catalog { loaded, failed };
     let views = super::inspect::inspect_catalog(&catalog, &states);
-    let content = super::inspect::format_integrations(&views, filter);
+    let content = super::inspect::format_integrations(&views, filter.as_deref());
     let _ = cmd.create_response(ctx, ephemeral(content)).await;
+}
+
+async fn catalog(ctx: &Context, data: &BotData, cmd: &CommandInteraction, guild: u64) {
+    let snapshot = data.registry.snapshot();
+    let mut installed = Vec::new();
+    for item in snapshot
+        .loaded
+        .iter()
+        .filter(|item| item.origin == super::catalog::ManifestOrigin::Catalog)
+    {
+        installed.push((
+            item.manifest.id.clone(),
+            data.store.is_installed(guild, &item.manifest.id).await,
+        ));
+    }
+    let content = data.registry.format_catalog(&installed);
+    let _ = cmd.create_response(ctx, ephemeral(content)).await;
+}
+
+async fn install(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+    guild: u64,
+) {
+    let Some(id) = string_opt(opts, "id") else {
+        return;
+    };
+    if !data.registry.is_catalog_id(&id) {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("Unknown catalog integration. See `/integrations catalog`."),
+            )
+            .await;
+        return;
+    }
+    if data.store.is_installed(guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("`{id}` is already installed.")))
+            .await;
+        return;
+    }
+    if let Err(err) = data.store.set_installed(guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+            .await;
+        return;
+    }
+    let _ = cmd
+        .create_response(
+            ctx,
+            ephemeral(format!(
+                "Installed `{id}`. Enable it with `/integrate enable`."
+            )),
+        )
+        .await;
+}
+
+async fn uninstall(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+    guild: u64,
+) {
+    let Some(id) = string_opt(opts, "id") else {
+        return;
+    };
+    if !data.registry.is_catalog_id(&id) {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("Unknown catalog integration. See `/integrations catalog`."),
+            )
+            .await;
+        return;
+    }
+    if !data.store.is_installed(guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("`{id}` is not installed.")))
+            .await;
+        return;
+    }
+    if let Err(err) = data.store.uninstall(guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral(format!("Could not save that: {err}")))
+            .await;
+        return;
+    }
+    let _ = cmd
+        .create_response(
+            ctx,
+            ephemeral(format!(
+                "Uninstalled `{id}`. It is hidden from this server until installed again."
+            )),
+        )
+        .await;
+}
+
+async fn onboard(
+    ctx: &Context,
+    data: &BotData,
+    cmd: &CommandInteraction,
+    opts: &[serenity::all::CommandDataOption],
+) {
+    if let Err(err) = super::registry::onboard_gate(data.owner_id, cmd.user.id.get()) {
+        let _ = cmd.create_response(ctx, ephemeral(err)).await;
+        return;
+    }
+    let Some(attachment_id) = opts.iter().find_map(|opt| match &opt.value {
+        CommandDataOptionValue::Attachment(id) if opt.name == "manifest" => Some(*id),
+        _ => None,
+    }) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Attach a .toml manifest."))
+            .await;
+        return;
+    };
+    let Some(attachment) = cmd.data.resolved.attachments.get(&attachment_id) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Attach a .toml manifest."))
+            .await;
+        return;
+    };
+    if !attachment.filename.to_ascii_lowercase().ends_with(".toml") {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Attach a .toml manifest."))
+            .await;
+        return;
+    }
+    if u64::from(attachment.size) > super::catalog::MAX_MANIFEST_BYTES {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral(format!(
+                    "manifest is larger than {} bytes",
+                    super::catalog::MAX_MANIFEST_BYTES
+                )),
+            )
+            .await;
+        return;
+    }
+    let source = match download_manifest(data, &attachment.url).await {
+        Ok(source) => source,
+        Err(err) => {
+            let _ = cmd.create_response(ctx, ephemeral(err)).await;
+            return;
+        }
+    };
+    match data
+        .registry
+        .onboard_toml(&attachment.filename, &source)
+        .await
+    {
+        Ok(id) => {
+            let _ = cmd
+                .create_response(
+                    ctx,
+                    ephemeral(format!(
+                        "Onboarded `{id}`. It is loaded now; no restart is required."
+                    )),
+                )
+                .await;
+        }
+        Err(err) => {
+            let _ = cmd.create_response(ctx, ephemeral(err)).await;
+        }
+    }
+}
+
+async fn download_manifest(data: &BotData, url: &str) -> Result<String, String> {
+    let response = data
+        .http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| "Could not download the manifest.".to_string())?;
+    if !response.status().is_success() {
+        return Err("Could not download the manifest.".into());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "Could not download the manifest.".to_string())?;
+    if bytes.len() as u64 > super::catalog::MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest is larger than {} bytes",
+            super::catalog::MAX_MANIFEST_BYTES
+        ));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "Manifest is not valid UTF-8.".to_string())
 }
 
 pub async fn handle_integrate(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
@@ -280,13 +531,22 @@ fn bool_opt(opts: &[serenity::all::CommandDataOption], name: &str) -> Option<boo
         })
 }
 
-fn find_manifest<'a>(data: &'a BotData, id: &str) -> Option<&'a Arc<Manifest>> {
-    data.manifests.iter().find(|m| m.id == id)
+fn find_manifest(data: &BotData, id: &str) -> Option<Arc<Manifest>> {
+    data.registry.find(id).map(|item| Arc::new(item.manifest))
+}
+
+async fn catalog_ready(data: &BotData, guild: u64, id: &str) -> bool {
+    if data.registry.is_catalog_id(id) {
+        data.store.is_installed(guild, id).await
+    } else {
+        data.registry.find(id).is_some()
+    }
 }
 
 async fn list(ctx: &Context, data: &BotData, cmd: &CommandInteraction, guild: u64) {
     let mut lines = Vec::new();
-    for manifest in &data.manifests {
+    let manifests = data.guild_manifests(guild).await;
+    for manifest in &manifests {
         let on = data.store.is_enabled(guild, &manifest.id).await;
         let mut disabled = Vec::new();
         for op in manifest.ops.keys() {
@@ -303,7 +563,7 @@ async fn list(ctx: &Context, data: &BotData, cmd: &CommandInteraction, guild: u6
         lines.push(format!("`{}` — {state}{extra}", manifest.id));
     }
     let content = if lines.is_empty() {
-        "No integrations are built in.".to_string()
+        "No integrations are installed. See `/integrations catalog`.".to_string()
     } else {
         lines.join("\n")
     };
@@ -320,6 +580,17 @@ async fn enable(
     let Some(id) = string_opt(opts, "integration") else {
         return;
     };
+    if !catalog_ready(data, guild, &id).await {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral(
+                    "Unknown integration. Install catalog entries with `/integrations install`.",
+                ),
+            )
+            .await;
+        return;
+    }
     let Some(manifest) = find_manifest(data, &id) else {
         let _ = cmd
             .create_response(ctx, ephemeral("Unknown integration."))
@@ -373,7 +644,7 @@ async fn disable(
     let Some(id) = string_opt(opts, "integration") else {
         return;
     };
-    if find_manifest(data, &id).is_none() {
+    if !catalog_ready(data, guild, &id).await {
         let _ = cmd
             .create_response(ctx, ephemeral("Unknown integration."))
             .await;
@@ -406,6 +677,12 @@ async fn set_op(
     let Some(enabled) = bool_opt(opts, "enabled") else {
         return;
     };
+    if !catalog_ready(data, guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    }
     let Some(manifest) = find_manifest(data, &id) else {
         let _ = cmd
             .create_response(ctx, ephemeral("Unknown integration."))
@@ -446,6 +723,12 @@ async fn set_config(
     let Some(value) = string_opt(opts, "value") else {
         return;
     };
+    if !catalog_ready(data, guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    }
     let Some(manifest) = find_manifest(data, &id) else {
         let _ = cmd
             .create_response(ctx, ephemeral("Unknown integration."))
@@ -471,6 +754,17 @@ async fn set_config(
         {
             let _ = cmd.create_response(ctx, ephemeral(err)).await;
             return;
+        }
+        if data
+            .registry
+            .find(&id)
+            .is_some_and(|item| item.origin == super::catalog::ManifestOrigin::Onboarded)
+        {
+            if let Err(err) = super::ssrf::check_onboard_base_url(value, data.registry.allowlist())
+            {
+                let _ = cmd.create_response(ctx, ephemeral(err)).await;
+                return;
+            }
         }
     }
     if let Err(err) = data.store.set_config(guild, &id, &key, value).await {
@@ -508,6 +802,12 @@ async fn webhook(
         let _ = cmd.create_response(ctx, ephemeral("Pick a channel.")).await;
         return;
     };
+    if !catalog_ready(data, guild, &id).await {
+        let _ = cmd
+            .create_response(ctx, ephemeral("Unknown integration."))
+            .await;
+        return;
+    }
     let Some(manifest) = find_manifest(data, &id) else {
         let _ = cmd
             .create_response(ctx, ephemeral("Unknown integration."))
@@ -576,7 +876,7 @@ pub async fn handle_secret_modal(ctx: &Context, data: &BotData, modal: &ModalInt
             .await;
         return;
     }
-    if find_manifest(data, id).is_none() {
+    if !catalog_ready(data, guild.get(), id).await {
         let _ = modal
             .create_response(ctx, ephemeral("Unknown integration."))
             .await;
@@ -902,10 +1202,20 @@ async fn confirm_integration(
     let crate::tools::PendingAction::Integration(action) = record.action else {
         return;
     };
-    let manifest = data
-        .manifests
-        .iter()
-        .find(|m| m.id == action.integration_id);
+    let manifest = find_manifest(data, &action.integration_id);
+    if manifest.is_some() && !catalog_ready(data, guild_id.get(), &action.integration_id).await {
+        let content = "That integration is no longer available.";
+        let _ = component
+            .edit_response(
+                ctx,
+                EditInteractionResponse::new()
+                    .content(content)
+                    .components(Vec::new()),
+            )
+            .await;
+        record_history_outcome(data, component.channel_id.get(), Some(&summary), content).await;
+        return;
+    }
     let Some(manifest) = manifest else {
         let content = "That integration is no longer available.";
         let _ = component
@@ -945,7 +1255,7 @@ async fn confirm_integration(
         if let Some(name) = &secret_name {
             secret = data
                 .store
-                .reveal_secret_or_env(guild_id.get(), manifest, name)
+                .reveal_secret_or_env(guild_id.get(), manifest.as_ref(), name)
                 .await
                 .ok()
                 .flatten();
@@ -954,7 +1264,7 @@ async fn confirm_integration(
     let result = data
         .executor
         .execute_confirmed_with_config(
-            manifest,
+            manifest.as_ref(),
             &action,
             &tool_cx,
             secret.as_deref(),

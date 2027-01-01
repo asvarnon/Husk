@@ -154,6 +154,69 @@ pub fn inspect_catalog(
     out
 }
 
+/// One curated catalog row for `/integrations catalog`.
+#[derive(Debug, Clone)]
+pub struct CatalogListing {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub requirements: Vec<String>,
+    pub installed: bool,
+}
+
+impl CatalogListing {
+    pub fn from_loaded(item: &LoadedManifest, installed: &[(String, bool)]) -> Self {
+        let manifest = &item.manifest;
+        let mut requirements = Vec::new();
+        for name in manifest.secrets.keys() {
+            requirements.push(format!("secret {name}"));
+        }
+        for (name, decl) in &manifest.config {
+            if decl.required {
+                requirements.push(format!("config {name}"));
+            }
+        }
+        if requirements.is_empty() {
+            requirements.push("none".into());
+        }
+        let description = manifest
+            .description
+            .clone()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| manifest.display_name.clone());
+        let installed = installed
+            .iter()
+            .find(|(id, _)| id == &manifest.id)
+            .map(|(_, on)| *on)
+            .unwrap_or(false);
+        Self {
+            id: manifest.id.clone(),
+            display_name: manifest.display_name.clone(),
+            description,
+            requirements,
+            installed,
+        }
+    }
+}
+
+pub fn format_catalog(items: &[CatalogListing]) -> String {
+    if items.is_empty() {
+        return "No curated integrations are available.".into();
+    }
+    let mut lines = vec!["Curated integrations. Install one to show it in `/integrations`.".into()];
+    for item in items {
+        let state = if item.installed {
+            "installed"
+        } else {
+            "available"
+        };
+        lines.push(format!("`{}` ({}) — {state}", item.id, item.display_name));
+        lines.push(format!("  {}", item.description));
+        lines.push(format!("  requires: {}", item.requirements.join(", ")));
+    }
+    clip_discord(&lines.join("\n"))
+}
+
 pub fn format_integrations(items: &[IntegrationInspection], filter: Option<&str>) -> String {
     let selected: Vec<&IntegrationInspection> = items
         .iter()
@@ -287,6 +350,7 @@ mod tests {
         LoadedManifest {
             file: "raidhelper.toml".into(),
             manifest: load_source("raidhelper.toml", source).expect("raidhelper"),
+            origin: crate::integrations::catalog::ManifestOrigin::Catalog,
         }
     }
 
@@ -373,5 +437,18 @@ mod tests {
     fn snowflake_detector_flags_raw_ids() {
         assert!(contains_snowflake("channel 123456789012345678"));
         assert!(!contains_snowflake("timeout 10s, output 32768 bytes"));
+    }
+
+    #[test]
+    fn catalog_listing_shows_description_and_requirements_without_secrets() {
+        let item = raidhelper();
+        let listing = CatalogListing::from_loaded(&item, &[]);
+        let text = format_catalog(&[listing]);
+        assert!(text.contains("`raidhelper`"), "{text}");
+        assert!(text.contains("available"), "{text}");
+        assert!(text.contains("Raid-Helper events"), "{text}");
+        assert!(text.contains("secret api_key"), "{text}");
+        assert!(!text.contains("super-secret"), "{text}");
+        assert!(!contains_snowflake(&text), "{text}");
     }
 }

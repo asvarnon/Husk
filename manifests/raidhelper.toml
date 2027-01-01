@@ -29,6 +29,7 @@
 
 id = "raidhelper"
 display_name = "Raid-Helper"
+description = "Raid-Helper events, rosters, and signups for this Discord server."
 base_url = "https://raid-helper.xyz/api/v4"
 response_max_bytes = 65536
 timeout_secs = 10
