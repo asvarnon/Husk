@@ -380,6 +380,8 @@ fn validate_op(manifest: &Manifest, name: &str, op: &Op) -> Vec<String> {
                 }
             }
         }
+    } else if op.method != Method::Get && guards_need_response(&op.guards) {
+        errors.push(format!("op '{name}' response guards need a preflight read"));
     }
     if op.auth == Some(true) && manifest.auth.kind == AuthKind::None {
         errors.push(format!(
@@ -418,6 +420,13 @@ fn valid_output_cap(cap: usize) -> bool {
     cap > 0 && cap <= MAX_OUTPUT_MAX_BYTES
 }
 
+fn guards_need_response(guards: &[Guard]) -> bool {
+    guards.iter().any(|guard| match guard {
+        Guard::ResponseFieldEquals { .. } | Guard::ArrayItemFieldEquals { .. } => true,
+        Guard::InvokerCanView { pointer, .. } => pointer.is_some(),
+    })
+}
+
 fn validate_guard(manifest: &Manifest, op_name: &str, op: &Op, guard: &Guard) -> Vec<String> {
     let mut errors = Vec::new();
     let pointers: Vec<&str> = match guard {
@@ -425,7 +434,23 @@ fn validate_guard(manifest: &Manifest, op_name: &str, op: &Op, guard: &Guard) ->
             errors.extend(validate_value_ref(manifest, op_name, equals));
             vec![pointer.as_str()]
         }
-        Guard::InvokerCanView { pointer } => vec![pointer.as_str()],
+        Guard::InvokerCanView { pointer, param } => match (pointer.as_deref(), param.as_deref()) {
+            (Some(pointer), None) => vec![pointer],
+            (None, Some(name)) => {
+                if !op.params.contains_key(name) {
+                    errors.push(format!(
+                        "op '{op_name}' guard param '{name}' is not a param"
+                    ));
+                }
+                vec![]
+            }
+            _ => {
+                errors.push(format!(
+                    "op '{op_name}' invoker_can_view must set exactly one of pointer or param"
+                ));
+                vec![]
+            }
+        },
         Guard::ArrayItemFieldEquals {
             array_pointer,
             match_pointer,
@@ -695,6 +720,7 @@ mod tests {
         assert!(manifests[0].ops.contains_key("get_roster"));
         assert!(manifests[0].ops.contains_key("list_events"));
         assert!(manifests[0].ops.contains_key("add_signup"));
+        assert!(manifests[0].ops.contains_key("create_event"));
         assert_eq!(manifests[1].id, "gameserver");
         assert_eq!(manifests[1].ops["status"].access, Access::Read);
         assert_eq!(manifests[1].ops["tps"].access, Access::Read);
@@ -969,6 +995,55 @@ include = ["/ok"]
     }
 
     #[test]
+    fn invoker_can_view_param_must_name_a_bound_param() {
+        let src = demo_manifest(
+            r#"
+[ops.create]
+method = "POST"
+path = "/channels/{channel_id}/event"
+access = "confirm_write"
+preview = "Create {title}?"
+[ops.create.params.channel_id]
+in = "path"
+type = "string"
+source = "model"
+pattern = "^[0-9]{5,25}$"
+[ops.create.params.title]
+in = "body"
+type = "string"
+source = "model"
+[[ops.create.guards]]
+kind = "invoker_can_view"
+param = "missing"
+[ops.create.response]
+include = ["/ok"]
+"#,
+        );
+        let err = load_toml(&src).unwrap_err();
+        assert!(err.contains("not a param"), "{err}");
+    }
+
+    #[test]
+    fn write_response_guards_need_a_preflight() {
+        let src = demo_manifest(
+            r#"
+[ops.create]
+method = "POST"
+path = "/event"
+access = "confirm_write"
+preview = "Create?"
+[[ops.create.guards]]
+kind = "invoker_can_view"
+pointer = "/channelId"
+[ops.create.response]
+include = ["/ok"]
+"#,
+        );
+        let err = load_toml(&src).unwrap_err();
+        assert!(err.contains("preflight"), "{err}");
+    }
+
+    #[test]
     fn preview_placeholder_must_be_a_param() {
         let src = demo_manifest(
             r#"
@@ -993,6 +1068,11 @@ include = ["/ok"]
         assert_eq!(manifests[0].ops["list_events"].access, Access::Read);
         assert_eq!(manifests[0].ops["add_signup"].access, Access::ConfirmWrite);
         assert!(manifests[0].ops["add_signup"].preview.is_some());
+        assert_eq!(
+            manifests[0].ops["create_event"].access,
+            Access::ConfirmWrite
+        );
+        assert!(manifests[0].ops["create_event"].preview.is_some());
         assert_eq!(manifests[0].timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(manifests[0].output_max_bytes, DEFAULT_OUTPUT_MAX_BYTES);
     }

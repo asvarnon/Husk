@@ -257,7 +257,13 @@ pub enum Guard {
         equals: ValueRef,
     },
     InvokerCanView {
-        pointer: String,
+        /// JSON pointer into the preflight or read response.
+        #[serde(default)]
+        pointer: Option<String>,
+        /// Bound parameter that holds a channel id. Used when the write has no
+        /// preflight response to read a channel from.
+        #[serde(default)]
+        param: Option<String>,
     },
     ArrayItemFieldEquals {
         array_pointer: String,

@@ -7,6 +7,12 @@ tags that build the `ghcr.io/asvarnon/husk` image.
 ## [Unreleased]
 
 ### Added
+- Raid-Helper `create_event` posts a new event with Confirm. Husk binds the
+  guild from context and `leaderId` from the invoker, checks that the target
+  channel is in this server and visible to the invoker, and keeps snowflake
+  ids out of the Confirm preview. `invoker_can_view` may read a bound channel
+  parameter, and Confirm writes rerun those guards even when the operation
+  has no preflight read.
 - Raid-Helper and the game-server bridge are curated catalog entries. They stay
   hidden from `/integrations` and off the LLM tool list until a Manage Server
   member runs `/integrations install`. `/integrations catalog` lists each

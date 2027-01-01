@@ -34,12 +34,11 @@ async fn check_one(guard: &Guard, env: &GuardEnv<'_>) -> Result<(), String> {
             }
             Ok(())
         }
-        Guard::InvokerCanView { pointer } => {
-            let raw = scalar_at(env.response, pointer)
-                .ok_or_else(|| format!("denied: missing {pointer}"))?;
+        Guard::InvokerCanView { pointer, param } => {
+            let (raw, label) = channel_guard_value(pointer.as_deref(), param.as_deref(), env)?;
             let channel_id: u64 = raw
                 .parse()
-                .map_err(|_| format!("denied: {pointer} is not a channel id"))?;
+                .map_err(|_| format!("denied: {label} is not a channel id"))?;
             let view: ViewCheck = env.channels.can_view(env.guild_id, channel_id).await;
             if !view.found_in_guild {
                 return Err("denied: that channel is not in this server".into());
@@ -84,6 +83,26 @@ async fn check_one(guard: &Guard, env: &GuardEnv<'_>) -> Result<(), String> {
             }
             Ok(())
         }
+    }
+}
+
+fn channel_guard_value(
+    pointer: Option<&str>,
+    param: Option<&str>,
+    env: &GuardEnv<'_>,
+) -> Result<(String, String), String> {
+    match (pointer, param) {
+        (Some(pointer), None) => {
+            let raw = scalar_at(env.response, pointer)
+                .ok_or_else(|| format!("denied: missing {pointer}"))?;
+            Ok((raw, pointer.to_string()))
+        }
+        (None, Some(param)) => {
+            let raw = scalar_string(env.params.get(param))
+                .ok_or_else(|| format!("denied: missing param {param}"))?;
+            Ok((raw, param.to_string()))
+        }
+        _ => Err("denied: channel guard has no channel source".into()),
     }
 }
 
@@ -192,7 +211,8 @@ mod tests {
         let params = BTreeMap::new();
         let config = BTreeMap::new();
         let guard = Guard::InvokerCanView {
-            pointer: "/channelId".into(),
+            pointer: Some("/channelId".into()),
+            param: None,
         };
         let other_guild = MapChannelView { rows: vec![] };
         let err = check_guards(
@@ -209,6 +229,44 @@ mod tests {
         let err = check_guards(
             std::slice::from_ref(&guard),
             &env(&response, &params, &config, &bot_blind),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cannot view"));
+
+        let ok = MapChannelView {
+            rows: vec![(42, 55, true, true)],
+        };
+        check_guards(&[guard], &env(&response, &params, &config, &ok))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invoker_can_view_reads_a_bound_channel_param() {
+        let response = json!({});
+        let mut params = BTreeMap::new();
+        params.insert("channel_id".into(), json!("55"));
+        let config = BTreeMap::new();
+        let guard = Guard::InvokerCanView {
+            pointer: None,
+            param: Some("channel_id".into()),
+        };
+        let other_guild = MapChannelView { rows: vec![] };
+        let err = check_guards(
+            std::slice::from_ref(&guard),
+            &env(&response, &params, &config, &other_guild),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not in this server"));
+
+        let hidden = MapChannelView {
+            rows: vec![(42, 55, false, true)],
+        };
+        let err = check_guards(
+            std::slice::from_ref(&guard),
+            &env(&response, &params, &config, &hidden),
         )
         .await
         .unwrap_err();

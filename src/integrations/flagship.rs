@@ -163,6 +163,7 @@ fn flagship_manifests_load_without_service_specific_dispatch() {
     assert_eq!(ids, ["raidhelper", "gameserver"]);
     let raid = load_builtin_id("raidhelper");
     assert!(raid.ops.contains_key("get_roster"));
+    assert!(raid.ops.contains_key("create_event"));
     let game = load_builtin_id("gameserver");
     assert_eq!(game.ops["status"].access, super::manifest::Access::Read);
     assert!(game.ops["admin_command"].access.needs_confirm());
@@ -223,6 +224,246 @@ async fn raidhelper_retrieves_raid_and_roster_from_stub() {
         }
         ToolOutcome::NeedsConfirmation(_) => panic!("list_events asked for confirm"),
     }
+}
+
+struct CreateRecorded {
+    writes: Mutex<Vec<String>>,
+}
+
+async fn serve_raidhelper_create(state: Arc<CreateRecorded>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (status, body) = if req.starts_with("POST ")
+                    && req.contains("/channels/")
+                    && req.contains("/event")
+                {
+                    state
+                        .writes
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(req.clone());
+                    (
+                        200,
+                        br#"{"status":"success","event":{"id":"777001","title":"Hyjal","date":"02-01-2027","time":"20:00","startTime":1798910400,"channelId":"55000","leaderId":"7","serverId":"12345"}}"#.to_vec(),
+                    )
+                } else {
+                    (404, br#"{"error":"missing"}"#.to_vec())
+                };
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn create_args() -> serde_json::Value {
+    serde_json::json!({
+        "channel_id": "55000",
+        "title": "Hyjal",
+        "date": "02-01-2027",
+        "time": "20:00",
+        "description": "Bring flasks"
+    })
+}
+
+#[tokio::test]
+async fn raidhelper_create_event_validates_previews_and_posts_after_confirm() {
+    let recorded = Arc::new(CreateRecorded {
+        writes: Mutex::new(Vec::new()),
+    });
+    let base = serve_raidhelper_create(recorded.clone()).await;
+    let mut manifest = load_builtin_id("raidhelper");
+    manifest.base_url = base;
+    let store = IntegrationStore::memory();
+    store.set_enabled(12345, "raidhelper", true).await.unwrap();
+    store
+        .set_secret(12345, "raidhelper", "api_key", "raid-key")
+        .await
+        .unwrap();
+    let mut context = cx(
+        12345,
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    );
+    context.channels = Arc::new(MapChannelView {
+        rows: vec![(12345, 55000, true, true)],
+    });
+    let tool = game_tool(manifest.clone(), "create_event", store.clone());
+
+    match tool
+        .call(
+            &context,
+            serde_json::json!({
+                "channel_id": "55000",
+                "date": "02-01-2027",
+                "time": "20:00"
+            }),
+        )
+        .await
+    {
+        ToolOutcome::Result(text) => assert!(text.contains("title"), "{text}"),
+        ToolOutcome::NeedsConfirmation(_) => panic!("missing title asked for confirm"),
+    }
+    assert!(recorded.writes.lock().unwrap().is_empty());
+
+    match tool.call(&context, create_args()).await {
+        ToolOutcome::NeedsConfirmation(PendingAction::Integration(action)) => {
+            assert_eq!(
+                action.summary,
+                "Create Raid-Helper event Hyjal on 02-01-2027 at 20:00?"
+            );
+            assert!(!action.summary.contains("55000"), "{}", action.summary);
+            assert!(!action.summary.contains("12345"), "{}", action.summary);
+            assert_eq!(action.params.get("leaderId").unwrap(), "7");
+            assert_eq!(action.params.get("guild_id").unwrap(), "12345");
+        }
+        ToolOutcome::Result(text) => panic!("expected confirm, got {text}"),
+        ToolOutcome::NeedsConfirmation(_) => panic!("expected integration confirm"),
+    }
+    assert!(
+        recorded.writes.lock().unwrap().is_empty(),
+        "prepare_write must not POST"
+    );
+
+    let book = TokenBook::new();
+    let now = std::time::Instant::now();
+    let overrides = store.config_overrides(12345, "raidhelper").await;
+    let prepared = prepare(
+        &manifest,
+        "create_event",
+        &context,
+        &create_args(),
+        true,
+        true,
+        &overrides,
+    )
+    .expect("prepare");
+    book.insert(
+        "tok",
+        super::PendingRecord {
+            invoker_id: 7,
+            action: PendingAction::Integration(crate::tools::IntegrationPending {
+                integration_id: "raidhelper".into(),
+                op_name: "create_event".into(),
+                guild_id: 12345,
+                invoker_id: 7,
+                summary: prepared.summary.clone(),
+                params: prepared.params.clone(),
+            }),
+        },
+        Duration::from_secs(300),
+        now,
+    );
+    match book.take_if_invoker("tok", 7, now) {
+        super::confirm::TakeResult::Taken(_) => {}
+        other => panic!("cancel should take, got {other:?}"),
+    }
+    assert!(recorded.writes.lock().unwrap().is_empty());
+
+    let proof = crate::discord_admin::VerifiedConfirm::verify_ids(7, 12345, 7, 12345).unwrap();
+    let exec = Executor::for_tests();
+    let applied = exec
+        .execute_confirmed_with_config(
+            &manifest,
+            &crate::tools::IntegrationPending {
+                integration_id: "raidhelper".into(),
+                op_name: "create_event".into(),
+                guild_id: 12345,
+                invoker_id: 7,
+                summary: prepared.summary.clone(),
+                params: prepared.params.clone(),
+            },
+            &context,
+            Some("raid-key"),
+            &overrides,
+            proof,
+        )
+        .await
+        .expect("confirm write");
+    assert!(applied.contains("Hyjal"), "{applied}");
+    assert!(applied.contains("untrusted"), "{applied}");
+    let writes = recorded.writes.lock().unwrap();
+    assert_eq!(writes.len(), 1);
+    let req = &writes[0];
+    assert!(
+        req.contains("POST /servers/12345/channels/55000/event"),
+        "{req}"
+    );
+    assert!(
+        req.to_ascii_lowercase().contains("authorization: raid-key"),
+        "{req}"
+    );
+    assert!(!req.to_ascii_lowercase().contains("bearer"), "{req}");
+    assert!(req.contains("\"leaderId\":\"7\""), "{req}");
+    assert!(req.contains("\"title\":\"Hyjal\""), "{req}");
+    assert!(req.contains("\"date\":\"02-01-2027\""), "{req}");
+    assert!(req.contains("\"time\":\"20:00\""), "{req}");
+    assert!(!req.contains("\"leaderId\":\"999"), "{req}");
+}
+
+#[tokio::test]
+async fn raidhelper_create_event_denies_hidden_and_foreign_channels() {
+    let recorded = Arc::new(CreateRecorded {
+        writes: Mutex::new(Vec::new()),
+    });
+    let base = serve_raidhelper_create(recorded.clone()).await;
+    let mut manifest = load_builtin_id("raidhelper");
+    manifest.base_url = base;
+    let store = IntegrationStore::memory();
+    store.set_enabled(12345, "raidhelper", true).await.unwrap();
+    store
+        .set_secret(12345, "raidhelper", "api_key", "raid-key")
+        .await
+        .unwrap();
+    let tool = game_tool(manifest, "create_event", store);
+
+    let mut hidden = cx(
+        12345,
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    );
+    hidden.channels = Arc::new(MapChannelView {
+        rows: vec![(12345, 55000, false, true)],
+    });
+    match tool.call(&hidden, create_args()).await {
+        ToolOutcome::Result(text) => {
+            assert!(text.contains("denied"), "{text}");
+            assert!(text.contains("cannot view"), "{text}");
+        }
+        ToolOutcome::NeedsConfirmation(_) => panic!("hidden channel asked for confirm"),
+    }
+
+    let mut foreign = cx(
+        12345,
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    );
+    foreign.channels = Arc::new(MapChannelView {
+        rows: vec![(999, 55000, true, true)],
+    });
+    match tool.call(&foreign, create_args()).await {
+        ToolOutcome::Result(text) => {
+            assert!(text.contains("denied"), "{text}");
+            assert!(text.contains("not in this server"), "{text}");
+        }
+        ToolOutcome::NeedsConfirmation(_) => panic!("foreign channel asked for confirm"),
+    }
+    assert!(recorded.writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
