@@ -31,6 +31,10 @@ pub struct GuildIntegrationState {
     pub disabled_ops: Vec<String>,
     pub stored_secrets: Vec<String>,
     pub secrets_key_present: bool,
+    /// Secret names available from a stored value or a set `HUSK_*` env fallback.
+    pub available_secrets: Vec<String>,
+    /// Config keys resolved from a guild override, `default_from`, or env.
+    pub present_config: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,21 +69,31 @@ pub fn inspect_loaded(
             missing.join(", ")
         ));
     }
+    let missing_config = missing_config(manifest, state);
+    if !missing_config.is_empty() {
+        notes.push(format!(
+            "missing config key(s): {}. Set them with `/integrate config` or the matching HUSK_ variable.",
+            missing_config.join(", ")
+        ));
+    }
     if !manifest.secrets.is_empty() && !state.secrets_key_present {
         notes.push("HUSK_SECRETS_KEY is unset, so keys cannot be saved.".into());
     }
     if !state.disabled_ops.is_empty() && state.enabled {
         notes.push(format!("ops off: {}", state.disabled_ops.join(", ")));
     }
-    let status = if !missing.is_empty()
-        || (!manifest.secrets.is_empty() && !state.secrets_key_present && state.enabled)
-    {
-        IntegrationStatus::Misconfigured
-    } else if state.enabled {
-        IntegrationStatus::Active
-    } else {
-        IntegrationStatus::Disabled
-    };
+    let secrets_ready = missing.is_empty()
+        && (manifest.secrets.is_empty()
+            || state.secrets_key_present
+            || secrets_satisfied_by_env(manifest, state));
+    let status =
+        if !missing.is_empty() || !missing_config.is_empty() || (state.enabled && !secrets_ready) {
+            IntegrationStatus::Misconfigured
+        } else if state.enabled {
+            IntegrationStatus::Active
+        } else {
+            IntegrationStatus::Disabled
+        };
     let tools = manifest
         .ops
         .iter()
@@ -181,29 +195,52 @@ pub fn format_integrations(items: &[IntegrationInspection], filter: Option<&str>
     clip_discord(&lines.join("\n"))
 }
 
+fn secret_present(state: &GuildIntegrationState, name: &str) -> bool {
+    state.stored_secrets.iter().any(|stored| stored == name)
+        || state.available_secrets.iter().any(|stored| stored == name)
+}
+
+fn secrets_satisfied_by_env(manifest: &Manifest, state: &GuildIntegrationState) -> bool {
+    missing_secrets(manifest, state).is_empty()
+}
+
 fn missing_secrets(manifest: &Manifest, state: &GuildIntegrationState) -> Vec<String> {
     if !state.enabled {
         return Vec::new();
     }
     let mut missing = Vec::new();
     if let Some(name) = manifest.auth.secret.as_deref() {
-        if manifest.auth.kind != super::manifest::AuthKind::None
-            && !state.stored_secrets.iter().any(|stored| stored == name)
-        {
+        if manifest.auth.kind != super::manifest::AuthKind::None && !secret_present(state, name) {
             missing.push(name.to_string());
         }
     }
     if let Some(inbound) = &manifest.inbound {
-        if !state
-            .stored_secrets
-            .iter()
-            .any(|stored| stored == &inbound.secret)
-        {
+        if !secret_present(state, &inbound.secret) {
             missing.push(inbound.secret.clone());
         }
     }
     missing.sort();
     missing.dedup();
+    missing
+}
+
+fn missing_config(manifest: &Manifest, state: &GuildIntegrationState) -> Vec<String> {
+    if !state.enabled {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    for (name, decl) in &manifest.config {
+        if !decl.required {
+            continue;
+        }
+        if decl.default_from.is_some() {
+            continue;
+        }
+        if state.present_config.iter().any(|key| key == name) {
+            continue;
+        }
+        missing.push(name.clone());
+    }
     missing
 }
 
@@ -278,6 +315,7 @@ mod tests {
                 disabled_ops: Vec::new(),
                 stored_secrets: Vec::new(),
                 secrets_key_present: true,
+                ..GuildIntegrationState::default()
             },
         );
         assert_eq!(view.status, IntegrationStatus::Misconfigured);
@@ -297,6 +335,7 @@ mod tests {
                 disabled_ops: vec!["add_signup".into()],
                 stored_secrets: vec!["api_key".into(), "webhook_key".into()],
                 secrets_key_present: true,
+                ..GuildIntegrationState::default()
             },
         );
         assert_eq!(view.status, IntegrationStatus::Active);

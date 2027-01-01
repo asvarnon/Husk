@@ -54,7 +54,7 @@ path = "/events/{event_id}"
 auth = false
 access = "read"
 requires = ["VIEW_CHANNEL"]
-description = "Fetch one Raid-Helper event by its message id. Only events for this Discord server are returned."
+description = "Fetch one Raid-Helper raid by its message id, including title, time, and the signup roster. Only events for this Discord server are returned."
 response_max_bytes = 65536
 
 [ops.get_event.params.event_id]
@@ -81,8 +81,50 @@ include = [
   "/startTime",
   "/channelId",
   "/signUps/*/name",
+  "/signUps/*/userId",
   "/signUps/*/className",
   "/signUps/*/specName",
+  "/signUps/*/roleName",
+  "/signUps/*/status",
+]
+
+[ops.get_roster]
+method = "GET"
+path = "/events/{event_id}"
+auth = false
+access = "read"
+requires = ["VIEW_CHANNEL"]
+description = "Fetch the signup roster for one Raid-Helper raid: names, Discord user ids, class, spec, role, and status. Only events for this Discord server are returned."
+response_max_bytes = 65536
+
+[ops.get_roster.params.event_id]
+in = "path"
+type = "string"
+source = "model"
+pattern = "^[0-9]{5,25}$"
+description = "Raid-Helper event id (the Discord message id of the event)."
+
+[[ops.get_roster.guards]]
+kind = "response_field_equals"
+pointer = "/serverId"
+equals = { config = "server_id" }
+
+[[ops.get_roster.guards]]
+kind = "invoker_can_view"
+pointer = "/channelId"
+
+[ops.get_roster.response]
+include = [
+  "/id",
+  "/title",
+  "/startTime",
+  "/channelId",
+  "/signUps/*/name",
+  "/signUps/*/userId",
+  "/signUps/*/className",
+  "/signUps/*/specName",
+  "/signUps/*/roleName",
+  "/signUps/*/status",
 ]
 
 [ops.list_events]

@@ -19,6 +19,10 @@ pub struct Manifest {
     #[serde(default = "default_output_max")]
     pub output_max_bytes: usize,
     pub auth: Auth,
+    /// When true, `base_url` and a configured override may use `http`.
+    /// Default false: production integrations stay HTTPS-only.
+    #[serde(default)]
+    pub allow_http: bool,
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretDecl>,
     #[serde(default)]
@@ -71,6 +75,10 @@ pub enum AuthKind {
 pub struct SecretDecl {
     #[serde(default)]
     pub description: Option<String>,
+    /// Optional `HUSK_*` environment variable used when the guild has not
+    /// stored this secret. The value is never logged or shown.
+    #[serde(default)]
+    pub env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,7 +86,13 @@ pub struct SecretDecl {
 pub struct ConfigDecl {
     #[serde(default)]
     pub default_from: Option<DefaultFrom>,
-    /// Admin-facing note. The executor reads `default_from`, not this text.
+    /// Optional `HUSK_*` environment variable used when the guild has no override.
+    #[serde(default)]
+    pub env: Option<String>,
+    /// When true, an enabled integration is misconfigured until this key is set.
+    #[serde(default)]
+    pub required: bool,
+    /// Admin-facing note. The executor reads `default_from` and `env`, not this text.
     #[serde(default)]
     #[allow(dead_code)]
     pub description: Option<String>,
@@ -338,5 +352,9 @@ impl Manifest {
 
     pub fn output_cap_for(&self, op: &Op) -> usize {
         op.output_max_bytes.unwrap_or(self.output_max_bytes)
+    }
+
+    pub fn secret_env(&self, name: &str) -> Option<&str> {
+        self.secrets.get(name).and_then(|decl| decl.env.as_deref())
     }
 }

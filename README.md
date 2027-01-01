@@ -15,7 +15,7 @@ The bot itself is persona-agnostic — its identity is entirely the `PERSONA` yo
 - **`/remember`.** Use `/remember` in a thread to distill it to long-term memory immediately and archive it.
 - **Web search (optional).** When a SearXNG instance is configured, the model invokes a search tool on its own when a query needs current information. Omit it and the bot runs fine without web search.
 - **Page fetch.** The model can call `fetch_url` to read a public http or https page as Markdown. Private and local addresses are blocked, including the home-lab LAN.
-- **Integrations.** Built-in TOML manifests (Raid-Helper first), plus extra manifests from `HUSK_MANIFESTS_DIR`. Each operation is `read`, `auto_write`, or `confirm_write`. A guild turns one on with `/integrate`. `/integrations` shows status, tools, and config errors. Secrets are stored per guild, encrypted. Optional inbound webhooks post a fixed notice; they never reach the model.
+- **Integrations.** Built-in TOML manifests for Raid-Helper and a game-server bridge, plus extra manifests from `HUSK_MANIFESTS_DIR`. Each operation is `read`, `auto_write`, or `confirm_write`. A guild turns one on with `/integrate`. `/integrations` shows status, tools, and config errors. Secrets are stored per guild, encrypted, or referenced from `HUSK_*` configuration. Optional inbound webhooks post a fixed notice; they never reach the model.
 - **Discord server tools (optional).** A guild can turn on `/server-tools` so the model can list channels, roles, threads, members, messages, invites, and scheduled events, and propose channel, role, overwrite, moderation, invite, cleanup, announcement, poll, event, and thread edits. Routine creates and edits apply immediately. Destructive, moderation, permission, and member-role writes wait for Confirm. Related Confirm-gated writes from the same turn share one Confirm button.
 - **Configurable persona.** The system prompt is the `PERSONA` env var — set it to whatever character or assistant you want.
 
@@ -66,7 +66,8 @@ Copy `.env.example` to `.env`, fill it in, then `docker compose up -d`.
 - [Configuration](docs/configuration.md) — environment, persona, lexicon, web search, page fetch, llama-server
 - [Memory](docs/memory.md) — hot history and long-term recall
 - [Discord server tools](docs/discord-tools.md) — `/server-tools` and Confirm
-- [Integrations](docs/integrations.md) — manifests, Raid-Helper, and webhooks
+- [Integrations](docs/integrations.md) — manifests, Raid-Helper, game-server bridge, and webhooks
+- [MCP client evaluation](docs/mcp-client-evaluation.md) — whether to add a Streamable HTTP MCP adapter
 - [Development](docs/development.md) — build, local testing, and `scripts/verify.sh`
 - [Verification](docs/verification.md) — what each check covers, including `husk --eval`
 
@@ -88,7 +89,7 @@ Each turn recalls server-scoped long-term memory as a labeled reference block. C
 
 ## Integrations
 
-Built-in TOML manifests, Raid-Helper first, are enabled per guild with `/integrate`. Extra manifests load from `HUSK_MANIFESTS_DIR`. `husk --check-manifests` validates them offline. `/integrations` shows status, tools, access tiers, and config errors. Operations declare `read`, `auto_write`, or `confirm_write`. Secrets are encrypted. Inbound webhooks post a fixed notice that never reaches the model. Commands, keys, access tiers, and Cloudflare Tunnel are in [Integrations](docs/integrations.md).
+Built-in TOML manifests for Raid-Helper and the game-server bridge are enabled per guild with `/integrate`. Extra manifests load from `HUSK_MANIFESTS_DIR`. `husk --check-manifests` validates them offline. `/integrations` shows status, tools, access tiers, and config errors. Operations declare `read`, `auto_write`, or `confirm_write`. Secrets are encrypted or read from `HUSK_*` configuration. Inbound webhooks post a fixed notice that never reaches the model. Commands, keys, access tiers, and Cloudflare Tunnel are in [Integrations](docs/integrations.md).
 
 ## Development
 

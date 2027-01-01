@@ -2,7 +2,7 @@
 
 Built-in services are TOML manifests compiled into the binary. Extra `.toml` or `.json` manifests load from `HUSK_MANIFESTS_DIR` at startup, so a new integration does not need a rebuild. A guild turns one on with `/integrate` (Manage Server, not available in DMs). Members do not upload manifests. The [README](../README.md) has the overview and the Compose quick start.
 
-Raid-Helper is the first manifest (`get_event`, `list_events`, and signing yourself up). The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
+Built-in manifests are Raid-Helper and the game-server bridge. Raid-Helper covers `list_events`, `get_event`, `get_roster`, and signing yourself up. The game-server bridge covers `status`, `tps`, and `players` as reads, plus `whitelist` and `admin_command` as Confirm writes. The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup or game-server write waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
 
 ```
 /integrations
@@ -11,6 +11,7 @@ Raid-Helper is the first manifest (`get_event`, `list_events`, and signing yours
 /integrate enable integration:raidhelper
 /integrate op integration:raidhelper op:add_signup enabled:false
 /integrate webhook integration:raidhelper event:event.create channel:#raids
+/integrate config integration:gameserver key:base_url value:https://bridge.example
 /integrate disable integration:raidhelper
 ```
 
@@ -18,7 +19,7 @@ Raid-Helper is the first manifest (`get_event`, `list_events`, and signing yours
 
 ## Manifest files and validation
 
-Startup and `husk --check-manifests` use the same validator. It rejects malformed TOML or JSON, unknown fields, invalid `access` values, `timeout_secs` outside `1`–`30`, `output_max_bytes` outside `1`–`1048576`, duplicate integration ids, tool names that collide with each other or with built-in tools (`web_search`, `fetch_url`, and `discord_*`), and the other invariants already required of a manifest (HTTPS `base_url`, declared secrets, path placeholders, response pointers, and so on).
+Startup and `husk --check-manifests` use the same validator. It rejects malformed TOML or JSON, unknown fields, invalid `access` values, `timeout_secs` outside `1`–`30`, `output_max_bytes` outside `1`–`1048576`, duplicate integration ids, tool names that collide with each other or with built-in tools (`web_search`, `fetch_url`, and `discord_*`), and the other invariants already required of a manifest (HTTPS `base_url` unless `allow_http` is set, declared secrets, path placeholders, response pointers, and so on).
 
 ```bash
 husk --check-manifests
@@ -34,7 +35,33 @@ Startup behavior:
 - A directory file whose `id` matches a built-in replaces that built-in when the file is valid. An invalid replacement is skipped and the compiled-in manifest stays loaded.
 - If `HUSK_MANIFESTS_DIR` is set and the path is missing, startup fails.
 
-`enable` opens a modal for the API key (`/apikey` in the Raid-Helper server) and, if you use webhooks, the Premium webhook key (`/webhooks show`). The reply names the fields that were stored and does not repeat the values. Set `HUSK_SECRETS_KEY` first (`openssl rand -base64 32`). The variable is documented in [Configuration](configuration.md).
+`enable` opens a modal for the API key (`/apikey` in the Raid-Helper server) and, if you use webhooks, the Premium webhook key (`/webhooks show`). The game-server bridge asks for its bearer token the same way. The reply names the fields that were stored and does not repeat the values. Set `HUSK_SECRETS_KEY` first (`openssl rand -base64 32`). The variable is documented in [Configuration](configuration.md).
+
+Non-secret settings use `/integrate config`. A manifest may also declare a `HUSK_*` environment fallback for a secret or config key. Guild storage wins when both are set. `/integrations` reports a missing required key as `misconfigured` and never prints the value.
+
+## Raid-Helper
+
+From Discord, ask for upcoming raids or a roster. `raidhelper__list_events` lists posted events for this guild. `raidhelper__get_event` and `raidhelper__get_roster` return the raid and its signups (name, Discord user id, class, spec, role, status). Only events whose `serverId` matches this guild are returned, and the invoker must be able to view the event channel.
+
+Inbound Premium webhooks stay on the hashed route token. `/integrate webhook` binds one event name to one guild channel. A delivery for guild A cannot post in guild B, even if the JSON body is copied. The notice is a fixed template and never reaches the model.
+
+## Game-server bridge
+
+Husk does not speak RCON or a vendor query protocol. It calls an operator-run HTTP JSON sidecar (or a plugin that implements the same contract):
+
+| Method | Path | Access | Result |
+| --- | --- | --- | --- |
+| `GET` | `/status` | `read` | `online`, `motd`, `version` |
+| `GET` | `/tps` | `read` | `tps`, `mspt` |
+| `GET` | `/players` | `read` | `online`, `max`, `players[].name` |
+| `POST` | `/whitelist` | `confirm_write` | body `player`, `action` (`add` or `remove`) |
+| `POST` | `/command` | `confirm_write` | body `command` |
+
+Auth is `Authorization: Bearer` with the token from `/integrate enable` or `HUSK_GAMESERVER_TOKEN`. Set the bridge URL with `/integrate config integration:gameserver key:base_url value:...` or `HUSK_GAMESERVER_URL`. HTTPS is preferred. The gameserver manifest sets `allow_http = true` so a trusted LAN sidecar may use HTTP. Other manifests stay HTTPS-only.
+
+Reads need View Channel. Whitelist and admin commands need Manage Server, wait for Confirm, and do nothing if the card is cancelled. A member without Manage Server cannot run those writes.
+
+The compiled-in `base_url` is the placeholder `https://gameserver.invalid`. Enable stays `misconfigured` until the real URL is set. Do not commit the token or a private bridge URL.
 
 ## Access tiers
 
@@ -92,3 +119,5 @@ ingress:
 `/integrate webhook` prints a path once, `/hooks/raidhelper/<token>`. Give Raid-Helper the public URL `https://hooks.example.com/hooks/raidhelper/<token>` via `/webhooks set`. Husk stores only a hash of the token. Raid-Helper sends its webhook key in the `Authorization` header. The notice is a fixed template; mentions are disabled; the payload is not sent to the model and cannot sign anyone up. Webhooks require Raid-Helper Premium.
 
 Details the official docs do not settle (rate limits, whether `/webhooks set` is one URL or one per event, retries) are marked in `manifests/raidhelper.toml`.
+
+Whether Husk should also speak Streamable HTTP MCP is evaluated in [MCP client evaluation](mcp-client-evaluation.md). The recommendation is to keep HTTP manifests as the only outbound path for now.

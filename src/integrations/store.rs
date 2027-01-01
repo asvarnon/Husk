@@ -155,6 +155,24 @@ impl IntegrationStore {
             .unwrap_or_default()
     }
 
+    pub async fn set_config(
+        &self,
+        guild: u64,
+        integration: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
+        let mut disk = self.inner.lock().await;
+        disk.guilds
+            .entry(guild.to_string())
+            .or_default()
+            .entry(integration.to_string())
+            .or_default()
+            .config
+            .insert(key.to_string(), value.to_string());
+        self.persist(&disk)
+    }
+
     pub async fn set_enabled(
         &self,
         guild: u64,
@@ -256,6 +274,42 @@ impl IntegrationStore {
         })?;
         bytes.zeroize();
         Ok(Some(text))
+    }
+
+    /// Guild secret first, then the manifest's `HUSK_*` env fallback.
+    pub async fn reveal_secret_or_env(
+        &self,
+        guild: u64,
+        manifest: &crate::integrations::manifest::Manifest,
+        name: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if let Some(value) = self.reveal_secret(guild, &manifest.id, name).await? {
+            return Ok(Some(value));
+        }
+        Ok(manifest
+            .secret_env(name)
+            .and_then(crate::integrations::validate::env_value))
+    }
+
+    /// True when a guild secret is stored or the declared env fallback is set.
+    pub async fn secret_available(
+        &self,
+        guild: u64,
+        manifest: &crate::integrations::manifest::Manifest,
+        name: &str,
+    ) -> bool {
+        if self
+            .stored_secret_names(guild, &manifest.id)
+            .await
+            .iter()
+            .any(|stored| stored == name)
+        {
+            return true;
+        }
+        manifest
+            .secret_env(name)
+            .and_then(crate::integrations::validate::env_value)
+            .is_some()
     }
 
     pub async fn set_webhook(

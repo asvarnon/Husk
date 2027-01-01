@@ -16,6 +16,9 @@ mod tool;
 mod validate;
 pub mod webhook;
 
+#[cfg(test)]
+mod flagship;
+
 pub use crate::tools::OfferedTool;
 pub use catalog::{check_manifests, load_startup};
 pub use confirm::{cancel_id, new_token, PendingRecord, RedisPending};

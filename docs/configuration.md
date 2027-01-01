@@ -21,6 +21,8 @@ All via environment variables (see `.env.example`). `DISCORD_TOKEN`, `LLM_BASE_U
 | `HUSK_SECRETS_KEY` | Optional. 32-byte base64 or hex key for integration secrets. Required before `/integrate` can save a key. |
 | `HUSK_STATE_PATH` | Optional. JSON file for per-guild integration settings. Defaults beside `CONTEXT_FORGE_DB`. |
 | `HUSK_MANIFESTS_DIR` | Optional. Directory of extra `.toml` or `.json` integration manifests. Loaded at startup with the same validator as `husk --check-manifests`. A bad extra file is skipped; a missing directory fails startup. |
+| `HUSK_GAMESERVER_URL` | Optional. Game-server bridge base URL. Used when the guild has not set `base_url` with `/integrate config`. HTTPS is preferred; the gameserver manifest allows HTTP for a trusted LAN sidecar. |
+| `HUSK_GAMESERVER_TOKEN` | Optional. Bearer token for the game-server bridge. Used when the guild has not stored `api_key`. Never logged. A stored guild secret wins over this variable. |
 | `HUSK_WEBHOOK_ADDR` | Optional. `ip:port` socket address for inbound webhooks (e.g. `127.0.0.1:8787`). Unset disables the listener. |
 | `DEV_GUILD_ID` | Optional. Register slash commands to this guild only, so they appear in seconds. Unset registers globally (~1 hour). See [Local development & testing](development.md#local-development--testing). |
 | `CONTEXT_FORGE_ENGLISH_LEXICON` | Optional. `true` enables context-forge's generic English importance scorer. Defaults to `false`. |
