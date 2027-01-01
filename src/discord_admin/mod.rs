@@ -23,7 +23,8 @@ pub use actions::{
 };
 pub use confirm::VerifiedConfirm;
 pub(crate) use policy::discord_timestamp_f;
-pub(crate) use tools::{is_admin_tool_name, schema_tool};
+pub(crate) use tools::is_admin_tool_name;
+pub(crate) use tools::schema_tool;
 
 /// Dummy Confirm payload for eval write stubs. The action is never executed.
 pub(crate) fn stub_admin_pending(summary: String) -> AdminPending {

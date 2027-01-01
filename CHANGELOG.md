@@ -27,6 +27,16 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   requires the `@everyone` role id when `@everyone` is a valid target.
 
 ### Added
+- Startup and `husk --check-manifests` share one strict manifest validator.
+  Unknown fields, invalid access tiers, timeout and output-cap bounds,
+  duplicate ids, and tool-name conflicts are rejected with diagnostics that
+  name the file, tool, and field. Extra manifests load from
+  `HUSK_MANIFESTS_DIR` (TOML or JSON) without a rebuild. A bad extra file is
+  skipped at startup and listed as `error` in `/integrations`. Built-in
+  manifests still refuse to boot when invalid. `/integrations` shows each
+  integration's status (`active`, `disabled`, `misconfigured`, `error`),
+  tools and access tiers, key limits, and actionable config errors. CLI,
+  logs, and Discord output do not include secret values.
 - External integration tools use a per-tool HTTP timeout (default 10s,
   manifest `timeout_secs` from 1 to 30) and stop when the current LLM round
   has less time left. Response bodies are capped while reading, and labeled

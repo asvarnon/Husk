@@ -20,6 +20,21 @@ use crate::handler::BotData;
 use crate::perms::{self, InteractionPerms};
 use crate::tools::ToolContext;
 
+pub fn integrations_command() -> CreateCommand {
+    CreateCommand::new("integrations")
+        .description("Show integration status, tools, access tiers, and config errors.")
+        .dm_permission(false)
+        .default_member_permissions(Permissions::MANAGE_GUILD)
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::String,
+                "integration",
+                "Optional integration id to inspect",
+            )
+            .required(false),
+        )
+}
+
 pub fn integrate_command() -> CreateCommand {
     CreateCommand::new("integrate")
         .description("Enable a built-in service for this server.")
@@ -115,6 +130,55 @@ fn ephemeral(content: impl Into<String>) -> CreateInteractionResponse {
             .ephemeral(true)
             .allowed_mentions(no_mentions()),
     )
+}
+
+pub async fn handle_integrations(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {
+    let Some(guild) = cmd.guild_id.map(|id| id.get()) else {
+        let _ = cmd
+            .create_response(ctx, ephemeral("`/integrations` only works in a server."))
+            .await;
+        return;
+    };
+    if !manage_guild(cmd) {
+        let _ = cmd
+            .create_response(
+                ctx,
+                ephemeral("You need Manage Server to inspect integrations."),
+            )
+            .await;
+        return;
+    }
+    let filter = cmd.data.options.iter().find_map(|opt| match &opt.value {
+        CommandDataOptionValue::String(value) if opt.name == "integration" => Some(value.as_str()),
+        _ => None,
+    });
+    let mut states = Vec::new();
+    for manifest in &data.manifests {
+        states.push((
+            manifest.id.clone(),
+            super::inspect::GuildIntegrationState {
+                enabled: data.store.is_enabled(guild, &manifest.id).await,
+                disabled_ops: data.store.disabled_ops(guild, &manifest.id).await,
+                stored_secrets: data.store.stored_secret_names(guild, &manifest.id).await,
+                secrets_key_present: data.store.has_key(),
+            },
+        ));
+    }
+    let catalog = super::catalog::Catalog {
+        loaded: data
+            .manifests
+            .iter()
+            .zip(data.manifest_files.iter())
+            .map(|(manifest, file)| super::catalog::LoadedManifest {
+                file: file.clone(),
+                manifest: (**manifest).clone(),
+            })
+            .collect(),
+        failed: data.manifest_errors.clone(),
+    };
+    let views = super::inspect::inspect_catalog(&catalog, &states);
+    let content = super::inspect::format_integrations(&views, filter);
+    let _ = cmd.create_response(ctx, ephemeral(content)).await;
 }
 
 pub async fn handle_integrate(ctx: &Context, data: &BotData, cmd: &CommandInteraction) {

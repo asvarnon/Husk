@@ -1,10 +1,14 @@
 //! Manifest-driven integrations. Built-in TOML is compiled in and checked at
-//! startup. Guilds enable an integration; they cannot upload a manifest.
+//! startup. Extra manifests load from `HUSK_MANIFESTS_DIR` without a rebuild.
+//! Guilds enable an integration; they cannot upload a manifest.
 
+pub mod catalog;
 pub mod command;
 mod confirm;
+mod diagnostic;
 mod executor;
 mod guards;
+mod inspect;
 mod manifest;
 mod project;
 mod store;
@@ -13,13 +17,13 @@ mod validate;
 pub mod webhook;
 
 pub use crate::tools::OfferedTool;
+pub use catalog::{check_manifests, load_startup};
 pub use confirm::{cancel_id, new_token, PendingRecord, RedisPending};
 pub use executor::Executor;
 pub use manifest::Manifest;
 pub(crate) use project::label_untrusted;
 pub use store::{parse_secrets_key, IntegrationStore};
 pub use tool::ManifestTool;
-pub use validate::load_builtin;
 
 use crate::tools::{FetchUrlTool, ToolContext, ToolSet, WebSearchTool};
 use std::sync::Arc;

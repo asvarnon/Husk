@@ -118,4 +118,6 @@ expect_err "invalid HUSK_SECRETS_KEY" "HUSK_SECRETS_KEY" \
   HUSK_SECRETS_KEY=bad \
   "$bin" --check
 
-expect_err "unknown flag --bogus" "usage: husk [--check | --eval <cases.json> [--runs N] [--out <report.json>]]" "$bin" --bogus
+expect_ok "built-in manifests --check-manifests" "$bin" --check-manifests
+
+expect_err "unknown flag --bogus" "usage: husk [--check | --check-manifests [path] | --eval <cases.json> [--runs N] [--out <report.json>]]" "$bin" --bogus

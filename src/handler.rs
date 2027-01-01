@@ -83,6 +83,10 @@ pub struct BotData {
     /// Live scorer — swapped in-place after every `/lexicon` write; no restart needed.
     pub live_scorer: Arc<RwLock<Option<ConfigLexiconScorer>>>,
     pub manifests: Vec<Arc<Manifest>>,
+    /// Source file for each loaded manifest, same order as `manifests`.
+    pub manifest_files: Vec<String>,
+    /// Extra manifests that failed validation. Built-ins never land here.
+    pub manifest_errors: Vec<crate::integrations::catalog::FailedManifest>,
     pub executor: Arc<crate::integrations::Executor>,
     pub store: Arc<crate::integrations::IntegrationStore>,
 }
@@ -177,6 +181,9 @@ impl EventHandler for Handler {
                 "lexicon" => self.handle_slash_lexicon(&ctx, &cmd).await,
                 "integrate" => {
                     integrations::command::handle_integrate(&ctx, &self.data, &cmd).await
+                }
+                "integrations" => {
+                    integrations::command::handle_integrations(&ctx, &self.data, &cmd).await
                 }
                 "server-tools" => {
                     crate::discord_admin::handle_server_tools(&ctx, &self.data, &cmd).await
@@ -694,6 +701,7 @@ fn slash_commands() -> Vec<CreateCommand> {
             .description("Distill this thread into long-term memory and archive it.")
             .dm_permission(false),
         integrations::command::integrate_command(),
+        integrations::command::integrations_command(),
         crate::discord_admin::server_tools_command(),
         // Manage Server is the default. Guild admins can override that in Discord, and the
         // lexicon is one global file, so `lexicon_gate` also requires `HUSK_OWNER_ID`.
