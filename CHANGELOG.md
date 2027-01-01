@@ -13,6 +13,10 @@ tags that build the `ghcr.io/asvarnon/husk` image.
   ids out of the Confirm preview. `invoker_can_view` may read a bound channel
   parameter, and Confirm writes rerun those guards even when the operation
   has no preflight read.
+- Raid-Helper `create_event` treats `channel_id` as optional and posts in the
+  current channel when it is omitted. The destination guard also requires
+  `SEND_MESSAGES` for the invoker and the bot, both before Confirm and when
+  Confirm is clicked.
 - Raid-Helper and the game-server bridge are curated catalog entries. They stay
   hidden from `/integrations` and off the LLM tool list until a Manage Server
   member runs `/integrations install`. `/integrations catalog` lists each

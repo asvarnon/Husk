@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::manifest::{Guard, ValueRef};
 use super::project::scalar_at;
-use crate::perms::{ChannelView, ViewCheck};
+use crate::perms::{ChannelView, SendCheck, ViewCheck};
 
 pub struct GuardEnv<'a> {
     pub response: &'a Value,
@@ -34,7 +34,11 @@ async fn check_one(guard: &Guard, env: &GuardEnv<'_>) -> Result<(), String> {
             }
             Ok(())
         }
-        Guard::InvokerCanView { pointer, param } => {
+        Guard::InvokerCanView {
+            pointer,
+            param,
+            require_send,
+        } => {
             let (raw, label) = channel_guard_value(pointer.as_deref(), param.as_deref(), env)?;
             let channel_id: u64 = raw
                 .parse()
@@ -45,6 +49,15 @@ async fn check_one(guard: &Guard, env: &GuardEnv<'_>) -> Result<(), String> {
             }
             if !view.allowed() {
                 return Err("denied: you cannot view that channel".into());
+            }
+            if *require_send {
+                let send: SendCheck = env.channels.can_send(env.guild_id, channel_id).await;
+                if !send.found_in_guild {
+                    return Err("denied: that channel is not in this server".into());
+                }
+                if !send.allowed() {
+                    return Err("denied: you cannot send messages in that channel".into());
+                }
             }
             Ok(())
         }
@@ -160,7 +173,10 @@ mod tests {
         let params = BTreeMap::new();
         let mut config = BTreeMap::new();
         config.insert("server_id".into(), "42".into());
-        let channels = MapChannelView { rows: vec![] };
+        let channels = MapChannelView {
+            rows: vec![],
+            ..Default::default()
+        };
         let guard = Guard::ResponseFieldEquals {
             pointer: "/serverId".into(),
             equals: ValueRef {
@@ -191,7 +207,10 @@ mod tests {
         let params = BTreeMap::new();
         let mut config = BTreeMap::new();
         config.insert("server_id".into(), "42".into());
-        let channels = MapChannelView { rows: vec![] };
+        let channels = MapChannelView {
+            rows: vec![],
+            ..Default::default()
+        };
         let guard = Guard::ResponseFieldEquals {
             pointer: "/serverId".into(),
             equals: ValueRef {
@@ -213,8 +232,12 @@ mod tests {
         let guard = Guard::InvokerCanView {
             pointer: Some("/channelId".into()),
             param: None,
+            require_send: false,
         };
-        let other_guild = MapChannelView { rows: vec![] };
+        let other_guild = MapChannelView {
+            rows: vec![],
+            ..Default::default()
+        };
         let err = check_guards(
             std::slice::from_ref(&guard),
             &env(&response, &params, &config, &other_guild),
@@ -225,6 +248,7 @@ mod tests {
 
         let bot_blind = MapChannelView {
             rows: vec![(42, 55, true, false)],
+            ..Default::default()
         };
         let err = check_guards(
             std::slice::from_ref(&guard),
@@ -236,6 +260,7 @@ mod tests {
 
         let ok = MapChannelView {
             rows: vec![(42, 55, true, true)],
+            ..Default::default()
         };
         check_guards(&[guard], &env(&response, &params, &config, &ok))
             .await
@@ -251,8 +276,12 @@ mod tests {
         let guard = Guard::InvokerCanView {
             pointer: None,
             param: Some("channel_id".into()),
+            require_send: false,
         };
-        let other_guild = MapChannelView { rows: vec![] };
+        let other_guild = MapChannelView {
+            rows: vec![],
+            ..Default::default()
+        };
         let err = check_guards(
             std::slice::from_ref(&guard),
             &env(&response, &params, &config, &other_guild),
@@ -263,6 +292,7 @@ mod tests {
 
         let hidden = MapChannelView {
             rows: vec![(42, 55, false, true)],
+            ..Default::default()
         };
         let err = check_guards(
             std::slice::from_ref(&guard),
@@ -274,6 +304,39 @@ mod tests {
 
         let ok = MapChannelView {
             rows: vec![(42, 55, true, true)],
+            ..Default::default()
+        };
+        check_guards(&[guard], &env(&response, &params, &config, &ok))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invoker_can_view_require_send_denies_view_without_send() {
+        let response = json!({});
+        let mut params = BTreeMap::new();
+        params.insert("channel_id".into(), json!("55"));
+        let config = BTreeMap::new();
+        let guard = Guard::InvokerCanView {
+            pointer: None,
+            param: Some("channel_id".into()),
+            require_send: true,
+        };
+        let view_only = MapChannelView {
+            rows: vec![(42, 55, true, true)],
+            send_rows: vec![(42, 55, false, true)],
+        };
+        let err = check_guards(
+            std::slice::from_ref(&guard),
+            &env(&response, &params, &config, &view_only),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cannot send"), "{err}");
+
+        let ok = MapChannelView {
+            rows: vec![(42, 55, true, true)],
+            send_rows: vec![(42, 55, true, true)],
         };
         check_guards(&[guard], &env(&response, &params, &config, &ok))
             .await
@@ -291,7 +354,10 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("signup_id".into(), json!("4"));
         let config = BTreeMap::new();
-        let channels = MapChannelView { rows: vec![] };
+        let channels = MapChannelView {
+            rows: vec![],
+            ..Default::default()
+        };
         let guard = Guard::ArrayItemFieldEquals {
             array_pointer: "/signUps".into(),
             match_pointer: "/id".into(),

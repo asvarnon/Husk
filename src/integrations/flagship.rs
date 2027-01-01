@@ -33,6 +33,7 @@ fn cx(guild: u64, perms: Permissions) -> ToolContext {
         private_thread: false,
         channels: Arc::new(MapChannelView {
             rows: vec![(guild, 55, true, true)],
+            ..Default::default()
         }),
         turn: crate::tools::TurnLimits::new(),
     }
@@ -304,6 +305,7 @@ async fn raidhelper_create_event_validates_previews_and_posts_after_confirm() {
     );
     context.channels = Arc::new(MapChannelView {
         rows: vec![(12345, 55000, true, true)],
+        ..Default::default()
     });
     let tool = game_tool(manifest.clone(), "create_event", store.clone());
 
@@ -440,6 +442,7 @@ async fn raidhelper_create_event_denies_hidden_and_foreign_channels() {
     );
     hidden.channels = Arc::new(MapChannelView {
         rows: vec![(12345, 55000, false, true)],
+        ..Default::default()
     });
     match tool.call(&hidden, create_args()).await {
         ToolOutcome::Result(text) => {
@@ -455,6 +458,7 @@ async fn raidhelper_create_event_denies_hidden_and_foreign_channels() {
     );
     foreign.channels = Arc::new(MapChannelView {
         rows: vec![(999, 55000, true, true)],
+        ..Default::default()
     });
     match tool.call(&foreign, create_args()).await {
         ToolOutcome::Result(text) => {
@@ -463,6 +467,146 @@ async fn raidhelper_create_event_denies_hidden_and_foreign_channels() {
         }
         ToolOutcome::NeedsConfirmation(_) => panic!("foreign channel asked for confirm"),
     }
+    assert!(recorded.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn raidhelper_create_event_defaults_omitted_channel_to_the_current_channel() {
+    let recorded = Arc::new(CreateRecorded {
+        writes: Mutex::new(Vec::new()),
+    });
+    let base = serve_raidhelper_create(recorded.clone()).await;
+    let mut manifest = load_builtin_id("raidhelper");
+    manifest.base_url = base;
+    let store = IntegrationStore::memory();
+    store.set_enabled(12345, "raidhelper", true).await.unwrap();
+    store
+        .set_secret(12345, "raidhelper", "api_key", "raid-key")
+        .await
+        .unwrap();
+    let mut context = cx(
+        12345,
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    );
+    context.channel_id = ChannelId::new(55000);
+    context.perm_channel_id = ChannelId::new(55000);
+    context.channels = Arc::new(MapChannelView {
+        rows: vec![(12345, 55000, true, true)],
+        ..Default::default()
+    });
+    let tool = game_tool(manifest, "create_event", store);
+    match tool
+        .call(
+            &context,
+            serde_json::json!({
+                "title": "Hyjal",
+                "date": "02-01-2027",
+                "time": "20:00"
+            }),
+        )
+        .await
+    {
+        ToolOutcome::NeedsConfirmation(PendingAction::Integration(action)) => {
+            assert_eq!(action.params.get("channel_id").unwrap(), "55000");
+            assert!(!action.summary.contains("55000"), "{}", action.summary);
+        }
+        ToolOutcome::Result(text) => panic!("expected confirm, got {text}"),
+        ToolOutcome::NeedsConfirmation(_) => panic!("expected integration confirm"),
+    }
+    assert!(recorded.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn raidhelper_create_event_denies_destination_without_send_messages() {
+    let recorded = Arc::new(CreateRecorded {
+        writes: Mutex::new(Vec::new()),
+    });
+    let base = serve_raidhelper_create(recorded.clone()).await;
+    let mut manifest = load_builtin_id("raidhelper");
+    manifest.base_url = base;
+    let store = IntegrationStore::memory();
+    store.set_enabled(12345, "raidhelper", true).await.unwrap();
+    store
+        .set_secret(12345, "raidhelper", "api_key", "raid-key")
+        .await
+        .unwrap();
+    let mut context = cx(
+        12345,
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    );
+    context.channels = Arc::new(MapChannelView {
+        rows: vec![(12345, 55000, true, true)],
+        send_rows: vec![(12345, 55000, false, true)],
+    });
+    let tool = game_tool(manifest.clone(), "create_event", store.clone());
+    match tool.call(&context, create_args()).await {
+        ToolOutcome::Result(text) => {
+            assert!(text.contains("denied"), "{text}");
+            assert!(text.contains("cannot send"), "{text}");
+        }
+        ToolOutcome::NeedsConfirmation(_) => {
+            panic!("read-only destination asked for confirm")
+        }
+    }
+    assert!(recorded.writes.lock().unwrap().is_empty());
+
+    let mut allowed = cx(
+        12345,
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    );
+    allowed.channels = Arc::new(MapChannelView {
+        rows: vec![(12345, 55000, true, true)],
+        send_rows: vec![(12345, 55000, true, true)],
+    });
+    let overrides = store.config_overrides(12345, "raidhelper").await;
+    let prepared = prepare(
+        &manifest,
+        "create_event",
+        &allowed,
+        &create_args(),
+        true,
+        true,
+        &overrides,
+    )
+    .expect("prepare");
+    let exec = Executor::for_tests();
+    exec.prepare_write(
+        &manifest,
+        "create_event",
+        &prepared,
+        &allowed,
+        Some("raid-key"),
+    )
+    .await
+    .expect("pending");
+
+    let mut revoked = allowed;
+    revoked.channels = Arc::new(MapChannelView {
+        rows: vec![(12345, 55000, true, true)],
+        send_rows: vec![(12345, 55000, false, true)],
+    });
+    let proof = crate::discord_admin::VerifiedConfirm::verify_ids(7, 12345, 7, 12345).unwrap();
+    let err = exec
+        .execute_confirmed_with_config(
+            &manifest,
+            &crate::tools::IntegrationPending {
+                integration_id: "raidhelper".into(),
+                op_name: "create_event".into(),
+                guild_id: 12345,
+                invoker_id: 7,
+                summary: prepared.summary.clone(),
+                params: prepared.params.clone(),
+            },
+            &revoked,
+            Some("raid-key"),
+            &overrides,
+            proof,
+        )
+        .await
+        .unwrap_err();
+    let text = err.into_tool_text();
+    assert!(text.contains("denied"), "{text}");
+    assert!(text.contains("cannot send"), "{text}");
     assert!(recorded.writes.lock().unwrap().is_empty());
 }
 

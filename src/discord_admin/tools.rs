@@ -2325,7 +2325,10 @@ mod tests {
             bot_roles: vec![],
             timed_out: false,
             private_thread: false,
-            channels: Arc::new(MapChannelView { rows: vec![] }),
+            channels: Arc::new(MapChannelView {
+                rows: vec![],
+                ..Default::default()
+            }),
             turn: crate::tools::TurnLimits::new(),
         }
     }

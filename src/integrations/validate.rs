@@ -292,6 +292,27 @@ fn validate_op(manifest: &Manifest, name: &str, op: &Op) -> Vec<String> {
                 }
             }
         }
+        if param.default_from.is_some() {
+            if param.source != SourceKind::Model {
+                errors.push(format!(
+                    "op '{name}' param '{pname}' default_from is only valid on model params"
+                ));
+            }
+            if param.required != Some(false) {
+                errors.push(format!(
+                    "op '{name}' param '{pname}' default_from needs required = false"
+                ));
+            }
+        }
+        if param.location == ParamIn::Path
+            && param.source == SourceKind::Model
+            && !param.model_required()
+            && param.default_from.is_none()
+        {
+            errors.push(format!(
+                "op '{name}' optional path param '{pname}' needs default_from"
+            ));
+        }
         if param.location == ParamIn::Path {
             path_params.insert(pname.clone());
             if param.pattern.is_none() {
@@ -434,23 +455,25 @@ fn validate_guard(manifest: &Manifest, op_name: &str, op: &Op, guard: &Guard) ->
             errors.extend(validate_value_ref(manifest, op_name, equals));
             vec![pointer.as_str()]
         }
-        Guard::InvokerCanView { pointer, param } => match (pointer.as_deref(), param.as_deref()) {
-            (Some(pointer), None) => vec![pointer],
-            (None, Some(name)) => {
-                if !op.params.contains_key(name) {
-                    errors.push(format!(
-                        "op '{op_name}' guard param '{name}' is not a param"
-                    ));
+        Guard::InvokerCanView { pointer, param, .. } => {
+            match (pointer.as_deref(), param.as_deref()) {
+                (Some(pointer), None) => vec![pointer],
+                (None, Some(name)) => {
+                    if !op.params.contains_key(name) {
+                        errors.push(format!(
+                            "op '{op_name}' guard param '{name}' is not a param"
+                        ));
+                    }
+                    vec![]
                 }
-                vec![]
+                _ => {
+                    errors.push(format!(
+                        "op '{op_name}' invoker_can_view must set exactly one of pointer or param"
+                    ));
+                    vec![]
+                }
             }
-            _ => {
-                errors.push(format!(
-                    "op '{op_name}' invoker_can_view must set exactly one of pointer or param"
-                ));
-                vec![]
-            }
-        },
+        }
         Guard::ArrayItemFieldEquals {
             array_pointer,
             match_pointer,

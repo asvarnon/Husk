@@ -243,7 +243,14 @@ pub fn prepare(
         ));
     }
     let config = resolve_config(manifest, guild_id, config_overrides);
-    let params = bind_params(op, args, cx.invoker_id.get(), guild_id, &config)?;
+    let params = bind_params(
+        op,
+        args,
+        cx.invoker_id.get(),
+        guild_id,
+        cx.perm_channel_id.get(),
+        &config,
+    )?;
     let summary = summarize(manifest, op_name, &params);
     let base_url = effective_base_url(manifest, &config)?;
     Ok(Prepared {
@@ -387,23 +394,25 @@ pub fn bind_params(
     args: &Value,
     invoker_id: u64,
     guild_id: u64,
+    channel_id: u64,
     config: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Value>, ExecError> {
     let map = args.as_object();
     let mut bound = BTreeMap::new();
     for (name, param) in &op.params {
         let value = match param.source {
-            SourceKind::Model => {
-                let Some(raw) = map.and_then(|m| m.get(name)) else {
-                    if param.model_required() {
-                        return Err(ExecError::Failed(format!(
-                            "error: missing argument '{name}'"
-                        )));
-                    }
-                    continue;
-                };
-                raw.clone()
-            }
+            SourceKind::Model => match map.and_then(|m| m.get(name)) {
+                Some(raw) => raw.clone(),
+                None if param.default_from == Some(ParamDefaultFrom::Channel) => {
+                    Value::String(channel_id.to_string())
+                }
+                None if param.model_required() => {
+                    return Err(ExecError::Failed(format!(
+                        "error: missing argument '{name}'"
+                    )));
+                }
+                None => continue,
+            },
             SourceKind::Invoker => Value::String(invoker_id.to_string()),
             SourceKind::Guild => Value::String(guild_id.to_string()),
             SourceKind::Config => {
@@ -981,6 +990,7 @@ mod tests {
             private_thread: false,
             channels: Arc::new(MapChannelView {
                 rows: vec![(42, 55, true, true)],
+                ..Default::default()
             }),
             turn: crate::tools::TurnLimits::new(),
         }
@@ -996,7 +1006,7 @@ mod tests {
             "userId": "999999"
         });
         let config = resolve_config(&manifest, 42, &BTreeMap::new());
-        let bound = bind_params(op, &args, 7, 42, &config).unwrap();
+        let bound = bind_params(op, &args, 7, 42, 1, &config).unwrap();
         assert_eq!(bound.get("userId").unwrap(), "7");
         assert_eq!(bound.get("event_id").unwrap(), "123456");
         let sneaky = serde_json::json!({
@@ -1033,7 +1043,7 @@ mod tests {
         validate_model_args(op, &args).unwrap();
         let guild = 123456789012345678u64;
         let config = resolve_config(&manifest, guild, &BTreeMap::new());
-        let bound = bind_params(op, &args, 7, guild, &config).unwrap();
+        let bound = bind_params(op, &args, 7, guild, 1, &config).unwrap();
         assert_eq!(
             bound.get("guild_id").unwrap(),
             &Value::String(guild.to_string())
@@ -1075,6 +1085,22 @@ mod tests {
         });
         let err = validate_model_args(op, &missing).unwrap_err();
         assert!(err.into_tool_text().contains("title"));
+
+        let omitted = serde_json::json!({
+            "title": "Hyjal",
+            "date": "02-01-2027",
+            "time": "20:00"
+        });
+        validate_model_args(op, &omitted).unwrap();
+        let bound = bind_params(op, &omitted, 7, guild, 55000, &config).unwrap();
+        assert_eq!(bound.get("channel_id").unwrap(), "55000");
+        let url = build_url(&manifest.base_url, &op.path, &bound, &op.params, false).unwrap();
+        assert!(
+            url.path()
+                .ends_with(&format!("/servers/{guild}/channels/55000/event")),
+            "{}",
+            url.path()
+        );
     }
 
     #[test]
@@ -1083,7 +1109,7 @@ mod tests {
         let op = manifest.op("list_events").unwrap();
         let guild = 123456789012345678u64;
         let config = resolve_config(&manifest, guild, &BTreeMap::new());
-        let bound = bind_params(op, &Value::Null, 7, guild, &config).unwrap();
+        let bound = bind_params(op, &Value::Null, 7, guild, 1, &config).unwrap();
         assert_eq!(
             bound.get("guild_id").unwrap(),
             &Value::String(guild.to_string())
@@ -1142,7 +1168,7 @@ mod tests {
         let op = manifest.op("get_event").unwrap();
         let args = serde_json::json!({"event_id": "123456"});
         let config = resolve_config(&manifest, 42, &BTreeMap::new());
-        let params = bind_params(op, &args, 7, 42, &config).unwrap();
+        let params = bind_params(op, &args, 7, 42, 1, &config).unwrap();
         let prepared = Prepared {
             summary: String::new(),
             params,
@@ -1265,7 +1291,7 @@ include = ["/ok"]
     fn prepared_for(manifest: &Manifest, op_name: &str, args: &Value) -> Prepared {
         let op = manifest.op(op_name).unwrap();
         let config = resolve_config(manifest, 42, &BTreeMap::new());
-        let params = bind_params(op, args, 7, 42, &config).unwrap();
+        let params = bind_params(op, args, 7, 42, 1, &config).unwrap();
         Prepared {
             summary: summarize(manifest, op_name, &params),
             params,
