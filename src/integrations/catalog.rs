@@ -818,6 +818,13 @@ include = ["/ok"]
             report.text
         );
         assert!(
+            report
+                .text
+                .contains("raidhelper__create_event (confirm_write)"),
+            "{}",
+            report.text
+        );
+        assert!(
             report.text.contains("gameserver__status (read)"),
             "{}",
             report.text

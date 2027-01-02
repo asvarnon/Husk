@@ -1,11 +1,18 @@
 # Raid-Helper API v4. Checked against the official docs (JS bundle of
-# https://raid-helper.dev/documentation/api) on 2026-12-15.
+# https://raid-helper.dev/documentation/api) on 2026-12-15, and the create-event
+# page of that same documentation on 2027-01-01.
 #
 # Verified there:
 # - Base URL https://raid-helper.xyz/api/v4
 # - Authorization is the raw server API key from /apikey (no "Bearer").
 # - GET /events/{id} is public. GET /servers/{id}/events requires the key and
 #   returns postedEvents.
+# - POST /servers/{id}/channels/{channel}/event creates an event. The only
+#   required body field is leaderId (string). Optional top-level body fields
+#   used here: templateId, date, time, title, description. date is the server's
+#   input format or a unix timestamp; time is the event time or a unix
+#   timestamp. duration is documented under advancedSettings as minutes, not as
+#   a top-level body field, and this manifest cannot send objects.
 # - POST /events/{id}/signups takes userId, className, and specName. The docs say
 #   not to send specName when the template has no specs, and to read the event's
 #   classes array for valid class names. This manifest does not check the array
@@ -29,7 +36,7 @@
 
 id = "raidhelper"
 display_name = "Raid-Helper"
-description = "Raid-Helper events, rosters, and signups for this Discord server."
+description = "Raid-Helper events, rosters, signups, and event creation for this Discord server."
 base_url = "https://raid-helper.xyz/api/v4"
 response_max_bytes = 65536
 timeout_secs = 10
@@ -203,6 +210,90 @@ pointer = "/channelId"
 
 [ops.add_signup.response]
 include = ["/status", "/event/title"]
+
+[ops.create_event]
+method = "POST"
+path = "/servers/{guild_id}/channels/{channel_id}/event"
+auth = true
+access = "confirm_write"
+requires = ["VIEW_CHANNEL", "SEND_MESSAGES"]
+preview = "Create Raid-Helper event {title} on {date} at {time}?"
+description = "Create a Raid-Helper event in a channel you can view and send messages in. Call this tool immediately when the user asks to create a raid or event. Husk automatically displays a Discord Confirm button before applying anything, so do not ask for confirmation in chat first. The person who asked is set as the event leader. Omit channel_id to post in the current channel, including when the user says here. date is this server's Raid-Helper input format or a unix timestamp. time is the event time or a unix timestamp. Omit templateId to use the server default. Omit description when there is none."
+response_max_bytes = 65536
+
+[ops.create_event.params.guild_id]
+in = "path"
+type = "string"
+source = "guild"
+pattern = "^[0-9]{5,25}$"
+
+[ops.create_event.params.channel_id]
+in = "path"
+type = "string"
+source = "model"
+required = false
+default_from = "channel"
+pattern = "^[0-9]{5,25}$"
+description = "Optional Discord channel id where the event should be posted. Omit it to use the current channel, including when the user says here. If you pass a channel id, it must match ^[0-9]{5,25}$. The channel must be in this server, and both you and the bot must be able to view it and send messages there."
+
+[ops.create_event.params.leaderId]
+in = "body"
+type = "string"
+source = "invoker"
+
+[ops.create_event.params.title]
+in = "body"
+type = "string"
+source = "model"
+max_length = 100
+description = "Event title."
+
+[ops.create_event.params.date]
+in = "body"
+type = "string"
+source = "model"
+max_length = 32
+description = "Event date in this server's Raid-Helper input format, or a unix timestamp."
+
+[ops.create_event.params.time]
+in = "body"
+type = "string"
+source = "model"
+max_length = 32
+description = "Event time, or a unix timestamp."
+
+[ops.create_event.params.description]
+in = "body"
+type = "string"
+source = "model"
+required = false
+max_length = 1000
+description = "Event description. Omit when there is none."
+
+[ops.create_event.params.templateId]
+in = "body"
+type = "string"
+source = "model"
+required = false
+max_length = 40
+description = "Raid-Helper template id. Omit to use the server default."
+
+[[ops.create_event.guards]]
+kind = "invoker_can_view"
+param = "channel_id"
+require_send = true
+
+[ops.create_event.response]
+include = [
+  "/status",
+  "/event/id",
+  "/event/title",
+  "/event/date",
+  "/event/time",
+  "/event/startTime",
+  "/event/channelId",
+  "/event/leaderId",
+]
 
 [inbound]
 auth = "shared_header"

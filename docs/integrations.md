@@ -2,7 +2,7 @@
 
 Raid-Helper and the game-server bridge are curated catalog manifests compiled into the binary. They stay hidden from `/integrations status` and off the LLM tool list until a guild installs them. Extra `.toml` or `.json` manifests load from `HUSK_MANIFESTS_DIR` at startup, so a host-provided integration does not need a rebuild. The bot owner can also upload a custom `.toml` manifest with `/integrations onboard`; Husk validates it, stores it in the data directory, and hot-loads it with no restart. A guild turns an installed or host-provided integration on with `/integrate` (Manage Server, not available in DMs). The [README](../README.md) has the overview and the Compose quick start.
 
-Catalog manifests are Raid-Helper and the game-server bridge. Raid-Helper covers `list_events`, `get_event`, `get_roster`, and signing yourself up. The game-server bridge covers `status`, `tps`, and `players` as reads, plus `whitelist` and `admin_command` as Confirm writes. The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup or game-server write waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
+Catalog manifests are Raid-Helper and the game-server bridge. Raid-Helper covers `list_events`, `get_event`, `get_roster`, signing yourself up, and creating an event. The game-server bridge covers `status`, `tps`, and `players` as reads, plus `whitelist` and `admin_command` as Confirm writes. The model only sees arguments it is allowed to choose. Your Discord user id is filled in by Husk, and a signup, event create, or game-server write waits for a Confirm button that only you can press. Permission checks use Discord's own bits for you and for the bot, in the parent channel when the conversation is a thread. There is no per-role override of model-triggered tools yet; `/integrate op` turns an operation off for the whole server.
 
 ```
 /integrations catalog
@@ -50,6 +50,8 @@ Non-secret settings use `/integrate config`. A manifest may also declare a `HUSK
 
 From Discord, ask for upcoming raids or a roster. `raidhelper__list_events` lists posted events for this guild. `raidhelper__get_event` and `raidhelper__get_roster` return the raid and its signups (name, Discord user id, class, spec, role, status). Only events whose `serverId` matches this guild are returned, and the invoker must be able to view the event channel.
 
+`raidhelper__create_event` posts a new Raid-Helper event with `POST /servers/{guild_id}/channels/{channel_id}/event`. Husk fills `guild_id` from this Discord server and `leaderId` from the person who asked. The model chooses `title`, `date`, and `time`, and may add `channel_id`, `description`, or `templateId`. Omit `channel_id` to post in the current channel, including when the user says here. A public thread uses its parent channel. If the model passes a `channel_id`, Husk still requires `^[0-9]{5,25}$`. The live v4 docs require only `leaderId`; Husk also requires title, date, and time so the Confirm card can stay readable without snowflake ids. `duration` is documented under `advancedSettings`, which this manifest does not send. The target channel must be in this server, and both you and the bot must be able to view it and send messages there. That check runs before Confirm and again when Confirm is clicked. The Confirm preview names the title, date, and time. It does not show channel, guild, or leader ids.
+
 Inbound Premium webhooks stay on the hashed route token. `/integrate webhook` binds one event name to one guild channel. A delivery for guild A cannot post in guild B, even if the JSON body is copied. The notice is a fixed template and never reaches the model.
 
 ## Game-server bridge
@@ -91,13 +93,13 @@ Missing or invalid `access` never becomes an unconfirmed write:
 - `confirm = true` on `read` or `auto_write` is rejected.
 - Omitted `requires` uses `VIEW_CHANNEL` for reads, `VIEW_CHANNEL` and `SEND_MESSAGES` for `auto_write`, and `MANAGE_GUILD` for `confirm_write`.
 
-Raid-Helper `add_signup` is `confirm_write`. Existing guild enablement is unchanged.
+Raid-Helper `add_signup` and `create_event` are `confirm_write`. Existing guild enablement is unchanged.
 
 ### Confirm previews
 
 A `confirm_write` operation may set `preview`, a human-readable template. `{param}` is filled from the bound arguments after validation. Inserted values are mention-sanitized, backticks are neutralized, and missing optional params are omitted. When `preview` is absent, Husk builds a short fallback from the integration name, the operation name, and model arguments that are not internal ids.
 
-Clicking Confirm removes the buttons and shows muted `-# Applying 1 server change…` subtext, matching Discord server-tool Confirm clicks. Before the upstream write, Husk rebuilds `VerifiedConfirm` from the clicker and guild, rechecks Discord permissions, and reruns preflight guards. A failed recheck does not apply the write. A successful Confirm edits the card to an `Applied:` receipt derived from the preview.
+Clicking Confirm removes the buttons and shows muted `-# Applying 1 server change…` subtext, matching Discord server-tool Confirm clicks. Before the upstream write, Husk rebuilds `VerifiedConfirm` from the clicker and guild, rechecks Discord permissions, and reruns guards. A guard may read a preflight response pointer or a bound parameter such as `channel_id`. A failed recheck does not apply the write. A successful Confirm edits the card to an `Applied:` receipt derived from the preview.
 
 ## Timeouts, size caps, and errors
 

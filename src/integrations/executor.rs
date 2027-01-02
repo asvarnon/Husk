@@ -4,9 +4,9 @@
 //! the invoker (never from the model for hidden sources), request, guards,
 //! allowlist, size cap, label as untrusted.
 //!
-//! Order for a write: the same through guards on the preflight response, then
-//! stop for Confirm. The click runs `execute_confirmed`, which checks
-//! permissions and guards again before the write.
+//! Order for a write: the same through guards (preflight response and/or bound
+//! params), then stop for Confirm. The click runs `execute_confirmed`, which
+//! checks permissions and guards again before the write.
 
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value};
@@ -243,7 +243,14 @@ pub fn prepare(
         ));
     }
     let config = resolve_config(manifest, guild_id, config_overrides);
-    let params = bind_params(op, args, cx.invoker_id.get(), guild_id, &config)?;
+    let params = bind_params(
+        op,
+        args,
+        cx.invoker_id.get(),
+        guild_id,
+        cx.perm_channel_id.get(),
+        &config,
+    )?;
     let summary = summarize(manifest, op_name, &params);
     let base_url = effective_base_url(manifest, &config)?;
     Ok(Prepared {
@@ -387,23 +394,25 @@ pub fn bind_params(
     args: &Value,
     invoker_id: u64,
     guild_id: u64,
+    channel_id: u64,
     config: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Value>, ExecError> {
     let map = args.as_object();
     let mut bound = BTreeMap::new();
     for (name, param) in &op.params {
         let value = match param.source {
-            SourceKind::Model => {
-                let Some(raw) = map.and_then(|m| m.get(name)) else {
-                    if param.model_required() {
-                        return Err(ExecError::Failed(format!(
-                            "error: missing argument '{name}'"
-                        )));
-                    }
-                    continue;
-                };
-                raw.clone()
-            }
+            SourceKind::Model => match map.and_then(|m| m.get(name)) {
+                Some(raw) => raw.clone(),
+                None if param.default_from == Some(ParamDefaultFrom::Channel) => {
+                    Value::String(channel_id.to_string())
+                }
+                None if param.model_required() => {
+                    return Err(ExecError::Failed(format!(
+                        "error: missing argument '{name}'"
+                    )));
+                }
+                None => continue,
+            },
             SourceKind::Invoker => Value::String(invoker_id.to_string()),
             SourceKind::Guild => Value::String(guild_id.to_string()),
             SourceKind::Config => {
@@ -655,7 +664,7 @@ impl Executor {
                 &prepared.base_url,
             )
             .await?;
-        self.finish_read(manifest, op_name, op, &prepared.config, cx, value)
+        self.finish_read(manifest, op_name, op, prepared, cx, value)
             .await
     }
 
@@ -664,14 +673,14 @@ impl Executor {
         manifest: &Manifest,
         op_name: &str,
         op: &Op,
-        config: &BTreeMap<String, String>,
+        prepared: &Prepared,
         cx: &ToolContext,
         value: Value,
     ) -> Result<String, ExecError> {
         let env = GuardEnv {
             response: &value,
-            params: &BTreeMap::new(),
-            config,
+            params: &prepared.params,
+            config: &prepared.config,
             guild_id: cx.guild_id.map(|g| g.get()).unwrap_or(0),
             invoker_id: cx.invoker_id.get(),
             channels: cx.channels.as_ref(),
@@ -759,14 +768,11 @@ impl Executor {
         cx: &ToolContext,
         secret: Option<&str>,
     ) -> Result<(), ExecError> {
-        let Some(pre_name) = &op.preflight else {
-            return Ok(());
-        };
-        let pre = manifest
-            .op(pre_name)
-            .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
-        let pre_value = self
-            .request(
+        let pre_value = if let Some(pre_name) = &op.preflight {
+            let pre = manifest
+                .op(pre_name)
+                .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
+            self.request(
                 manifest,
                 pre,
                 &prepared.params,
@@ -774,7 +780,10 @@ impl Executor {
                 cx,
                 &prepared.base_url,
             )
-            .await?;
+            .await?
+        } else {
+            Value::Object(Map::new())
+        };
         let env = GuardEnv {
             response: &pre_value,
             params: &prepared.params,
@@ -838,25 +847,26 @@ impl Executor {
         }
         let config = resolve_config(manifest, action.guild_id, overrides);
         let base_url = effective_base_url(manifest, &config)?;
-        if let Some(pre_name) = &op.preflight {
+        let pre_value = if let Some(pre_name) = &op.preflight {
             let pre = manifest
                 .op(pre_name)
                 .ok_or_else(|| ExecError::Failed("error: preflight op is missing".into()))?;
-            let pre_value = self
-                .request(manifest, pre, &action.params, secret, cx, &base_url)
-                .await?;
-            let env = GuardEnv {
-                response: &pre_value,
-                params: &action.params,
-                config: &config,
-                guild_id: action.guild_id,
-                invoker_id: cx.invoker_id.get(),
-                channels: cx.channels.as_ref(),
-            };
-            check_guards(&op.guards, &env)
-                .await
-                .map_err(ExecError::Denied)?;
-        }
+            self.request(manifest, pre, &action.params, secret, cx, &base_url)
+                .await?
+        } else {
+            Value::Object(Map::new())
+        };
+        let env = GuardEnv {
+            response: &pre_value,
+            params: &action.params,
+            config: &config,
+            guild_id: action.guild_id,
+            invoker_id: cx.invoker_id.get(),
+            channels: cx.channels.as_ref(),
+        };
+        check_guards(&op.guards, &env)
+            .await
+            .map_err(ExecError::Denied)?;
         let value = self
             .request(manifest, op, &action.params, secret, cx, &base_url)
             .await?;
@@ -980,6 +990,7 @@ mod tests {
             private_thread: false,
             channels: Arc::new(MapChannelView {
                 rows: vec![(42, 55, true, true)],
+                ..Default::default()
             }),
             turn: crate::tools::TurnLimits::new(),
         }
@@ -995,7 +1006,7 @@ mod tests {
             "userId": "999999"
         });
         let config = resolve_config(&manifest, 42, &BTreeMap::new());
-        let bound = bind_params(op, &args, 7, 42, &config).unwrap();
+        let bound = bind_params(op, &args, 7, 42, 1, &config).unwrap();
         assert_eq!(bound.get("userId").unwrap(), "7");
         assert_eq!(bound.get("event_id").unwrap(), "123456");
         let sneaky = serde_json::json!({
@@ -1009,12 +1020,96 @@ mod tests {
     }
 
     #[test]
+    fn create_event_binds_guild_and_invoker_and_hides_snowflakes_from_preview() {
+        let manifest = manifest();
+        let op = manifest.op("create_event").unwrap();
+        let args = serde_json::json!({
+            "channel_id": "55000",
+            "title": "Hyjal",
+            "date": "02-01-2027",
+            "time": "20:00",
+            "leaderId": "999999",
+            "guild_id": "1"
+        });
+        let err = validate_model_args(op, &args).unwrap_err();
+        assert!(err.into_tool_text().contains("unexpected"));
+
+        let args = serde_json::json!({
+            "channel_id": "55000",
+            "title": "Hyjal",
+            "date": "02-01-2027",
+            "time": "20:00"
+        });
+        validate_model_args(op, &args).unwrap();
+        let guild = 123456789012345678u64;
+        let config = resolve_config(&manifest, guild, &BTreeMap::new());
+        let bound = bind_params(op, &args, 7, guild, 1, &config).unwrap();
+        assert_eq!(
+            bound.get("guild_id").unwrap(),
+            &Value::String(guild.to_string())
+        );
+        assert_eq!(bound.get("leaderId").unwrap(), "7");
+        assert_eq!(bound.get("channel_id").unwrap(), "55000");
+        let url = build_url(&manifest.base_url, &op.path, &bound, &op.params, false).unwrap();
+        assert!(
+            url.path()
+                .ends_with(&format!("/servers/{guild}/channels/55000/event")),
+            "{}",
+            url.path()
+        );
+
+        let preview = summarize(&manifest, "create_event", &bound);
+        assert_eq!(
+            preview,
+            "Create Raid-Helper event Hyjal on 02-01-2027 at 20:00?"
+        );
+        assert!(!preview.contains("55000"), "{preview}");
+        assert!(!preview.contains(&guild.to_string()), "{preview}");
+        assert!(!preview.contains("leaderId"), "{preview}");
+        assert!(!preview.contains("channel_id"), "{preview}");
+
+        let bad = serde_json::json!({
+            "channel_id": "not-a-channel",
+            "title": "Hyjal",
+            "date": "02-01-2027",
+            "time": "20:00"
+        });
+        let err = validate_model_args(op, &bad).unwrap_err();
+        let text = err.into_tool_text();
+        assert!(text.contains("pattern"), "{text}");
+
+        let missing = serde_json::json!({
+            "channel_id": "55000",
+            "date": "02-01-2027",
+            "time": "20:00"
+        });
+        let err = validate_model_args(op, &missing).unwrap_err();
+        assert!(err.into_tool_text().contains("title"));
+
+        let omitted = serde_json::json!({
+            "title": "Hyjal",
+            "date": "02-01-2027",
+            "time": "20:00"
+        });
+        validate_model_args(op, &omitted).unwrap();
+        let bound = bind_params(op, &omitted, 7, guild, 55000, &config).unwrap();
+        assert_eq!(bound.get("channel_id").unwrap(), "55000");
+        let url = build_url(&manifest.base_url, &op.path, &bound, &op.params, false).unwrap();
+        assert!(
+            url.path()
+                .ends_with(&format!("/servers/{guild}/channels/55000/event")),
+            "{}",
+            url.path()
+        );
+    }
+
+    #[test]
     fn guild_param_comes_from_context_and_path_rejects_traversal() {
         let manifest = manifest();
         let op = manifest.op("list_events").unwrap();
         let guild = 123456789012345678u64;
         let config = resolve_config(&manifest, guild, &BTreeMap::new());
-        let bound = bind_params(op, &Value::Null, 7, guild, &config).unwrap();
+        let bound = bind_params(op, &Value::Null, 7, guild, 1, &config).unwrap();
         assert_eq!(
             bound.get("guild_id").unwrap(),
             &Value::String(guild.to_string())
@@ -1073,7 +1168,7 @@ mod tests {
         let op = manifest.op("get_event").unwrap();
         let args = serde_json::json!({"event_id": "123456"});
         let config = resolve_config(&manifest, 42, &BTreeMap::new());
-        let params = bind_params(op, &args, 7, 42, &config).unwrap();
+        let params = bind_params(op, &args, 7, 42, 1, &config).unwrap();
         let prepared = Prepared {
             summary: String::new(),
             params,
@@ -1196,7 +1291,7 @@ include = ["/ok"]
     fn prepared_for(manifest: &Manifest, op_name: &str, args: &Value) -> Prepared {
         let op = manifest.op(op_name).unwrap();
         let config = resolve_config(manifest, 42, &BTreeMap::new());
-        let params = bind_params(op, args, 7, 42, &config).unwrap();
+        let params = bind_params(op, args, 7, 42, 1, &config).unwrap();
         Prepared {
             summary: summarize(manifest, op_name, &params),
             params,

@@ -289,7 +289,10 @@ include = ["/ok"]
             bot_roles: Vec::new(),
             timed_out: false,
             private_thread: false,
-            channels: Arc::new(crate::perms::MapChannelView { rows: vec![] }),
+            channels: Arc::new(crate::perms::MapChannelView {
+                rows: vec![],
+                ..Default::default()
+            }),
             turn: crate::tools::TurnLimits::new(),
         }
     }

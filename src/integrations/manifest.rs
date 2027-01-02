@@ -209,8 +209,18 @@ pub struct Param {
     /// Model params default to required. `required = false` makes one optional.
     #[serde(default)]
     pub required: Option<bool>,
+    /// When an optional model param is omitted, fill it from request context.
+    #[serde(default)]
+    pub default_from: Option<ParamDefaultFrom>,
     #[serde(default, rename = "enum")]
     pub enum_values: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamDefaultFrom {
+    /// Current Discord channel. Public threads use the parent channel.
+    Channel,
 }
 
 impl Param {
@@ -257,7 +267,17 @@ pub enum Guard {
         equals: ValueRef,
     },
     InvokerCanView {
-        pointer: String,
+        /// JSON pointer into the preflight or read response.
+        #[serde(default)]
+        pointer: Option<String>,
+        /// Bound parameter that holds a channel id. Used when the write has no
+        /// preflight response to read a channel from.
+        #[serde(default)]
+        param: Option<String>,
+        /// When true, the invoker and bot must also have `SEND_MESSAGES` in
+        /// that channel. Used for writes that post into a destination channel.
+        #[serde(default)]
+        require_send: bool,
     },
     ArrayItemFieldEquals {
         array_pointer: String,

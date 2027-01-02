@@ -88,9 +88,24 @@ impl ViewCheck {
     }
 }
 
+/// Result of "can these two send in this channel in this guild?"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendCheck {
+    pub found_in_guild: bool,
+    pub invoker_send: bool,
+    pub bot_send: bool,
+}
+
+impl SendCheck {
+    pub fn allowed(self) -> bool {
+        self.found_in_guild && self.invoker_send && self.bot_send
+    }
+}
+
 #[async_trait]
 pub trait ChannelView: Send + Sync {
     async fn can_view(&self, guild_id: u64, channel_id: u64) -> ViewCheck;
+    async fn can_send(&self, guild_id: u64, channel_id: u64) -> SendCheck;
 }
 
 /// Used when there is no guild. Every lookup is denied.
@@ -105,12 +120,23 @@ impl ChannelView for DenyAllChannels {
             bot_view: false,
         }
     }
+
+    async fn can_send(&self, _guild_id: u64, _channel_id: u64) -> SendCheck {
+        SendCheck {
+            found_in_guild: false,
+            invoker_send: false,
+            bot_send: false,
+        }
+    }
 }
 
 /// Map-backed view for tests. Key is `(guild_id, channel_id)`.
+/// `send_rows` overrides send flags. A missing send row inherits the view flags.
 #[cfg(test)]
+#[derive(Default)]
 pub struct MapChannelView {
     pub rows: Vec<(u64, u64, bool, bool)>,
+    pub send_rows: Vec<(u64, u64, bool, bool)>,
 }
 
 #[cfg(test)]
@@ -131,6 +157,36 @@ impl ChannelView for MapChannelView {
                 found_in_guild: false,
                 invoker_view: false,
                 bot_view: false,
+            },
+        }
+    }
+
+    async fn can_send(&self, guild_id: u64, channel_id: u64) -> SendCheck {
+        if let Some((_, _, invoker_send, bot_send)) = self
+            .send_rows
+            .iter()
+            .find(|row| row.0 == guild_id && row.1 == channel_id)
+        {
+            return SendCheck {
+                found_in_guild: true,
+                invoker_send: *invoker_send,
+                bot_send: *bot_send,
+            };
+        }
+        match self
+            .rows
+            .iter()
+            .find(|row| row.0 == guild_id && row.1 == channel_id)
+        {
+            Some((_, _, invoker_view, bot_view)) => SendCheck {
+                found_in_guild: true,
+                invoker_send: *invoker_view,
+                bot_send: *bot_view,
+            },
+            None => SendCheck {
+                found_in_guild: false,
+                invoker_send: false,
+                bot_send: false,
             },
         }
     }
@@ -179,6 +235,40 @@ impl ChannelView for DiscordChannelView {
             found_in_guild: true,
             invoker_view: invoker_perms.contains(Permissions::VIEW_CHANNEL),
             bot_view: bot_perms.contains(Permissions::VIEW_CHANNEL),
+        }
+    }
+
+    async fn can_send(&self, guild_id: u64, channel_id: u64) -> SendCheck {
+        let denied = SendCheck {
+            found_in_guild: false,
+            invoker_send: false,
+            bot_send: false,
+        };
+        let gid = GuildId::new(guild_id);
+        let Ok(invoker) = gid.member(&self.http, self.invoker_id).await else {
+            return denied;
+        };
+        let Ok(bot) = gid.member(&self.http, self.bot_id).await else {
+            return denied;
+        };
+        let Some(channel) = guild_text_channel(&self.http, channel_id).await else {
+            return denied;
+        };
+        if channel.guild_id != gid {
+            return denied;
+        }
+        let Some(perm_channel) = permission_channel(&self.http, &channel).await else {
+            return denied;
+        };
+        let Some(guild) = self.cache.guild(gid) else {
+            return denied;
+        };
+        let invoker_perms = guild.user_permissions_in(&perm_channel, &invoker);
+        let bot_perms = guild.user_permissions_in(&perm_channel, &bot);
+        SendCheck {
+            found_in_guild: true,
+            invoker_send: invoker_perms.contains(Permissions::SEND_MESSAGES),
+            bot_send: bot_perms.contains(Permissions::SEND_MESSAGES),
         }
     }
 }
