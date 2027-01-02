@@ -93,7 +93,19 @@ Raid-Helper and the game-server bridge are curated catalog entries. A Manage Ser
 
 ## Development
 
-Run `bash scripts/verify.sh` before opening a PR. Build instructions, the local Discord loop, and where new checks belong are in [Development](docs/development.md). The coverage map and the live `husk --eval` harness are in [Verification](docs/verification.md). When running locally, `set -a; source .env; set +a` only needs to run once per terminal session, and again after editing `.env`, before `cargo run` or `cargo run -- --eval ...`.
+Run `bash scripts/verify.sh` before opening a PR. Build instructions, the local Discord loop, and where new checks belong are in [Development](docs/development.md). The coverage map and the live `husk --eval` harness are in [Verification](docs/verification.md). Husk reads environment variables directly and does not auto-load `.env`. Load it once per terminal session, and again after editing `.env`, before `cargo run` or `cargo run -- --eval ...`.
+
+Linux / macOS (bash/zsh):
+
+```bash
+set -a; source .env; set +a; cargo run
+```
+
+Windows (PowerShell):
+
+```powershell
+Get-Content .env | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $k, $v = $_ -split '=', 2; [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim().Trim('"'), 'Process') }; cargo run
+```
 
 ## License
 
