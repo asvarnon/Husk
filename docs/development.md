@@ -52,10 +52,20 @@ HUSK_STATE_PATH=./data/husk-integrations.json
 
 Create that directory first (`mkdir -p data`).
 
-4. Husk reads environment variables directly and does not auto-load `.env`. Run `set -a; source .env; set +a` once per terminal session, and again after editing `.env`, before `cargo run` or `cargo run -- --eval ...`. Validate `.env` first with `--check`, then start:
+4. Husk reads environment variables directly and does not auto-load `.env`. Load `.env` once per terminal session, and again after editing `.env`, before `cargo run` or `cargo run -- --eval ...`. Validate `.env` first with `--check`, then start. The PowerShell loader reads one `KEY=VALUE` per line, so keep `PERSONA` on one double-quoted line, as in `.env.example`.
+
+Linux / macOS (bash/zsh):
 
 ```bash
 set -a; source .env; set +a; cargo run -- --check
 set -a; source .env; set +a; cargo run -- --check-manifests
 set -a; source .env; set +a; cargo run
+```
+
+Windows (PowerShell):
+
+```powershell
+Get-Content .env | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $k, $v = $_ -split '=', 2; [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim().Trim('"'), 'Process') }; cargo run -- --check
+Get-Content .env | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $k, $v = $_ -split '=', 2; [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim().Trim('"'), 'Process') }; cargo run -- --check-manifests
+Get-Content .env | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $k, $v = $_ -split '=', 2; [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim().Trim('"'), 'Process') }; cargo run
 ```
